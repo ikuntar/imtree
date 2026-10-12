@@ -1,12 +1,15 @@
 # imtree 项目待办
 
 ## P0 设计完善(当前)
-- [ ] 多方验证 Q4-Q10(docs/OPEN-QUESTIONS.md),结论回填 DESIGN.md(Q1-Q3 已验证回填)
+- [x] 多方验证 Q1-Q16 完成,拍板值落 docs/PARAMS.md(2026-10-12,5 路一般解调研)
 - [ ] L2 长会话凭证生命周期设计:轮换/滑动续期/吊销(Q3 验证发现的缺口,DESIGN.md 现只定义了 L1 短口令)
 - [ ] 自产 CA 与密钥轮换:服务器证书自动签发/换发流程、根 CA 分发、公钥 pinning 校验、TOFU 指纹核对 UI
-- [ ] agent 调用形态设计(Q11):机器凭证(复用 L2,scope 限权)、SVC_LIST JSON 形态、agent 专属限速配额
-- [ ] 核心缺口五项(Q12-Q16):消息格式/富媒体定稿、文件-消息事务与 GC 宽限、磁盘水位+备份范围、新设备首同步策略、跨网传输公平性(限速/排队)
-- [ ] 协议 v1 冻结:补全测试向量、帧格式二进制布局、错误码表
+- [x] agent 调用形态设计(Q11):agent=L2 principal + SVC_LIST 信封 JSON + scope 词表,拍板值见 PARAMS.md
+- [x] 核心缺口五项(Q12-Q16)一般解拍板完成(见 PARAMS.md),落实进协议 v1 与 P1 实现
+- [ ] 协议 v1 冻结:补全测试向量、帧格式二进制布局、错误码表(素材已齐:PARAMS.md 消息 schema/文件状态机/SVC_LIST/限速)
+- [ ] 上线前真机 fio 4k randwrite 重估 SQLite 阈值(Q8,云盘 IOPS 可能缩 1-2 个量级)
+- [ ] 安卓 APK 小客户端技术验证:FGS specialUse、ACCESS_LOCAL_NETWORK(targetSdk 37)、息屏 30min 存活(Q7)
+- [ ] 备份/恢复流水线:VACUUM INTO+restic 离场、manifest 对账、季度演练脚本(Q14)
 - [ ] 12 表 schema 定稿(SQLite DDL)、判定点逐条对表复核
 - [ ] 工作代号/正式命名拍板(可继续沿用 imtree)
 

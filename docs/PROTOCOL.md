@@ -33,7 +33,8 @@
 ## 4. 消息语义(必须写死,不给实现留二义)
 - seq:会话内事务递增,唯一排序依据;时间戳仅展示
 - client_msg_id:客户端生成 UUID,幂等窗口 30 天,重复发送返回原 ACK
-- head 键预留:attachments(文件引用 file_id)、replace(编辑)、del(撤回)、reply、mentions
+- head 键预留:attachments、reply、mentions;**编辑=原地 update+edited_at**(单真相系统,不用追加式);
+  **撤回=原地 kind=revoke+墓碑行**(保留 seq,禁止物理删行,否则补拉空洞检测/游标全崩)(Q12 裁决)
 - 补拉:PULL(conv_id, since_seq) → 区间列表;客户端检测到 seq 不连续即报空洞
 - 多设备:游标按用户存(last_read_seq),设备级增量按各自 since_seq 拉取
 

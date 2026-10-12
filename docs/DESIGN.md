@@ -37,7 +37,7 @@
 ## 5. 服务转发消费模型(已拍板)
 1. 网页:控制面(登录/ACL/发口令,文本+二维码)+ HTTP 服务七层代理、云盘数据面
 2. 小客户端(Go 单文件):贴口令 → 统一协议 → 拆流 → 本地端口(默认仅绑 127.0.0.1),启动打印映射表
-3. WireGuard 轮廓:手机/整机形态(安卓免逐服务工具)
+3. WireGuard 轮廓:opt-in 进阶形态(独占 VPN 槽+常驻通知+用户态耗电),不做默认;手机默认=原生 APK 小客户端(FGS 常驻,绑 127.0.0.1);Termux 仅高级用户文档(Q7 裁决)
 4. 裸公网端口:基本不做;仅游戏服类显式"低安全模式"(IP 白名单+短时开启)
 
 ## 6. 安全模型与不变量
@@ -68,7 +68,7 @@ grants(id,principal,resource,perm,exp,jti) · audit_log(id,ts,actor,action,targe
 - 内存 presence → 直推/只落库、typing、在线展示
 - last_read_seq → 未读数、对方"已读"
 - 资源→节点定位 → 挂载发现、传输路由
-- 同局域网判定(网段+出站源 IP,判否走云端) → 直连短路 vs 云端转发
+- 同局域网判定(三段式:候选提示→实测探测→中继永久兜底;缓存 TTL+网络切换作废;直传用节点通告的 LAN 私网地址) → 直连短路 vs 云端转发
 - grants 验签 → 挂载/下载/服务连接放行
 
 ## 8. 已决事项表(默认值,可整体否决)
@@ -89,6 +89,7 @@ grants(id,principal,resource,perm,exp,jti) · audit_log(id,ts,actor,action,targe
 | 加密 | TLS 1.3,证书由 imtree 自产 CA 签发(免购买/免域名/免权威 CA);自有客户端配对时钉公钥指纹(TOFU+口令带外验证),第三方客户端配对装根 CA;不做 E2EE;静态加密不做 |
 | 浏览器信任路径 | 主路径=装根 CA 藏进配对动作(注意 Firefox 单独信任库、iOS 手动启用完全信任、证书含 IP SAN/serverAuth);兜底=页面自建应用层加密(WebCrypto,自举边界明示);小客户端/agent 永远 pinning(rclone --ca、curl --cacert 等按客户端配置);"忽略证书警告"仅列最低档应急(只防被动窃听,防不了中间人) |
 | 并发写共享目录 | 后写覆盖(last-writer-wins),不锁——"不自动同步/不承诺一致"的既定代价 |
+| 具体参数 | Q4-Q16 调研拍板值见 docs/PARAMS.md(传输治理/UDP/平台/SQLite/水位备份/消息 schema/文件状态机/同步/审计/邀请/agent/SVC_LIST) |
 | 委托凭证 | 两段式:L1 一次性核销码(Crockford base32 ≈130bit,存 code_hash,15min~2h)+ L2 绑定长会话凭证;格式 JWT(钉死 EdDSA)或 PASETO v4.public;首用绑设备公钥(cnf+proof,DPoP 式);jti 黑名单有界+短时效自愈 |
 | 隧道复用 | yamux v0.1.2 over TLS1.3,显式配置(KeepAlive 15-30s/流窗口分级/流 deadline);bulk 与交互分两条 TCP;Transport 接口首字节协商预留 QUIC(quic-go 二期,需 Go≥1.24,300ms 回退) |
 | 共享目录挂载 | WebDAV 仅 Class 1+Range+ETag(不宣告锁);Windows=小客户端内置挂载为主、WebClient 映射为 fallback(.reg 包);安卓=App 内 SAF DocumentsProvider;imtree 根 CA 配对时装入系统信任根 |
