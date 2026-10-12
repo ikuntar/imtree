@@ -1,0 +1,599 @@
+// HTTP 数据面 handler(标准库 net/http,PROTOCOL §5 状态机/§7 错误码;PARAMS Q13/Q14)。
+// 路由(前缀 /files,§5.1 的 POST /files 等端点即此):
+//   POST /files                     initiate(预检:大小/配额/水位)
+//   PUT  /files/{id}/chunks/{idx}   分片上传(同 idx 覆盖=断点续传,§5.1)
+//   POST /files/{id}/complete       整体 sha256 校验→ready;失败回 bad_chunks
+//   POST /files/{id}/hold           outbox 续命 30 天(Q13)
+//   POST /files/{id}/release        主动解 hold(Q13)
+//   GET  /files/{id}                下载(鉴权占位骨架,§5.4)
+// 鉴权:internal/auth 由并行子代理开发中,此处以可注入的 identify 占位
+// (默认读 X-Imtree-User 头),接入后只换 identify 实现,不动业务路径。
+package files
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"imtree/internal/config"
+	"imtree/internal/store"
+)
+
+// 协议常量(§5.1/§7;PARAMS 未给配置项的钉死值,注释锚点)。
+const (
+	headerUser    = "X-Imtree-User"     // 鉴权占位头(TODO internal/auth 接入后删)
+	uploadGraceS  = 24 * 3600           // uploading 超 24h 归 GC(Q13/§5.1;config 暂无此参)
+	bodyLimitJSON = 64 << 10            // initiate/complete JSON 体上限(防御)
+	hex64         = 64                  // sha256 hex 长度
+)
+
+// InitiateRequest POST /files 请求体(§5.1;mime 为 v1 扩展字段,缺省 octet-stream)。
+type InitiateRequest struct {
+	Name          string `json:"name"`
+	Size          int64  `json:"size"`
+	SHA256        string `json:"sha256"`
+	ChunkSize     int64  `json:"chunk_size,omitempty"` // 默认 8MiB,客户端可请求更小片
+	MIME          string `json:"mime,omitempty"`
+	ExpectMessage bool   `json:"expect_message,omitempty"` // true→自动 hold 30 天(Q13)
+}
+
+// CompleteRequest POST /files/{id}/complete(§5.1:提交整体 sha256;
+// chunks 为可选的逐片声明,服务端据此在整体不符时精确定位 bad_chunks)。
+type CompleteRequest struct {
+	SHA256 string     `json:"sha256,omitempty"`
+	Chunks []ChunkRef `json:"chunks,omitempty"` // [{idx,hash}] 位置参数可稀疏
+}
+
+// ChunkRef 单片声明:idx + 客户端算的该片 sha256。
+type ChunkRef struct {
+	Idx  int    `json:"idx"`
+	Hash string `json:"hash"`
+}
+
+// Handler 数据面 HTTP 入口。diskStat/clock/identify 均可注入(测试桩)。
+type Handler struct {
+	cfg      *config.Config
+	db       *store.DB
+	blobs    *blobStore
+	identify func(*http.Request) string              // 占位:请求→user_id
+	diskStat func(dir string) (total, free int64, err error) // 水位预检(Statfs)
+	clock    func() time.Time
+}
+
+// NewHandler 组装 handler;blobStore 建在 <DataDir>/blobs。
+func NewHandler(cfg *config.Config, db *store.DB) (*Handler, error) {
+	b, err := newBlobStore(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	return &Handler{cfg: cfg, db: db, blobs: b,
+		identify: defaultIdentify, diskStat: statfsDisk, clock: time.Now}, nil
+}
+
+// defaultIdentify 鉴权占位:读 X-Imtree-User。
+// TODO(internal/auth): 接 L2 access token / grant 校验(§3.1/§5.4),返回 ERR_NOT_AUTHENTICATED 语义不变。
+func defaultIdentify(r *http.Request) string { return r.Header.Get(headerUser) }
+
+// statfsDisk Linux statfs:total/free 字节(Q14 水位按实际盘算)。
+func statfsDisk(dir string) (int64, int64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, 0, err
+	}
+	bs := int64(st.Bsize)
+	return int64(st.Blocks) * bs, int64(st.Bavail) * bs, nil
+}
+
+// Register 挂到 mux(标准 ServeMux;路由解析在本 ServeHTTP,不依赖 1.22 模式语法)。
+func (h *Handler) Register(mux *http.ServeMux) {
+	mux.Handle("/files", h)
+	mux.Handle("/files/", h)
+}
+// ServeHTTP 手解路径(不依赖 Go 1.22 模式语法;§5.1 端点全部落在 /files 下)。
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/files"), "/")
+	segs := strings.Split(rest, "/")
+	switch {
+	case rest == "" && r.Method == http.MethodPost:
+		h.initiate(w, r)
+	case len(segs) == 3 && segs[1] == "chunks" && r.Method == http.MethodPut:
+		h.putChunk(w, r, segs[0], segs[2])
+	case len(segs) == 2 && segs[1] == "complete" && r.Method == http.MethodPost:
+		h.complete(w, r, segs[0])
+	case len(segs) == 2 && segs[1] == "hold" && r.Method == http.MethodPost:
+		h.hold(w, r, segs[0])
+	case len(segs) == 2 && segs[1] == "release" && r.Method == http.MethodPost:
+		h.release(w, r, segs[0])
+	case len(segs) == 1 && r.Method == http.MethodGet:
+		h.download(w, r, segs[0])
+	default:
+		writeErr(w, newErr(ErrBadRequest, "未知端点或方法"))
+	}
+}
+
+// user 取鉴权主体;占位失败 → ERR_NOT_AUTHENTICATED(§7,401)。
+func (h *Handler) user(r *http.Request) (string, *APIError) {
+	u := h.identify(r)
+	if u == "" {
+		return "", newErr(ErrNotAuthenticated, "未鉴权(HTTP 数据面需有效会话凭证,§5.4)")
+	}
+	return u, nil
+}
+
+// validFileID 只含 [0-9a-f](blob.go 注释:id 即物理目录名,防路径注入)。
+func validFileID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// initiate POST /files(§5.1)。预检顺序(全部在落 uploading 行之前):
+// ① 字段合法 → ② 单文件默认 100MB 拒超 / 硬顶 4GB 拒(§7 无专用码→新增
+// ERR_FILE_TOO_LARGE/413,见 errors.go 注) → ③ 磁盘水位 ≥90% 或剩余 <2G
+// → ERR_STORAGE_FULL/507(Q14:按 Content-Length 即声明 size 预检,不足不落 uploading,
+// §5.1 状态机图) → ④ 用户配额(默认 2G)→ ERR_QUOTA_EXCEEDED/507(§7 区分个人 vs 全局)。
+// expect_message=true → 自动 hold 30 天(config.Files.GCHoldDuration,Q13)。
+func (h *Handler) initiate(w http.ResponseWriter, r *http.Request) {
+	uid, e := h.user(r)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	var req InitiateRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, bodyLimitJSON)).Decode(&req); err != nil {
+		writeErr(w, newErr(ErrBadRequest, "JSON 体非法: "+err.Error()))
+		return
+	}
+	if req.Name == "" || req.Size <= 0 || len(req.SHA256) != hex64 {
+		writeErr(w, newErr(ErrBadRequest, "name/size/sha256(64hex) 必填"))
+		return
+	}
+	// ② 大小双限:默认上限 100MB(DESIGN §4 应用层校验,超过即拒);
+	// 硬顶 4GB(Q4「>4GB 仅共享目录流式读」,绝对界,给不同拒辞便于客户端引导)。
+	// v1 裁决:两条都回 ERR_FILE_TOO_LARGE/413;§7 表无单文件超限码,见 errors.go 注。
+	if req.Size > h.cfg.Files.HardCapBytes {
+		writeErr(w, newErr(ErrFileTooLarge, "超 4GB 硬顶,改走共享目录流式(Q4)"))
+		return
+	}
+	if req.Size > h.cfg.Files.MaxFileSizeBytes {
+		writeErr(w, newErr(ErrFileTooLarge, "超单文件默认上限(100MB,Q14/DESIGN §4)"))
+		return
+	}
+	// 片大小:客户端可请求更小片,不得超协议 8MiB/片(Q4 钉死上限)
+	chunkSize := h.cfg.Files.ChunkSizeBytes
+	if req.ChunkSize != 0 {
+		if req.ChunkSize <= 0 || req.ChunkSize > chunkSize {
+			writeErr(w, newErr(ErrBadRequest, "chunk_size 须在 (0, 8MiB]"))
+			return
+		}
+		chunkSize = req.ChunkSize
+	}
+	// ③ 水位预检(Q14:≥90% 或剩余 <2G)
+	if e := h.storageCheck(req.Size); e != nil {
+		writeErr(w, e)
+		return
+	}
+	// ④ 个人配额(Q14:2G/人;uploading 中的也计入,防并发白嫖)
+	used, err := usedBytes(r.Context(), h.db, uid)
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "配额查询: "+err.Error()))
+		return
+	}
+	if used+req.Size > h.cfg.Files.UserQuotaBytes {
+		writeErr(w, newErr(ErrQuotaExceeded, "用户配额不足(默认 2G/人,Q14)"))
+		return
+	}
+	// 落 uploading 行 + 自动 hold(expect_message → 30 天,§5.2)
+	fileID, err := newFileID()
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "生成 file_id: "+err.Error()))
+		return
+	}
+	now := h.clock()
+	var holdUntil int64
+	if req.ExpectMessage {
+		holdUntil = now.Add(h.cfg.Files.GCHoldDuration.Duration).Unix()
+	}
+	mime := req.MIME
+	if mime == "" {
+		mime = "application/octet-stream"
+	}
+	if err := h.db.InitiateFile(r.Context(), fileID, uid, req.Name,
+		strings.ToLower(req.SHA256), "blobs/"+fileID, mime,
+		req.Size, now.Unix(), req.ExpectMessage, holdUntil); err != nil {
+		writeErr(w, newErr(ErrInternal, "initiate 落库: "+err.Error()))
+		return
+	}
+	chunkTotal := int((req.Size + chunkSize - 1) / chunkSize)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"file_id":    fileID,
+		"upload_url": "/files/" + fileID + "/chunks/",
+		"chunk_size": chunkSize,
+		"chunk_total": chunkTotal,
+		"chunks":     []int{}, // 新上传无已收片;续传语义经 GET 对账(见缺口注)
+	})
+}
+// storageCheck Q14 写满保护预检:使用率 ≥90%(WriteProtectPct)或
+// 剩余空间扣掉本次声明 size 后 <2G(FreeProtectBytes)→ ERR_STORAGE_FULL(507)。
+// 「消息写入永不拒」——本检查只挂云盘写路径(§7 ERR_STORAGE_FULL 行)。
+func (h *Handler) storageCheck(size int64) *APIError {
+	total, free, err := h.diskStat(h.cfg.DataDir)
+	if err != nil {
+		return newErr(ErrInternal, "磁盘水位查询: "+err.Error())
+	}
+	if total <= 0 {
+		return nil // 拿不到容量:跳过预检,v1 宁可放行不误伤
+	}
+	usedPct := (total - free) * 100 / total
+	if usedPct >= int64(h.cfg.Disk.WriteProtectPct) {
+		return newErr(ErrStorageFull, "磁盘水位 ≥90%(Q14 写满保护)")
+	}
+	if free-size < h.cfg.Disk.FreeProtectBytes {
+		return newErr(ErrStorageFull, "剩余空间 <2G 或扣除本次后不足(Q14)")
+	}
+	return nil
+}
+
+// loadOwnFile 读文件行 + 属主校验。§7:ERR_FILE_NOT_FOUND=「不存在或无权限」
+// (404,不泄露存在性);回收态在此映射 410 两码。
+func (h *Handler) loadOwnFile(ctx context.Context, id, uid string) (fileRow, *APIError) {
+	r, err := getFile(ctx, h.db, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fileRow{}, newErr(ErrFileNotFound, "file_id 不存在或无权限(§7)")
+		}
+		return fileRow{}, newErr(ErrInternal, "读 files 行: "+err.Error())
+	}
+	if r.OwnerID != uid {
+		return fileRow{}, newErr(ErrFileNotFound, "file_id 不存在或无权限(§7)")
+	}
+	if r.Status == "deleted" {
+		// completed_at NULL ⇒ 死于 uploading 期(24h GC)→ ERR_UPLOAD_EXPIRED;
+		// 否则曾 ready/linked 被回收 → ERR_FILE_RECYCLED(§7 两码语义分界)。
+		if !r.CompletedAt.Valid {
+			return fileRow{}, newErr(ErrUploadExpired, "上传会话超 24h 已回收,重新 initiate(§5.2)")
+		}
+		return fileRow{}, newErr(ErrFileRecycled, "文件已被回收,引导重传、禁止自动重试(§5.2)")
+	}
+	return r, nil
+}
+// putChunk 分片 PUT /files/{id}/chunks/{idx}(§5.1):
+// 8MiB/片(Q4);同 idx 重传覆盖=断点续传(blob.writeChunk tmp+rename 原子覆盖,
+// store_bridge.recordChunk UPSERT 刷新 received_at);服务端边写边算 sha256,
+// 记入 file_chunks.hash(complete 定位 bad_chunks 的服务侧基准)。
+func (h *Handler) putChunk(w http.ResponseWriter, r *http.Request, id, idxStr string) {
+	uid, e := h.user(r)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	if !validFileID(id) {
+		writeErr(w, newErr(ErrFileNotFound, "file_id 非法"))
+		return
+	}
+	idx, err := strconv.Atoi(idxStr)
+	if err != nil || idx < 0 {
+		writeErr(w, newErr(ErrBadRequest, "chunk idx 须为非负整数"))
+		return
+	}
+	row, e := h.loadOwnFile(r.Context(), id, uid)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	if row.Status != "uploading" {
+		// 已完成/已挂接的文件不再收片:400(§7 无「状态不符可续传」专用码;
+		// ERR_FILE_NOT_READY 语义是「消息引用非 ready 文件」,不挪用)。待主会话验证项。
+		writeErr(w, newErr(ErrBadRequest, "文件状态="+row.Status+",不收分片"))
+		return
+	}
+	// 片大小硬边界:声明 Content-Length 与实读均以 ChunkSizeBytes+1 封顶(多 1 字节用于识别超限)
+	lim := h.cfg.Files.ChunkSizeBytes + 1
+	if r.ContentLength > lim {
+		writeErr(w, newErr(ErrFileTooLarge, "单片超 8MiB 上限(Q4)"))
+		return
+	}
+	hasher := sha256.New()
+	n, err := h.blobs.writeChunk(id, idx, io.TeeReader(io.LimitReader(r.Body, lim), hasher))
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "分片落盘: "+err.Error()))
+		return
+	}
+	if n > h.cfg.Files.ChunkSizeBytes {
+		writeErr(w, newErr(ErrFileTooLarge, "单片超 8MiB 上限(Q4)"))
+		return
+	}
+	if err := recordChunk(r.Context(), h.db, id, idx, n, hex.EncodeToString(hasher.Sum(nil)), h.clock()); err != nil {
+		writeErr(w, newErr(ErrInternal, "file_chunks 记账: "+err.Error()))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"file_id": id, "idx": idx, "size": n, "received": true,
+	})
+}
+
+// complete POST /files/{id}/complete(§5.1):整体 sha256 校验。
+// 步骤:①状态须 uploading → ②分片连续性/总量对账(缺 idx 或 Σsize≠声明 size
+// → 缺口 idx 计入 bad_chunks)→ ③按 idx 升序流式重算整体 sha256 比对声明值
+// (不符 → ERR_HASH_MISMATCH + bad_chunks,精确定位法见下)→ ④合并主对象
+// (mergeMain tmp+rename 原子落位)→ ⑤删分片目录 → ⑥DB uploading→ready。
+// 顺序裁决:物理合并成功后才翻 DB 状态(避免 ready 但无主对象的孤儿);若 ⑥ 失败,
+// 主对象已就位、行仍 uploading → 24h GC 回收,客户端重新 initiate 重传,无脏读。
+// bad_chunks 定位(v1 冻结,§5.1):优先用请求体逐片声明 hash 与服务侧记录比对;
+// 无声明则用 file_chunks.hash 与现场重算的分片 hash 比对(检出磁盘位翻转/写坏);
+// 两者都检不出的「内容一致但整体不符」= 客户端 initiate 声明错 → 回空列表,
+// 语义为「无差异分片可重传,需重新 initiate」。
+func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
+	uid, e := h.user(r)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	if !validFileID(id) {
+		writeErr(w, newErr(ErrFileNotFound, "file_id 非法"))
+		return
+	}
+	var req CompleteRequest
+	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req) // 允许空体(只验 initiate 声明)
+	row, e := h.loadOwnFile(r.Context(), id, uid)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	// 幂等:已 ready/linked → 直接回 ready(§5.1 客户端可安全忽略重复 complete)
+	if row.Status != "uploading" {
+		writeJSON(w, http.StatusOK, map[string]any{"file_id": id, "status": row.Status})
+		return
+	}
+	declared := strings.ToLower(req.SHA256)
+	if declared == "" {
+		declared = row.SHA256
+	}
+	if len(declared) != hex64 {
+		writeErr(w, newErr(ErrBadRequest, "sha256 须 64 hex"))
+		return
+	}
+	hashes, sizes, sum, err := chunkDigests(r.Context(), h.db, id)
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "读 file_chunks: "+err.Error()))
+		return
+	}
+	if len(hashes) == 0 {
+		writeErr(w, newErr(ErrHashMismatch, "未收到任何分片").
+			with(map[string]any{"bad_chunks": []int{}}))
+		return
+	}
+	// ② 连续性 + 总量对账(缺口/溢出都算 bad_chunks)
+	bad := gapChunks(len(hashes), sizes, row.Size)
+	// ③ 逐片实测 vs 服务侧记录(检出磁盘写坏);同时累加整体哈希
+	per, overall, e := h.digestChunks(id, len(hashes))
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	for i := range bad { // 缺口片无实测值,其余按下标比对
+		if bad[i] < len(per) && per[bad[i]] != hashes[bad[i]] {
+			continue // 已在缺口表内,保持
+		}
+	}
+	for i := 0; i < len(per) && i < len(hashes); i++ {
+		if per[i] != hashes[i] && !containsInt(bad, i) {
+			bad = append(bad, i)
+		}
+	}
+	// 客户端声明优先:req.Chunks[idx].hash ≠ 服务侧实测 → 该片需重传
+	for _, c := range req.Chunks {
+		if c.Idx < 0 || c.Idx >= len(per) {
+			if !containsInt(bad, c.Idx) {
+				bad = append(bad, c.Idx) // 声明了不存在的片
+			}
+			continue
+		}
+		if strings.ToLower(c.Hash) != per[c.Idx] && !containsInt(bad, c.Idx) {
+			bad = append(bad, c.Idx)
+		}
+	}
+	if sum != row.Size || overall != declared || len(bad) > 0 {
+		_ = h.blobs.writeState(id, per) // sidecar 存实测逐片哈希,重启不丢
+		sortInts(bad)
+		extra := map[string]any{"bad_chunks": bad, "expected_sha256": declared, "actual_sha256": overall}
+		writeErr(w, newErr(ErrHashMismatch, "整体 sha256 校验不符(§5.1);仅重传 bad_chunks 后重试 complete").with(extra))
+		return
+	}
+	// ④ 合并主对象
+	total, err := h.blobs.mergeMain(id, len(hashes))
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "合并主对象: "+err.Error()))
+		return
+	}
+	if total != row.Size {
+		writeErr(w, newErr(ErrHashMismatch, "合并字节数与声明不符").
+			with(map[string]any{"bad_chunks": []int{}, "actual_size": total}))
+		return
+	}
+	// ⑤ 分片先删(Q13/§5.2 顺序:分片先、主对象后)
+	if err := h.blobs.dropChunks(id); err != nil {
+		writeErr(w, newErr(ErrInternal, "清分片: "+err.Error()))
+		return
+	}
+	// ⑥ DB uploading→ready(completed_at 起算 48h GC)
+	if err := h.db.CompleteFile(r.Context(), id, h.clock().Unix()); err != nil {
+		writeErr(w, newErr(ErrInternal, "置 ready: "+err.Error()))
+		return
+	}
+	// TODO(Q12): complete 后异步生成缩略图(仅 image;thumb_status=pending 落库+生成器)
+	// 属并行子代理/后续接线,本包只留钩子位。
+	writeJSON(w, http.StatusOK, map[string]any{"file_id": id, "status": "ready", "size": total})
+}
+// --------------------------------------------------------- hold/release/download
+
+const holdDays = 30 // outbox 续命 30 天(Q13,对齐 client_msg_id 幂等窗)
+
+// hold POST /files/{id}/hold:续命 30 天,GC 免疫(TV-09);重复 hold 顺延(幂等)。
+func (h *Handler) hold(w http.ResponseWriter, r *http.Request, id string) {
+	uid, e := h.user(r)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	if !validFileID(id) {
+		writeErr(w, newErr(ErrFileNotFound, "file_id 非法"))
+		return
+	}
+	row, e := h.loadOwnFile(r.Context(), id, uid)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	if row.Status == "deleted" {
+		writeErr(w, newErr(ErrFileRecycled, "文件已回收,hold 无效(§5.2;引导重传)"))
+		return
+	}
+	until := h.clock().Add(holdDays * 24 * time.Hour).Unix()
+	if err := h.db.HoldFile(r.Context(), id, until, "outbox"); err != nil {
+		writeErr(w, newErr(ErrInternal, "hold: "+err.Error()))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"file_id": id, "status": row.Status, "hold_until": until})
+}
+
+// release POST /files/{id}/release:主动解 hold,回到正常 GC 考核(Q13)。
+func (h *Handler) release(w http.ResponseWriter, r *http.Request, id string) {
+	uid, e := h.user(r)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	if !validFileID(id) {
+		writeErr(w, newErr(ErrFileNotFound, "file_id 非法"))
+		return
+	}
+	if _, e := h.loadOwnFile(r.Context(), id, uid); e != nil {
+		writeErr(w, e)
+		return
+	}
+	if err := releaseHold(r.Context(), h.db, id); err != nil {
+		writeErr(w, newErr(ErrInternal, "release: "+err.Error()))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"file_id": id, "hold_until": nil})
+}
+
+// download GET /files/{id}:鉴权占位(identify);Range/条件请求经 http.ServeContent
+// 原生支持(ETag=内容 sha256)。TODO(§5.4):接入 grants 验签+会话成员判定后只换鉴权。
+func (h *Handler) download(w http.ResponseWriter, r *http.Request, id string) {
+	uid, e := h.user(r)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	if !validFileID(id) {
+		writeErr(w, newErr(ErrFileNotFound, "file_id 非法"))
+		return
+	}
+	row, e := h.loadOwnFile(r.Context(), id, uid)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	switch row.Status {
+	case "deleted":
+		writeErr(w, newErr(ErrFileRecycled, "文件已回收(§5.2);引导重传,禁止死循环重试"))
+		return
+	case "uploading":
+		writeErr(w, newErr(ErrFileNotReady, "文件未 complete(§5.1)"))
+		return
+	}
+	f, err := h.blobs.openMain(id)
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "打开主对象: "+err.Error()))
+		return
+	}
+	defer f.Close()
+	w.Header().Set("ETag", `"`+row.SHA256+`"`)
+	http.ServeContent(w, r, id, time.Time{}, f) // ModTime 置零跳过日期条件
+}
+
+// ---------------------------------------------------------------- 对账辅助
+
+// gapChunks 连续性/总量对账(chunkDigests 按已收片稠密返回;稀疏缺片由
+// digestChunks 读物理片检出):规则=除末片外等长(片长=首片),总和=声明大小;
+// 违规片进 bad;总量不符且等长规则未命中时列末片(重传末片重算,§5.1 bad_chunks 语义)。
+func gapChunks(n int, sizes []int64, declared int64) []int {
+	bad := make([]int, 0, 2)
+	if n == 0 || len(sizes) < n {
+		return bad // 空/畸形由调用方先行处理
+	}
+	unit := sizes[0]
+	for i := 0; i < n-1; i++ {
+		if sizes[i] != unit {
+			bad = append(bad, i)
+		}
+	}
+	if sizes[n-1] > unit {
+		bad = append(bad, n-1)
+	}
+	var sum int64
+	for _, s := range sizes {
+		sum += s
+	}
+	if sum != declared && len(bad) == 0 {
+		bad = append(bad, n-1)
+	}
+	return bad
+}
+
+// digestChunks 逐片实测物理文件 sha256(与 DB 记录比对由调用方做)+ 顺序累加整体哈希;
+// 物理片缺失记空串(≠记录哈希→自然进 bad_chunks),不中断流程。
+func (h *Handler) digestChunks(id string, n int) ([]string, string, *APIError) {
+	per := make([]string, n)
+	overall := sha256.New()
+	for i := 0; i < n; i++ {
+		f, err := h.blobs.readChunkStream(id, i)
+		if err != nil {
+			per[i] = "" // 缺失→空串,调用方比对落 bad
+			continue
+		}
+		hs := sha256.New()
+		if _, err := io.Copy(io.MultiWriter(hs, overall), f); err != nil {
+			f.Close()
+			return nil, "", newErr(ErrInternal, "读分片: "+err.Error())
+		}
+		f.Close()
+		per[i] = hex.EncodeToString(hs.Sum(nil))
+	}
+	return per, hex.EncodeToString(overall.Sum(nil)), nil
+}
+
+// containsInt 判片号是否已在 bad 表(§5.1 去重追加)。
+func containsInt(list []int, v int) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// sortInts bad_chunks 升序输出(响应稳定,§5.1)。
+func sortInts(a []int) { sort.Ints(a) }
+// __APPEND__
+
+
+
