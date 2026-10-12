@@ -1,0 +1,198 @@
+// Package adapters:进程装配用的薄适配器(P1 收口集成)。
+// 本包把 *store.DB / *auth.Service 接成 api.Store / api.Authenticator
+// 小接口(见 internal/api/doc.go)——api 包自身不 import store/auth,
+// 解耦在这里收口。约定:
+//   - "会话/目标行不存在"归一化为 ErrConvMissing:串携带 api 私有哨兵
+//     errConvMissing(doc.go)全文与 store 侧 "store: 未找到"(api/errors.go
+//     storeErrToCode 双串匹配);errors.Is 亦可判;
+//   - auth 失败必须回 *auth.Error 形态("ERR_XXX: ..." 前缀),
+//     api.handleAuth 走 authErrToCode 前缀解析(§7)。
+package adapters
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+
+	"imtree/internal/api"
+	"imtree/internal/store"
+)
+
+// ErrConvMissing 适配器侧"会话/目标行不存在"归一化哨兵(可 errors.Is)。
+// 串构造对齐 api:前半 = api/doc.go errConvMissing.Error() 原文,后半保留
+// store 底层错误(含 "store: 未找到")→ api storeErrToCode 两条 Contains 皆命中。
+var ErrConvMissing = errors.New("api: 会话或目标行不存在")
+
+// StoreAdapter 把 *store.DB 适配为 api.Store 七方法(接口全集见
+// internal/api/doc.go)。无状态,值即句柄;并发安全随 store.DB。
+type StoreAdapter struct {
+	DB *store.DB
+}
+
+// 编译期断言:适配器必须满足 api 的存储小接口。
+var _ api.Store = (*StoreAdapter)(nil)
+
+// NewStoreAdapter 构造适配器;不做 nil 检查(api 层缺依赖回 ERR_INTERNAL 兜底)。
+func NewStoreAdapter(db *store.DB) *StoreAdapter { return &StoreAdapter{DB: db} }
+
+// unwrapConv 把 store 侧"未找到"类错误归一化为 ErrConvMissing 语义,其余直通。
+func unwrapConv(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%w(store: 未找到: %v)", ErrConvMissing, err)
+	}
+	return err
+}
+
+// userPrincipalPrefix api 主凭证串前缀(与 internal/auth/auth.go userPrefix
+// 同值;auth 该常量私有,此处按 PROTOCOL §2.3 文本重复,申报联动)。
+const userPrincipalPrefix = "user:"
+
+// stripPrincipal "user:<id>" → "<id>";裸 id 直通。
+func stripPrincipal(id string) string { return strings.TrimPrefix(id, userPrincipalPrefix) }
+
+// principalOf "<id>" → "user:<id>";已是主凭证串则直通。
+func principalOf(id string) string {
+	if strings.HasPrefix(id, userPrincipalPrefix) {
+		return id
+	}
+	return userPrincipalPrefix + id
+}
+
+// InsertMessage 直通 store.DB.InsertMessage(seq 事务内递增 + client_msg_id
+// 幂等,§4.1/§4.2);seq int64→uint64、duplicate 原样透传。sender_id 剥前缀
+// 后进库(schema messages.sender_id FK→users.id 存裸 id)。
+func (a *StoreAdapter) InsertMessage(convID, senderID, clientMsgID, kind, body,
+	attachments, head string, createdAt int64) (uint64, bool, error) {
+
+	seq, dup, err := a.DB.InsertMessage(context.Background(), convID,
+		stripPrincipal(senderID), clientMsgID, kind, body, attachments, head, createdAt)
+	if err != nil {
+		return 0, false, unwrapConv(err)
+	}
+	return uint64(seq), dup, nil
+}
+
+// RevokeTarget 撤回墓碑化(store.RevokeMessage:原地改写原行、不占新 seq,§4.3)。
+// store 侧不回传 seq,但目标即 (convID,targetSeq) → 成功时原样返回 targetSeq;
+// 目标行/会话不存在 → store.ErrNotFound → ErrConvMissing。重复撤回已墓碑行
+// 由 store 幂等吞掉(不报错)。
+func (a *StoreAdapter) RevokeTarget(convID string, targetSeq uint64, now int64) (uint64, error) {
+	if err := a.DB.RevokeMessage(context.Background(), convID, int64(targetSeq), now); err != nil {
+		return 0, unwrapConv(err)
+	}
+	return targetSeq, nil
+}
+
+// ConvExists conversations 表存在性判定(ERR_CONV_NOT_FOUND)。
+func (a *StoreAdapter) ConvExists(convID string) (bool, error) {
+	var one int
+	err := a.DB.QueryRow(context.Background(),
+		`SELECT 1 FROM conversations WHERE id=?`, convID).Scan(&one)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// IsMember conversation_members 成员判定(ERR_NOT_MEMBER);userID 主凭证串剥前缀。
+func (a *StoreAdapter) IsMember(convID, userID string) (bool, error) {
+	var one int
+	err := a.DB.QueryRow(context.Background(),
+		`SELECT 1 FROM conversation_members WHERE conv_id=? AND user_id=?`,
+		convID, stripPrincipal(userID)).Scan(&one)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// MemberIDs 全部成员裸 id → 主凭证串("user:<id>"),与 Registry 会话键
+// (sess.UserID())同形态,保证 deliver→SessionsOf 对得上(§4.5)。
+func (a *StoreAdapter) MemberIDs(convID string) ([]string, error) {
+	rows, err := a.DB.Query(context.Background(),
+		`SELECT user_id FROM conversation_members WHERE conv_id=?`, convID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, principalOf(id))
+	}
+	return ids, rows.Err()
+}
+
+// PullMessages 补拉:since_seq < seq ≤ since_seq+limit 升序含墓碑(§4.4);
+// 顺带取会话当前 seq(不存在 → ErrConvMissing)。NULL 列经 IFNULL 归一空串,
+// Tombstone = kind='revoke'(schema messages 表头,§4.3)。
+func (a *StoreAdapter) PullMessages(convID string, sinceSeq uint64, limit int) ([]api.MsgRow, uint64, error) {
+	var maxSeq int64
+	err := a.DB.QueryRow(context.Background(),
+		`SELECT seq FROM conversations WHERE id=?`, convID).Scan(&maxSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, 0, fmt.Errorf("%w(PullMessages: conversations %q)", ErrConvMissing, convID)
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+
+	rows, err := a.DB.Query(context.Background(),
+		`SELECT seq, IFNULL(sender_id,''), IFNULL(client_msg_id,''), kind,
+		        IFNULL(body,''), IFNULL(head,''), created_at
+		 FROM messages WHERE conv_id=? AND seq>? ORDER BY seq LIMIT ?`,
+		convID, sinceSeq, limit)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	out := make([]api.MsgRow, 0, limit)
+	for rows.Next() {
+		var r api.MsgRow
+		var seq, createdAt int64
+		if err := rows.Scan(&seq, &r.SenderID, &r.ClientMsgID, &r.Kind,
+			&r.Body, &r.Head, &createdAt); err != nil {
+			return nil, 0, err
+		}
+		r.Seq = uint64(seq)
+		r.CreatedAt = createdAt
+		r.Tombstone = r.Kind == "revoke" // §4.3:墓碑判定
+		// sender_id 库内裸 id → 主凭证串(PULL 回填后 §2.3 sender_id 语义)
+		if r.SenderID != "" {
+			r.SenderID = principalOf(r.SenderID)
+		}
+		out = append(out, r)
+	}
+	return out, uint64(maxSeq), rows.Err()
+}
+
+// MaxSeq 会话当前最大 seq(conversations.seq,§4.1 单真相)。
+func (a *StoreAdapter) MaxSeq(convID string) (uint64, error) {
+	var seq int64
+	err := a.DB.QueryRow(context.Background(),
+		`SELECT seq FROM conversations WHERE id=?`, convID).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("%w(MaxSeq: conversations %q)", ErrConvMissing, convID)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return uint64(seq), nil
+}

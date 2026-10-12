@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -42,6 +43,17 @@ func run() error {
 		"listen", cfg.ListenAddr,
 		"dataDir", cfg.DataDir,
 		"quota", cfg.Files.UserQuotaBytes)
+
+	// SchemaDir 兜底:默认相对 "db"(部署约定=二进制旁);CWD 找不到时退到
+	// 可执行文件同目录 db/(systemd/任意 cwd 下可跑)。
+	if _, err := os.Stat(filepath.Join(cfg.SchemaDir, "schema.sql")); err != nil {
+		if exe, e := os.Executable(); e == nil {
+			alt := filepath.Join(filepath.Dir(exe), "db")
+			if _, err := os.Stat(filepath.Join(alt, "schema.sql")); err == nil {
+				cfg.SchemaDir = alt
+			}
+		}
+	}
 
 	// ctx 在收到退出信号后取消,驱动写队列与后台任务收敛
 	ctx, cancel := context.WithCancel(context.Background())

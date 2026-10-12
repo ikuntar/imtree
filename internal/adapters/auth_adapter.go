@@ -1,0 +1,192 @@
+// auth_adapter.go:*auth.Service → api.Authenticator 分派薄适配。
+// Authenticate(method,p) 按 §2.3 method 词表分派:
+//   - password:     users 表按 name 查(pass_hash 校验,占位比对见下)→ IssuePair;
+//   - access_token: VerifyAccess;过期(TV-06)回退 Rotate 换新对(§3.1 滑动续期);
+//   - l1_token:     proof 指纹 BindL1 首用绑定(TV-12)→ RedeemL1 消耗 → IssuePair;
+//   - node_cert:    二期,占位返回类型化错误(§7 前缀映射生效);
+//   - 其余(agent_token 等未知 method)→ ERR_NOT_AUTHENTICATED。
+//
+// 失败错误一律 *auth.Error 或其派生("ERR_XXX: …" 串形态,api.authErrToCode
+// 前缀解析,§7);UserID 统一主凭证串 "user:<id>"(§2.3 AUTH_OK.user_id)。
+package adapters
+
+import (
+	"context"
+	"crypto/subtle"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"imtree/internal/api"
+	"imtree/internal/auth"
+	"imtree/internal/frame"
+	"imtree/internal/store"
+)
+
+// AuthAdapter 鉴权面适配:凭证服务 + 裸库句柄(users 直查用)。
+type AuthAdapter struct {
+	Svc *auth.Service
+	DB  *store.DB
+	// VerifyPassword pass_hash 校验策略注入位。默认 placeholderVerify:
+	// 恒定时间全等比对。申报:pass_hash 编码格式(P1 未拍板 argon2id/bcrypt,
+	// schema.sql 注「格式由应用约定」),接真 KDF 属后续里程碑,接线在 main.go
+	// 替换本字段即可。
+	VerifyPassword func(passHash, password string) bool
+}
+
+var _ api.Authenticator = (*AuthAdapter)(nil)
+
+// NewAuthAdapter 组装;svc/db 必须非 nil(auth.NewService 已强检查 Sign/Verify)。
+func NewAuthAdapter(svc *auth.Service, db *store.DB) *AuthAdapter {
+	return &AuthAdapter{Svc: svc, DB: db, VerifyPassword: placeholderVerify}
+}
+
+// placeholderVerify 占位:恒定时间全等(不做 KDF;待主会话拍板编码后替换)。
+func placeholderVerify(passHash, password string) bool {
+	return subtle.ConstantTimeCompare([]byte(passHash), []byte(password)) == 1
+}
+
+// Authenticate api 前置闸已做 Validate(proto_version/method/device_id 必填)。
+func (a *AuthAdapter) Authenticate(method string, p *frame.AuthPayload) (*api.AuthenticateResult, error) {
+	ctx := context.Background()
+	deviceID := *p.DeviceID
+
+	switch method {
+	case "password":
+		return a.authPassword(ctx, p, deviceID)
+	case "access_token":
+		return a.authAccessToken(ctx, p, deviceID)
+	case "l1_token":
+		return a.authL1(ctx, p, deviceID)
+	case "node_cert":
+		// TODO(P2):节点互信证书(mTLS 通道内 cert 校验,DB nodes 表),先占位拒。
+		return nil, &auth.Error{Code: auth.ErrCodeNotAuthenticated,
+			Message: "node_cert 登录二期接线,当前未启用"}
+	default: // agent_token 及未知 method(§2.3 词表外一律拒)
+		return nil, &auth.Error{Code: auth.ErrCodeNotAuthenticated,
+			Message: fmt.Sprintf("不支持的 method %q(§2.3)", method)}
+	}
+}
+
+// authPassword 查 users(name 唯一性 schema 未加 UNIQUE,取首个命中行;申报)
+// → pass_hash 校验 → UpsertDevice(元数据登记)→ IssuePair(access+refresh,§3.1)。
+func (a *AuthAdapter) authPassword(ctx context.Context, p *frame.AuthPayload, deviceID string) (*api.AuthenticateResult, error) {
+	if p.Username == "" || p.Password == "" {
+		return nil, auth.ErrNotAuthenticated
+	}
+	var uid, passHash string
+	err := a.DB.QueryRow(ctx,
+		`SELECT id, pass_hash FROM users WHERE name=? LIMIT 1`, p.Username).
+		Scan(&uid, &passHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		// 不区分「无此人/口令错」(防枚举,同 auth 码口径)
+		return nil, auth.ErrUserNotFound
+	}
+	if err != nil {
+		return nil, &auth.Error{Code: auth.ErrCodeInternal, Message: fmt.Sprintf("查用户: %v", err)}
+	}
+	if !a.VerifyPassword(passHash, p.Password) {
+		return nil, auth.ErrUserNotFound
+	}
+	return a.issuePair(ctx, uid, deviceID)
+}
+
+// resultWithPair 以新签发双凭证组装 AUTH_OK(§2.3 access/refresh/expires_at)。
+func (a *AuthAdapter) resultWithPair(uid, deviceID string, pair *auth.TokenPair) *api.AuthenticateResult {
+	exp := time.Unix(pair.ExpiresAt, 0).UTC().Format(time.RFC3339)
+	ok := &frame.AuthOKPayload{
+		AccessToken:  pair.AccessToken,
+		RefreshToken: pair.RefreshToken,
+		ExpiresAt:    &exp,
+	}
+	return &api.AuthenticateResult{
+		AuthResult: api.AuthResult{UserID: "user:" + uid, ExpiresAt: exp},
+		OK:         ok,
+	}
+}
+
+// authAccessToken 双义(§3.1):token 为有效 access→断线重连免密复用;
+// 否则按 refresh 轮换换新对(过期/吊销语义由 Rotate 精确返回,含 TV-07 重用检测)。
+func (a *AuthAdapter) authAccessToken(ctx context.Context, p *frame.AuthPayload, deviceID string) (*api.AuthenticateResult, error) {
+	if p.Token == "" {
+		return nil, auth.ErrNotAuthenticated
+	}
+	if claims, err := a.Svc.VerifyAccess(ctx, p.Token); err == nil {
+		uid, uerr := uidFromSub(claims.Sub)
+		if uerr != nil {
+			return nil, uerr
+		}
+		exp := time.Unix(claims.Exp, 0).UTC().Format(time.RFC3339)
+		return &api.AuthenticateResult{
+			AuthResult: api.AuthResult{UserID: "user:" + uid, ExpiresAt: exp},
+			OK:         &frame.AuthOKPayload{ExpiresAt: &exp}, // 复用现 access,不换新对
+		}, nil
+	}
+	pair, err := a.Svc.Rotate(ctx, p.Token) // refresh 续期(§3.1 滑动)
+	if err != nil {
+		return nil, err // Rotate 的错已含 expired/revoked/重用语义
+	}
+	uid, uerr := uidFromSub(mustSub(a.Svc, ctx, pair.AccessToken))
+	if uerr != nil {
+		// 轮换成功但反查主体失败属内部异常;从原 token 解主体兜底
+		if c, e := a.Svc.VerifyAccess(ctx, pair.AccessToken); e == nil {
+			uid, uerr = uidFromSub(c.Sub)
+		}
+		if uerr != nil {
+			return nil, uerr
+		}
+	}
+	return a.resultWithPair(uid, deviceID, pair), nil
+}
+
+// authL1 一次性核销码登录(§3.2 两段式):proof 公钥指纹首用绑定(TV-12,换 kid
+// 再绑=ERR_DEVICE_MISMATCH)→ RedeemL1 消耗(单事务防双花)→ IssuePair。
+func (a *AuthAdapter) authL1(ctx context.Context, p *frame.AuthPayload, deviceID string) (*api.AuthenticateResult, error) {
+	if p.Token == "" || p.Proof == nil {
+		return nil, auth.ErrNotAuthenticated // L1 首用必须携带 proof(§3.2)
+	}
+	kid, err := auth.KidFingerprint(p.Proof.Pubkey)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.Svc.BindL1(ctx, p.Token, kid); err != nil {
+		return nil, err // 过期/换 kid(TV-12)语义在 BindL1
+	}
+	uid, err := a.Svc.RedeemL1(ctx, p.Token)
+	if err != nil {
+		return nil, err
+	}
+	return a.issuePair(ctx, uid, deviceID)
+}
+
+// issuePair 登录收尾:设备登记(同 device_id 顶号由 api 注册表踢线,§3.4)→
+// 签发 L2 双凭证(§3.1)。
+func (a *AuthAdapter) issuePair(ctx context.Context, uid, deviceID string) (*api.AuthenticateResult, error) {
+	if _, err := a.Svc.UpsertDevice(ctx, uid, deviceID, "", ""); err != nil {
+		return nil, err
+	}
+	pair, err := a.Svc.IssuePair(ctx, uid, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	return a.resultWithPair(uid, deviceID, pair), nil
+}
+
+// uidFromSub "user:<id>" → <id>(§2.3 principal 语义)。
+func uidFromSub(sub string) (string, error) {
+	if len(sub) > 5 && sub[:5] == "user:" {
+		return sub[5:], nil
+	}
+	return "", &auth.Error{Code: auth.ErrCodeNotAuthenticated, Message: "principal 形态非法"}
+}
+
+// mustSub 从 access 反查 sub(轮换路径兜底用;失败回空串)。
+func mustSub(svc *auth.Service, ctx context.Context, token string) string {
+	if c, err := svc.VerifyAccess(ctx, token); err == nil {
+		return c.Sub
+	}
+	return ""
+}
+
+// __APPEND_AUTH__
