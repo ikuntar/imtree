@@ -1,0 +1,118 @@
+// Package transport:帧会话的网络绑定(PROTOCOL §2.1)——把 internal/api 的
+// 会话循环(ServeConn)接到真实网络上:裸 TCP 监听 + WebSocket(/ws)升级。
+// 帧协议对传输字节级同构:TCP 是连续字节流,WS 按 §2.1 消息边界适配
+// (首条二进制消息=transport 握手字节,此后每条二进制消息恰好一帧)。
+// 本包只做网络装配,不碰帧语义/分发语义(那是 api/frame 包的职责)。
+package transport
+
+import (
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"sync"
+
+	"imtree/internal/api"
+)
+
+// TCPServer 裸 TCP 帧监听:Accept → 每连接 go api.Server.ServeConn。
+// 生命周期:Listen(占端口,可选 TLS 包一层)→ Serve(accept 循环,阻塞)→
+// Shutdown(关 listener + 掐断在活连接 + 等全部会话收敛,§优雅退出)。
+type TCPServer struct {
+	apiSrv *api.Server
+
+	mu      sync.Mutex
+	ln      net.Listener          // 已 Hold 的监听器(tlsCfg 非 nil 时是 tls.NewListener 包装)
+	conns   map[net.Conn]struct{} // 在活连接集(Shutdown 时逐个 Close 解锁读循环)
+	closed  bool
+	accepts sync.WaitGroup // 会话 goroutine 计数
+}
+
+// NewTCPServer 建 TCP 帧服务器;apiSrv 为帧会话装配根(api.NewServer 产物)。
+func NewTCPServer(apiSrv *api.Server) *TCPServer {
+	return &TCPServer{apiSrv: apiSrv, conns: map[net.Conn]struct{}{}}
+}
+
+// Listen 占住 addr 并开始监听;tlsCfg 非 nil 时用 tls.NewListener 包一层
+// (wss/裸 TLS 帧连接同一条 §2.1 字节流,协商前先跑 TLS 握手,协议层无感)。
+// 端口 ":0" 合法(测试),实际地址见 Addr()。
+func (t *TCPServer) Listen(addr string, tlsCfg *tls.Config) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("transport: TCP 监听 %s: %w", addr, err)
+	}
+	if tlsCfg != nil {
+		ln = tls.NewListener(ln, tlsCfg)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		_ = ln.Close()
+		return errors.New("transport: TCPServer 已关闭")
+	}
+	t.ln = ln
+	return nil
+}
+
+// Addr 实际监听地址(Listen 之后有效;未 Listen 回 nil)。
+func (t *TCPServer) Addr() net.Addr {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ln == nil {
+		return nil
+	}
+	return t.ln.Addr()
+}
+
+// Serve accept 循环(阻塞);每条连接起独立会话 goroutine,api.Server 负责
+// transport 协商(0x49)、帧分发与连接关闭。listener 被 Shutdown 关闭时正常返回。
+func (t *TCPServer) Serve() error {
+	for {
+		conn, err := t.ln.Accept()
+		if err != nil {
+			t.mu.Lock()
+			closed := t.closed
+			t.mu.Unlock()
+			if closed {
+				return nil // Shutdown 的预期退出路径
+			}
+			return fmt.Errorf("transport: accept: %w", err)
+		}
+		t.mu.Lock()
+		if t.closed { // 极窄竞态:Shutdown 与 accept 之间
+			t.mu.Unlock()
+			_ = conn.Close()
+			return nil
+		}
+		t.conns[conn] = struct{}{}
+		t.mu.Unlock()
+
+		t.accepts.Add(1)
+		go func() {
+			defer t.accepts.Done()
+			t.apiSrv.ServeConn(conn) // ServeConn 保证返回前 Close(conn)
+			t.mu.Lock()
+			delete(t.conns, conn)
+			t.mu.Unlock()
+		}()
+	}
+}
+
+// Shutdown 优雅关闭:标记关闭 → 关 listener(断新连接)→ 关全部在活连接
+// (解锁阻塞的读循环)→ 等会话 goroutine 收敛。幂等。
+func (t *TCPServer) Shutdown() error {
+	t.mu.Lock()
+	var err error
+	if !t.closed {
+		t.closed = true
+		if t.ln != nil {
+			err = t.ln.Close()
+		}
+		for c := range t.conns {
+			_ = c.Close()
+		}
+	}
+	t.mu.Unlock()
+	t.accepts.Wait()
+	return err
+}

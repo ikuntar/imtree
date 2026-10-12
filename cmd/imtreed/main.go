@@ -14,9 +14,14 @@ import (
 	"syscall"
 	"time"
 
+	"imtree/internal/adapters"
+	"imtree/internal/api"
+	"imtree/internal/auth"
 	"imtree/internal/config"
+	"imtree/internal/files"
 	"imtree/internal/pki"
 	"imtree/internal/store"
+	"imtree/internal/transport"
 )
 
 func main() {
@@ -73,14 +78,33 @@ func run() error {
 	}
 	logger.Info("PKI 就绪", "rootFingerprint", ca.RootFingerprint())
 
-	// ---- 4. HTTP/WS 监听(占位路由;协议帧见 PROTOCOL §4.2,后续里程碑接入) ----
+	// ---- 3.5 鉴权/会话/云盘服务装配(adapters 接线,全链路进网) ----
+	ring := pki.NewKeyRing(24 * time.Hour) // 双密钥重叠窗(PARAMS「凭证与 PKI」)
+	if err := ring.Rotate("k1"); err != nil {
+		return err
+	}
+	authSvc := auth.NewService(db, cfg, ring.Sign, ring.Verify)
+	if err := authSvc.Init(ctx); err != nil {
+		return err
+	}
+	apiSrv := api.NewServer(adapters.NewStoreAdapter(db), adapters.NewAuthAdapter(authSvc, db))
+	filesH, err := files.NewHandler(cfg, db)
+	if err != nil {
+		return err
+	}
+	go files.NewGCer(filesH).Run(ctx) // GC 循环(PROTOCOL §5.2/Q13)
+
+	// ---- 4. HTTP/WS/TCP 监听 ----
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-	// TODO(P2): POST /v1/ws WebSocket 升级,接入 PROTOCOL.md 帧编解码
-	// TODO(P2): REST 占位 /v1/auth /v1/conv /v1/files(文件状态机见 PARAMS)
+	filesH.Register(mux)                   // 云盘数据面(/files,PROTOCOL §5)
+	wsSrv := transport.NewWSServer(apiSrv) // WS 帧通道(/ws,PROTOCOL §2.1)
+	mux.Handle("/ws", wsSrv.Handler())
+	// TODO(P1 收尾): 管理/口令 REST(/v1/auth、/v1/admin,L1 签发/建号/邀请)
+	// TODO(P1 收尾): TLS 包装(HTTP+WS+TCP 统一套 pki 叶证书 tls.NewListener)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -88,10 +112,26 @@ func run() error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
 		logger.Info("HTTP 监听启动", "addr", cfg.ListenAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+
+	// 帧会话 TCP 监听(PROTOCOL §1;默认 :8444,IMTREE_FRAME_ADDR 覆盖)
+	frameAddr := os.Getenv("IMTREE_FRAME_ADDR")
+	if frameAddr == "" {
+		frameAddr = ":8444"
+	}
+	tcpSrv := transport.NewTCPServer(apiSrv)
+	if err := tcpSrv.Listen(frameAddr, nil); err != nil {
+		return err
+	}
+	go func() {
+		logger.Info("帧 TCP 监听启动", "addr", frameAddr)
+		if err := tcpSrv.Serve(); err != nil {
 			errCh <- err
 		}
 	}()
@@ -109,6 +149,8 @@ func run() error {
 
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout())
 	defer shutCancel()
+	_ = wsSrv.Shutdown()  // 掐 WS 在活连接并等会话收敛(http.Shutdown 不管 hijack)
+	_ = tcpSrv.Shutdown() // 关帧 TCP 监听与在连
 	if err := srv.Shutdown(shutCtx); err != nil {
 		logger.Warn("HTTP 优雅关闭超时", "err", err)
 	}
