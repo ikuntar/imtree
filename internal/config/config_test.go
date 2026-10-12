@@ -1,0 +1,114 @@
+// config 默认值测试:逐条钉死 PARAMS.md(2026-10-12 拍板版)关键默认值,
+// 防止实现期私改(AGENTS/PROTOCOL「文档先行」)。字段名以 internal/config 源码为准。
+package config
+
+import (
+	"testing"
+	"time"
+)
+
+// TestDefault_ParamValues 对 Default() 的拍板值逐项断言。
+// 清单内任务项:access 2h / refresh 7d / L1 15min~2h / agent 1h /
+// 单文件 100MB / 硬顶 4GB / 用户配额 2G / 水位 75/85/90/96。
+func TestDefault_ParamValues(t *testing.T) {
+	c := Default()
+
+	// ---- 凭证 TTL(PARAMS 凭证与 PKI 节 / PROTOCOL §3.1/§3.2、Q11) ----
+	if c.Tokens.AccessTTL.Duration != 2*time.Hour {
+		t.Errorf("access TTL = %v,期望 2h(§3.1)", c.Tokens.AccessTTL.Duration)
+	}
+	if c.Tokens.RefreshTTL.Duration != 7*24*time.Hour {
+		t.Errorf("refresh TTL = %v,期望 7d(§3.1)", c.Tokens.RefreshTTL.Duration)
+	}
+	if c.Tokens.L1MinTTL.Duration != 15*time.Minute {
+		t.Errorf("L1 下限 = %v,期望 15min(§3.2)", c.Tokens.L1MinTTL.Duration)
+	}
+	if c.Tokens.L1MaxTTL.Duration != 2*time.Hour {
+		t.Errorf("L1 上限 = %v,期望 2h(§3.2)", c.Tokens.L1MaxTTL.Duration)
+	}
+	if c.Tokens.AgentMaxTTL.Duration != 1*time.Hour {
+		t.Errorf("agent TTL = %v,期望 1h(Q11)", c.Tokens.AgentMaxTTL.Duration)
+	}
+
+	// ---- 文件大小(Q4 / DESIGN §4、§8;MiB/GiB 取源码常量口径) ----
+	if c.Files.MaxFileSizeBytes != 100*MiB {
+		t.Errorf("单文件上限 = %d,期望 100MB(Q4)", c.Files.MaxFileSizeBytes)
+	}
+	if c.Files.HardCapBytes != 4*GiB {
+		t.Errorf("硬顶 = %d,期望 4GB(Q4 显式落盘引导线)", c.Files.HardCapBytes)
+	}
+	if c.Files.UserQuotaBytes != 2*GiB {
+		t.Errorf("用户配额 = %d,期望 2G/人(Q14)", c.Files.UserQuotaBytes)
+	}
+
+	// ---- Q14 磁盘水位:75 提示 / 85 预测告警 / 90 写满保护 / 96 紧急回收 ----
+	if c.Disk.WarnPercent != 75 {
+		t.Errorf("水位提示 = %d,期望 75(Q14)", c.Disk.WarnPercent)
+	}
+	if c.Disk.PredictAlertPct != 85 {
+		t.Errorf("预测告警 = %d,期望 85(Q14)", c.Disk.PredictAlertPct)
+	}
+	if c.Disk.WriteProtectPct != 90 {
+		t.Errorf("写满保护 = %d,期望 90(Q14)", c.Disk.WriteProtectPct)
+	}
+	if c.Disk.EmergencyPct != 96 {
+		t.Errorf("紧急回收 = %d,期望 96(Q14)", c.Disk.EmergencyPct)
+	}
+}
+
+// TestDefault_ExtraFields 申报:以下断言不在任务清单内,但同属 Default()
+// 拍板值,顺手钉死防漂移(源码注释已锚 PARAMS 条目)。
+func TestDefault_ExtraFields(t *testing.T) {
+	c := Default()
+
+	// 水位并联剩余空间阈值 4G/2G/1G(Q14,源码字段 FreeWarnBytes 等)
+	if c.Disk.FreeWarnBytes != 4*GiB || c.Disk.FreeProtectBytes != 2*GiB ||
+		c.Disk.FreeEmergencyByte != 1*GiB {
+		t.Errorf("水位并联阈值 = %d/%d/%d,期望 4G/2G/1G(Q14)",
+			c.Disk.FreeWarnBytes, c.Disk.FreeProtectBytes, c.Disk.FreeEmergencyByte)
+	}
+	// 分片 8MiB(Q4)
+	if c.Files.ChunkSizeBytes != 8*MiB {
+		t.Errorf("分片 = %d,期望 8MiB(Q4)", c.Files.ChunkSizeBytes)
+	}
+	// refresh 累计 30d 强制重登(§3.1)、邀请 7d(Q10)、幂等窗 30d(§4.2)
+	if c.Tokens.RefreshForceRelogin.Duration != 30*24*time.Hour ||
+		c.Tokens.InviteTTL.Duration != 7*24*time.Hour ||
+		c.Tokens.IdempotencyWindow.Duration != 30*24*time.Hour {
+		t.Errorf("refresh 重登窗/邀请/幂等窗偏离拍板值(§3.1/Q10/§4.2)")
+	}
+	// PKI:根 10 年、叶 397 天、到期前 30 天换发(§3.3)
+	if c.PKI.RootValidity.Duration != 10*365*24*time.Hour ||
+		c.PKI.LeafValidityDays != 397 ||
+		c.PKI.RenewBefore.Duration != 30*24*time.Hour {
+		t.Errorf("PKI 默认值偏离(§3.3): root=%v leaf=%d renew=%v",
+			c.PKI.RootValidity.Duration, c.PKI.LeafValidityDays, c.PKI.RenewBefore.Duration)
+	}
+	// Q12 消息:4000 rune / 8 附件 / 64KB
+	if c.Messages.BodyMaxRunes != 4000 || c.Messages.AttachmentsMax != 8 ||
+		c.Messages.TotalMaxBytes != 64*1024 {
+		t.Errorf("消息上限偏离(Q12)")
+	}
+}
+
+// TestDefault_PassesValidate 默认值必须天然通过自身 Validate 门(不变量)。
+func TestDefault_PassesValidate(t *testing.T) {
+	if err := Default().Validate(); err != nil {
+		t.Fatalf("默认配置未过 Validate: %v", err)
+	}
+}
+
+// TestLoad_NoFileFallsBackToDefaults 无配置文件路径时 Load("") 应回落默认值
+// (隔离环境变量,保证 hermetic)。
+func TestLoad_NoFileFallsBackToDefaults(t *testing.T) {
+	t.Setenv("IMTREE_DATA_DIR", t.TempDir()) // 空目录 → 无 config.json
+	t.Setenv("IMTREE_LISTEN_ADDR", "")
+	c, err := Load("")
+	if err != nil {
+		t.Fatalf("Load(\"\") 无文件: %v", err)
+	}
+	if c.Tokens.AccessTTL.Duration != 2*time.Hour || c.Disk.EmergencyPct != 96 {
+		t.Errorf("Load 结果偏离默认拍板值(access=%v, emergency=%d%%)",
+			c.Tokens.AccessTTL.Duration, c.Disk.EmergencyPct)
+	}
+}
