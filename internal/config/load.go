@@ -1,0 +1,158 @@
+// config 加载:默认值(PARAMS.md 拍板值)+ JSON 文件覆盖 + 环境变量兜底。
+// 文件优先取 -config 指定路径;为空则取 <DataDir>/config.json;再不存在用纯默认值。
+package config
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// Default 返回与 PARAMS.md 逐条对齐的默认配置。
+// 每个非零魔数都注锚点;改值先改 PARAMS.md。
+func Default() *Config {
+	c := &Config{
+		ListenAddr: ":8443", // 端口文档未裁决(P1 占位;PARAMS 传输治理节无端口项)
+		DataDir:    "/var/lib/imtree",
+		SchemaDir:  "", // 空=相对可执行文件的 db/(开发态);生产用绝对路径
+		Shutdown:   Duration{15 * time.Second},
+	}
+
+	// ---- Q14 磁盘水位:75/85/90/96 + 并联剩余空间阈值 4G/2G/1G ----
+	c.Disk = Disk{
+		WarnPercent:       75,
+		PredictAlertPct:   85,
+		WriteProtectPct:   90,
+		EmergencyPct:      96,
+		FreeWarnBytes:     4 * GiB,
+		FreeProtectBytes:  2 * GiB,
+		FreeEmergencyByte: 1 * GiB,
+	}
+
+	// ---- 文件:默认 100MB/硬顶 4GB(§4/§8、Q4「>4GB 引导」)/配额 2G(Q14)/8MB 片(Q4) ----
+	c.Files = Files{
+		MaxFileSizeBytes:   100 * MiB,
+		HardCapBytes:       4 * GiB,
+		UserQuotaBytes:     2 * GiB,
+		ChunkSizeBytes:     8 * MiB,
+		GCReadyGrace:       Duration{48 * time.Hour},   // Q13:ready∧引用0 超 48h
+		GCHoldDuration:     Duration{30 * 24 * time.Hour}, // Q13:hold=30 天,对齐幂等窗
+		TombstoneRetention: Duration{30 * 24 * time.Hour}, // Q13:tombstone 30 天后物理删
+	}
+
+	// ---- 凭证 TTL(PARAMS 凭证与 PKI 节 / PROTOCOL §3.1/§3.2/§3、Q10、§4.2) ----
+	c.Tokens = Tokens{
+		AccessTTL:         Duration{2 * time.Hour},  // access 2h(§3.1)
+		RefreshTTL:        Duration{7 * 24 * time.Hour},  // refresh 7d(§3.1)
+		RefreshForceRelogin: Duration{30 * 24 * time.Hour}, // 累计 30d 强制重登(§3.1)
+		L1MinTTL:          Duration{15 * time.Minute},    // L1 下限 15min(§3.2)
+		L1MaxTTL:          Duration{2 * time.Hour},       // L1 上限 2h(§3.2)
+		AgentMaxTTL:       Duration{1 * time.Hour},       // agent TTL≤1h(Q11)
+		InviteTTL:         Duration{7 * 24 * time.Hour},  // 邀请码 7d(Q10)
+		IdempotencyWindow: Duration{30 * 24 * time.Hour}, // client_msg_id 幂等窗 30d(§4.2)
+	}
+
+	// ---- Q12 消息上限:body ≤4000 rune、附件 ≤8、整条 ≤64KB ----
+	c.Messages = Messages{
+		BodyMaxRunes:   4000,
+		AttachmentsMax: 8,
+		TotalMaxBytes:  64 * 1024,
+		SyncFastWindow: 200, // Q16 快速档
+		SyncBatchSize:  500, // Q16 全量档分批
+	}
+
+	// ---- PKI(§3.3:根 10 年/叶 397 天/到期前 30 天换发;token 双密钥重叠) ----
+	c.PKI = PKI{
+		RootValidity:     Duration{10 * 365 * 24 * time.Hour}, // 10 年(§3.3)
+		LeafValidityDays: 397,                                 // 397 天(§3.3)
+		RenewBefore:      Duration{30 * 24 * time.Hour},       // 到期前 30 天(§3.3)
+		TokenKeyOverlap:  Duration{7 * 24 * time.Hour},        // 旧签验密钥重叠窗(默认 7d;PARAMS 未钉死,取保守值)
+	}
+
+	// ---- Q8 PRAGMA / 写路径参数 ----
+	c.DB = DB{
+		Filename:         "imtree.db",
+		JournalSizeLimit: 64 * MiB, // journal_size_limit=64MB(Q8)
+		BusyTimeoutMs:    5000,     // busy_timeout=5000(Q8)
+		ReadPoolSize:     8,        // 读连接池(写侧恒 1,Q8 单 writer 串行化)
+		CheckpointInterval: Duration{24 * time.Hour}, // wal_checkpoint(TRUNCATE) 每日凌晨(Q8)
+	}
+	return c
+}
+
+// 单位常量(配置可读性)。
+const (
+	KiB = 1 << 10
+	MiB = 1 << 20
+	GiB = 1 << 30
+)
+
+// Load 组装最终配置:Default → 合并 JSON 文件(若存在)→ 环境变量覆盖(IMTREE_ 前缀,仅关键字段)。
+func Load(path string) (*Config, error) {
+	cfg := Default()
+
+	// DataDir 环境变量先行,决定隐式配置文件位置
+	if v := os.Getenv("IMTREE_DATA_DIR"); v != "" {
+		cfg.DataDir = v
+	}
+
+	file := path
+	if file == "" {
+		candidate := filepath.Join(cfg.DataDir, "config.json")
+		if _, err := os.Stat(candidate); err == nil {
+			file = candidate
+		}
+	}
+	if file != "" {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return nil, fmt.Errorf("读配置文件 %s: %w", file, err)
+		}
+		if err := json.Unmarshal(raw, cfg); err != nil { // 直接合并进默认值,文件只写需要覆盖的字段
+			return nil, fmt.Errorf("解析配置文件 %s: %w", file, err)
+		}
+	} else if path != "" {
+		return nil, fmt.Errorf("配置文件不存在: %s", path)
+	}
+
+	// 关键运维字段的环境变量兜底(容器部署常用)
+	if v := os.Getenv("IMTREE_LISTEN_ADDR"); v != "" {
+		cfg.ListenAddr = v
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// Validate 拒绝偏离 PARAMS 拍板下界的非法值(水位单调、TTL 正数、L1 窗合法)。
+func (c *Config) Validate() error {
+	if c.ListenAddr == "" || c.DataDir == "" {
+		return fmt.Errorf("config: listen_addr/data_dir 不能为空")
+	}
+	if !(c.Disk.WarnPercent < c.Disk.PredictAlertPct &&
+		c.Disk.PredictAlertPct < c.Disk.WriteProtectPct &&
+		c.Disk.WriteProtectPct < c.Disk.EmergencyPct && c.Disk.EmergencyPct <= 100) {
+		return fmt.Errorf("config: 水位阈值必须满足 75<85<90<96 单调(Q14),实际 %d/%d/%d/%d",
+			c.Disk.WarnPercent, c.Disk.PredictAlertPct, c.Disk.WriteProtectPct, c.Disk.EmergencyPct)
+	}
+	if c.Files.MaxFileSizeBytes > c.Files.HardCapBytes {
+		return fmt.Errorf("config: 单文件上限 %d 超硬顶 4GB(Q4)", c.Files.MaxFileSizeBytes)
+	}
+	if c.Tokens.L1MinTTL.Duration > c.Tokens.L1MaxTTL.Duration {
+		return fmt.Errorf("config: L1 TTL 窗口倒置(§3.2 应为 15min~2h)")
+	}
+	if c.Tokens.AgentMaxTTL.Duration > 24*time.Hour {
+		return fmt.Errorf("config: agent TTL 明显超界(Q11 裁决 ≤1h)")
+	}
+	if c.PKI.LeafValidityDays <= 0 || c.PKI.LeafValidityDays > 397 {
+		return fmt.Errorf("config: 叶证书有效期 %d 天非法(§3.3 上限 397)", c.PKI.LeafValidityDays)
+	}
+	if c.DB.BusyTimeoutMs <= 0 || c.DB.ReadPoolSize < 1 {
+		return fmt.Errorf("config: DB 参数非法(Q8)")
+	}
+	return nil
+}

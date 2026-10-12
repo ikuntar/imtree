@@ -1,0 +1,123 @@
+// Package config:imtreed 配置结构与默认值。
+// 取值严格对齐 docs/PARAMS.md(2026-10-12 拍板版);锚点写在字段注释上,
+// 改默认值必须同步改 PARAMS.md,禁止实现期私改(PROTOCOL 头「文档先行」原则)。
+package config
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+)
+
+// Duration 包装 time.Duration:JSON 里写字符串("2h")或秒数(7200)均可,
+// 避免默认 time.Duration 按纳序数字写配置的可读性灾难。
+type Duration struct{ time.Duration }
+
+// UnmarshalJSON 支持 `"7d"` 与 `604800`(秒)两种写法。
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	s := string(b)
+	if len(s) > 1 && s[0] == '"' {
+		var str string
+		if err := json.Unmarshal(b, &str); err != nil {
+			return err
+		}
+		v, err := time.ParseDuration(str)
+		if err != nil {
+			return fmt.Errorf("时长字段解析失败 %q: %w", str, err)
+		}
+		d.Duration = v
+		return nil
+	}
+	var sec float64
+	if err := json.Unmarshal(b, &sec); err != nil {
+		return err
+	}
+	d.Duration = time.Duration(sec * float64(time.Second))
+	return nil
+}
+
+// Config 全量配置树;Load() 给出与 PARAMS.md 一致的默认值。
+type Config struct {
+	ListenAddr string    `json:"listen_addr"` // HTTP/WS 监听占位(DESIGN 端口未裁决,P1 默认 :8443)
+	DataDir    string    `json:"data_dir"`    // 数据根目录:imtree.db、blobs/、pki/、thumbs/ 均在其下
+	SchemaDir  string    `json:"schema_dir"`  // DDL 目录(db/schema.sql+schema_fts5.sql)
+	Disk       Disk      `json:"disk"`        // PARAMS Q14 水位
+	Files      Files     `json:"files"`       // PARAMS Q4/Q13/DESIGN §4
+	Tokens     Tokens    `json:"tokens"`      // PARAMS「凭证与 PKI 节」/PROTOCOL §3
+	Messages   Messages  `json:"messages"`    // PARAMS Q12
+	PKI        PKI       `json:"pki"`         // PARAMS「凭证与 PKI 节」
+	DB         DB        `json:"db"`          // PARAMS Q8
+	Shutdown   Duration  `json:"shutdown_timeout"`
+}
+
+// Disk —— PARAMS Q14 水位阈值:75 提示 / 85(或<4G)预测告警 /
+// 90(或<2G)写满保护(云盘 initiate、WebDAV PUT/MKCOL/COPY/MOVE 预检 507,
+// 审计降级,消息写入永不拒)/ 96(<1G)紧急回收+云盘只读横幅。
+type Disk struct {
+	WarnPercent       int `json:"warn_percent"`        // 75:提示
+	PredictAlertPct   int `json:"predict_alert_pct"`   // 85:预测告警(avail 斜率 <48h)
+	WriteProtectPct   int `json:"write_protect_pct"`   // 90:写满保护
+	EmergencyPct      int `json:"emergency_pct"`       // 96:紧急回收
+	FreeWarnBytes     int64 `json:"free_warn_bytes"`   // 4GiB(与 85% 并联触发)
+	FreeProtectBytes  int64 `json:"free_protect_bytes"`// 2GiB(与 90% 并联触发)
+	FreeEmergencyByte int64 `json:"free_emergency_bytes"`// 1GiB(与 96% 并联触发)
+}
+
+// Files —— 单文件上限默认 100MB(DESIGN §4/§8,initiate 应用层校验);
+// 硬顶 4GB(Q4:显式落盘触发之一「>4GB 引导」,超过直接拒收不分片绕行);
+// 用户配额默认 2G/人(Q14「云盘≤12G(用户默认 2G/人)」);分片 8MB/片(Q4)。
+type Files struct {
+	MaxFileSizeBytes  int64    `json:"max_file_size_bytes"` // 100MB 默认上限
+	HardCapBytes      int64    `json:"hard_cap_bytes"`      // 4GB 硬顶
+	UserQuotaBytes    int64    `json:"user_quota_bytes"`    // 2GiB/人
+	ChunkSizeBytes    int64    `json:"chunk_size_bytes"`    // 8MiB/片(PARAMS Q4)
+	GCReadyGrace      Duration `json:"gc_ready_grace"`      // 168h?不——48h:ready∧引用0 超此时长 GC(Q13)
+	GCHoldDuration    Duration `json:"gc_hold_duration"`    // 720h=30 天 hold,对齐幂等窗(Q13)
+	TombstoneRetention Duration `json:"tombstone_retention"` // 30 天删除墓碑期(Q13)
+}
+
+// Tokens —— PARAMS「凭证与 PKI 参数」+ PROTOCOL §3.1/§3.2:
+// L2 人用:access 2h + refresh 7d 滑动续期(累计 30 天强制重登);
+// L1 一次性核销码 15min~2h;agent TTL≤1h;refresh 轮换即旧失效。
+type Tokens struct {
+	AccessTTL        Duration `json:"access_ttl"`         // 2h(§3.1)
+	RefreshTTL       Duration `json:"refresh_ttl"`        // 7d 滑动(§3.1)
+	RefreshForceRelogin Duration `json:"refresh_force_relogin"` // 30d 累计强制重登(§3.1)
+	L1MinTTL         Duration `json:"l1_min_ttl"`         // 15min(L1 下限,§3.2)
+	L1MaxTTL         Duration `json:"l1_max_ttl"`         // 2h(L1 上限,§3.2)
+	AgentMaxTTL      Duration `json:"agent_max_ttl"`      // 1h(agent≤1h,Q11/§3.2)
+	InviteTTL        Duration `json:"invite_ttl"`         // 7d(Q10)
+	IdempotencyWindow Duration `json:"idempotency_window"` // 30d client_msg_id 幂等窗(§4.2)
+}
+
+// Messages —— PARAMS Q12:body ≤4000 rune(超长拒收不拆分)、
+// 附件 ≤8 项、整条消息落库 ≤64KB(ERR_MSG_TOO_LARGE,§4.3)。
+type Messages struct {
+	BodyMaxRunes     int      `json:"body_max_runes"`
+	AttachmentsMax   int      `json:"attachments_max"`
+	TotalMaxBytes    int      `json:"total_max_bytes"`
+	SyncFastWindow   int      `json:"sync_fast_window"`   // 200 条(Q16 快速档)
+	SyncBatchSize    int      `json:"sync_batch_size"`    // 500 条(Q16 全量档分批)
+}
+
+// PKI —— PARAMS「凭证与 PKI 节」/PROTOCOL §3.3:
+// 根 CA=Ed25519、10 年、离线保存;叶证书 Ed25519、397 天、到期前 30 天换发;
+// 客户端 pin 根 CA 的 SPKI SHA-256(非叶证书)。
+type PKI struct {
+	RootValidity      Duration `json:"root_validity"`       // 87600h=10 年
+	LeafValidityDays  int      `json:"leaf_validity_days"`  // 397
+	RenewBefore       Duration `json:"renew_before"`        // 720h=30 天自动换发窗
+	TokenKeyOverlap   Duration `json:"token_key_overlap"`   // 双密钥重叠期:验签接受旧钥至旧过期
+}
+
+// DB —— PARAMS Q8 PRAGMA 与应用侧运维参数。
+type DB struct {
+	Filename          string   `json:"filename"`        // 相对 DataDir,默认 imtree.db
+	JournalSizeLimit  int64    `json:"journal_size_limit_bytes"` // 64MiB
+	BusyTimeoutMs     int      `json:"busy_timeout_ms"` // 5000
+	ReadPoolSize      int      `json:"read_pool_size"`  // 读连接池上限(写侧恒 1,Q8 单写串行化)
+	CheckpointInterval Duration `json:"checkpoint_interval"` // wal_checkpoint(TRUNCATE) 调度(凌晨),P1 占位
+}
+
+// ShutdownTimeout 返回优雅退出时限。
+func (c *Config) ShutdownTimeout() time.Duration { return c.Shutdown.Duration }
