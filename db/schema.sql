@@ -1,0 +1,411 @@
+-- ============================================================================
+-- imtree 数据层 DDL —— 标准 SQL 部分(云节点主库;客户端本地库可复用)
+--
+-- 来源依据(产品定义只活在文档里,本文件不新增裁决,只把裁决翻译成 DDL):
+--   docs/DESIGN.md   §7 数据模型(12 表骨架+判定点)、§3 三平面、§4 文件双模式、
+--                    §6 安全模型(委托凭证/jti 黑名单/审计)、§8 已决事项表
+--   docs/PARAMS.md   Q8 存储(SQLite WAL/PG 迁移触发点)、Q9 审计(哈希链/保留/
+--                    安全事件不可静默删)、Q10 邀请(invites 字段/单事务核销/
+--                    配额)、Q11 agent=L2 principal+scope 白名单+SVC_LIST、
+--                    Q12 消息 schema(kind/attachments/edited_at/编辑计数/墓碑)、
+--                    Q13 文件状态机(uploading|ready|linked|deleted、completed_at/
+--                    initiated_at/hold、GC 判据、tombstone 30 天)、Q16 同步
+--   docs/PROTOCOL.md §4 消息语义(seq/client_msg_id/head)、§5 文件与共享、§6 服务转发
+--
+-- SQLite 专有部分(FTS5 全文索引+触发器)隔离在 db/schema_fts5.sql,本文件不含
+-- 任何 SQLite 方言(无 PRAGMA/无 AUTOINCREMENT/无 STRICT),以便按 PARAMS Q8
+-- 的 5 个触发点迁移 PG。
+--
+-- 全局约定:
+--   1. 时间列统一 INTEGER unixepoch 秒(跨库无歧义;消息排序只认 seq,时间戳仅
+--      展示,DESIGN §8);迁 PG 可无损转 TIMESTAMPTZ。
+--   2. 主键一律应用生成 TEXT id(UUID/ULID),不用自增 → 迁 PG 不动数据。
+--   3. JSON 列(attachments/head/http_hints/detail)存 TEXT,不加 JSON CHECK
+--      (json_valid 是 SQLite 专有);迁 PG 建议改 JSONB。
+--   4. partial index(WHERE 子句)SQLite(≥3.8.0)与 PG 语法等价,本文件仅在
+--      语义明确可移植处使用;两库等价,迁 PG 无需改写。
+--   5. 布尔一律 INTEGER 0/1(避开 SQLite <3.23 无 TRUE/FALSE 关键字)。
+--   6. FK + ON DELETE CASCADE 两库均支持;SQLite 需连接级 PRAGMA foreign_keys=ON
+--      (属 SQLite 专有,不在本文件,由应用初始化设置)。
+--   7. 业务数值上限(body ≤4000 rune、附件 ≤8、整条消息 ≤64KB、群 ≤50 人、
+--      单文件 ≤100MB、配额、限速、邀请配额/周限)全部应用层校验,DDL 不背;
+--      DDL 只背"结构不变量"(枚举白名单、唯一性、主键)。
+--   8. messages 表不加 WITHOUT ROWID:rowid 是 schema_fts5.sql external-content
+--      的联接键,两文件必须配套。
+--   9. schema_version 表为本子代理添加的最小迁移簿(文档未裁决,无既有裁决可
+--      偏离;主会话如认为多余可删,已在最终答复中申报)。
+--  10. 骨架未给的簿记列(created_at/joined_at/linked_at 等 unixepoch 时间戳)
+--      按"每表可追溯"惯例补齐;均为附加列,不改变任何裁决语义,扩展列的逐条
+--      依据写在各表头注释,超出文档的软性添加在文件末尾"申报区"集中列出。
+--
+-- 未建表说明(避免发明,裁决未要求落库):UDP 4-tuple 伪连接表、presence/
+-- typing(内存,DESIGN §7)、限速计数(内存/Redis)、缩略图(files.thumbs_info
+-- 一列承载,Q12 "blurhash 不做(预留 info 字段)"→ blurhash 即预留于该 JSON)、
+-- jti 黑名单(grants.revoked 列承载,短时效自愈,Q11/§6)。
+-- ============================================================================
+
+-- ----------------------------------------------------------------------------
+-- users —— 骨架 DESIGN §7(id,name,pass_hash)。
+-- 扩展依据:§8 邀请制+管理员发码 → role(Q10 新账户默认无签发权,仅管理员);
+-- §4 云盘"每用户配额" + Q14 默认 2G/人 → quota_bytes。
+-- ----------------------------------------------------------------------------
+CREATE TABLE users (
+  id           TEXT PRIMARY KEY,               -- 应用生成 UUID/ULID
+  name         TEXT NOT NULL,                  -- 展示名;唯一性裁决未定,不加 UNIQUE
+  pass_hash    TEXT NOT NULL,                  -- argon2id/bcrypt 编码串,格式由应用约定
+  role         TEXT NOT NULL DEFAULT 'member'
+               CHECK (role IN ('admin','member')),
+  quota_bytes  INTEGER,                        -- 云盘配额(字节);NULL=用全局默认(Q14)
+  created_at   INTEGER NOT NULL                -- unixepoch 秒
+);
+
+-- ----------------------------------------------------------------------------
+-- devices —— 骨架 DESIGN §7(id,user_id,token_hash,last_seen,ua)。
+-- 扩展依据:PARAMS 凭证与 PKI(refresh 轮换即旧失效;旧 refresh 重用=泄露信号→
+-- 吊销该用户全部会话;改密/登出/管理员吊销 → token_hash 删除)、DESIGN §6
+-- 委托凭证"首次使用绑定客户端临时公钥"(cnf,DPoP 式)、Q11 agent 首用绑密钥、
+-- Q12 缩略图不计设备——本表只承载:绑定公钥+吊销位。
+-- ----------------------------------------------------------------------------
+CREATE TABLE devices (
+  id                 TEXT PRIMARY KEY,
+  user_id            TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash         TEXT,                    -- refresh token 哈希;吊销=置 NULL
+  bound_pubkey       TEXT,                    -- 首用绑定的临时公钥(cnf);NULL=未首用
+  bound_at           INTEGER,                 -- 首用绑定时间
+  refresh_rotated_at INTEGER,                 -- 最近一次 refresh 轮换(重用检测辅助)
+  revoked            INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1)),
+  last_seen          INTEGER,
+  ua                 TEXT,                    -- 客户端 UA/标识
+  created_at         INTEGER NOT NULL
+);
+CREATE INDEX idx_devices_user ON devices(user_id);
+CREATE INDEX idx_devices_token ON devices(token_hash);  -- 按 token 反查会话(jti 吊销路径)
+
+-- ----------------------------------------------------------------------------
+-- conversations —— 骨架 DESIGN §7(id,type[p2p|grp],seq)。
+-- seq=会话内已分配的最大 seq,事务内递增(§7 判定点:补拉空洞检测、未读、
+-- 回执游标三路共用这一个真相)。群上限 50 人=应用层(§8)。
+-- ----------------------------------------------------------------------------
+CREATE TABLE conversations (
+  id         TEXT PRIMARY KEY,
+  type       TEXT NOT NULL CHECK (type IN ('p2p','grp')),
+  seq        INTEGER NOT NULL DEFAULT 0 CHECK (seq >= 0),  -- seq 从 1 起分配
+  created_by TEXT REFERENCES users(id),
+  created_at INTEGER NOT NULL
+);
+
+-- ----------------------------------------------------------------------------
+-- conversation_members —— 骨架 DESIGN §7(conv_id,user_id,role,last_read_seq)。
+-- last_read_seq 按用户存(PROTOCOL §4"游标按用户存,设备级增量按各自 since_seq"),
+-- 消费:未读数、对方"已读"(DESIGN §7 判定点)。
+-- ----------------------------------------------------------------------------
+CREATE TABLE conversation_members (
+  conv_id       TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role          TEXT NOT NULL DEFAULT 'member'
+                CHECK (role IN ('owner','admin','member')),
+  last_read_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0),
+  joined_at     INTEGER NOT NULL,
+  PRIMARY KEY (conv_id, user_id)
+);
+CREATE INDEX idx_members_user ON conversation_members(user_id);  -- 反向查"我的会话列表"
+
+-- ----------------------------------------------------------------------------
+-- messages —— 骨架 DESIGN §7(conv_id,seq,sender_id,client_msg_id,body,head)
+-- + PK(conv_id,seq);扩展依据 PARAMS Q12 / PROTOCOL §4:
+--   kind: text|image|file|audio|video|edit|revoke
+--   attachments: JSON 数组 [{file_id,kind,name,mime,size,w?,h?,dur?,thumb_*?}]
+--   编辑 = 原地 UPDATE body + edited_at + edit_count(单真相,不用 Matrix 追加式)
+--   撤回 = 原地 kind='revoke' + 清空 body/attachments,**保留 seq 墓碑行,
+--          禁止物理删行**(否则补拉空洞检测/游标全崩)→ 应用层禁止 DELETE,
+--          DDL 无法强制禁删,在 FTS 触发器里体现为"墓碑不进索引"
+--   created_at: §8 时间戳以服务器为准,仅展示/按时间归档(Q16 全量档按时间分页)
+-- 应用层校验(不背进 DDL):body ≤4000 rune、整条落库 ≤64KB、附件 ≤8。
+-- ----------------------------------------------------------------------------
+CREATE TABLE messages (
+  conv_id       TEXT    NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  seq           INTEGER NOT NULL CHECK (seq >= 1),
+  sender_id     TEXT    REFERENCES users(id),      -- NULL=系统消息(邀请核销通知等未裁决,预留位申报)
+  client_msg_id TEXT,                              -- 客户端 UUID;幂等键
+  kind          TEXT    NOT NULL DEFAULT 'text'
+                CHECK (kind IN ('text','image','file','audio','video','edit','revoke')),
+  body          TEXT,                              -- revoke 墓碑置 NULL/'';≤4000 rune 应用层
+  attachments   TEXT,                              -- JSON 数组或 NULL;≤8 项应用层
+  head          TEXT,                              -- JSON:replace/del 位 + reply/mentions 预留(§8)
+  edited_at     INTEGER,                           -- Q12 编辑时间,NULL=从未编辑
+  edit_count    INTEGER NOT NULL DEFAULT 0 CHECK (edit_count >= 0),  -- Q12 编辑计数
+  created_at    INTEGER NOT NULL,
+  PRIMARY KEY (conv_id, seq)
+);
+-- client_msg_id 唯一索引 → 客户端重试去重(§7 判定点);幂等窗 30 天(§8)。
+-- 注:SQLite 与 PG 的 UNIQUE INDEX 均忽略 NULL,无需 IS NOT NULL 子句。
+CREATE UNIQUE INDEX ux_messages_client_msg ON messages(conv_id, client_msg_id);
+CREATE INDEX idx_messages_sender ON messages(sender_id, conv_id, seq);
+
+-- ----------------------------------------------------------------------------
+-- files —— 骨架 DESIGN §7(id,owner_id,conv_id,size,sha256,path,status)。
+-- 状态机(PARAMS Q13):uploading → ready → linked,deleted;
+--   ready→linked 置位与 messages INSERT 同一 SQLite 事务(单库红利)。
+-- GC 判据(Q13): (ready ∧ 引用 0 ∧ completed_at 超 48h)
+--               ∨ (uploading ∧ initiated_at 超 24h);分片(session)先删。
+--   → 用 idx_files_gc_ready / idx_files_gc_uploading 支撑扫描。
+-- hold/outbox 续命(Q13):POST /files/{id}/hold 或 initiate 带 expect_message=true,
+--   hold=30 天(对齐幂等窗)→ hold_until(=置位时刻+30d);到期应用自动回 ready;
+--   用户可主动 release(hold_until 直接置 NULL)。
+-- 删除先 tombstone 30 天再物理删(Q13)→ deleted_at。
+-- 引用计数:ref_count(消息 attachments 挂接 +1、墓碑/删除 -1,应用层维护;
+--   "引用 0"是 GC 判据的硬条件,故落列而非每次扫 messages)。
+-- 缩略图(Q12):服务端 complete 后异步生成,仅 image 一期,320/800 两档
+--   WebP/JPEG,EXIF 剥离,thumbs/<file_id>/,计入配额 → thumb_status +
+--   thumbs_info(JSON,blurhash 预留位)。
+-- 单文件默认上限 100MB(§4/§8)= initiate 时应用层校验,DDL 不背。
+-- ----------------------------------------------------------------------------
+CREATE TABLE files (
+  id             TEXT PRIMARY KEY,
+  owner_id       TEXT NOT NULL REFERENCES users(id),
+  conv_id        TEXT,                           -- NULL=私有区/未挂接;挂接后置目标会话
+  name           TEXT NOT NULL,
+  size           INTEGER NOT NULL CHECK (size >= 0),
+  sha256         TEXT NOT NULL,                  -- initiate 时声明,complete 时实测校验
+  path           TEXT NOT NULL,                  -- 存储相对路径(blobs/<id> 等,布局由应用约定)
+  mime           TEXT,
+  status         TEXT NOT NULL DEFAULT 'uploading'
+                 CHECK (status IN ('uploading','ready','linked','deleted')),
+  initiated_at   INTEGER NOT NULL,               -- initiate 时间(uploading 超 24h GC 判据)
+  completed_at   INTEGER,                        -- complete 校验通过时间(ready 超 48h GC 判据)
+  linked_at      INTEGER,                        -- ready→linked 同事务时写入
+  hold_until     INTEGER,                        -- outbox 续命到期时刻(Q13,30 天)
+  hold_reason    TEXT
+                 CHECK (hold_reason IS NULL OR hold_reason IN ('expect_message','manual')),
+  ref_count      INTEGER NOT NULL DEFAULT 0 CHECK (ref_count >= 0),  -- GC"引用 0"判据
+  deleted_at     INTEGER,                        -- tombstone 起点(30 天后物理删,Q13)
+  thumb_status   TEXT
+                 CHECK (thumb_status IS NULL OR thumb_status IN ('pending','done','failed','skipped')),
+                 -- complete 后置 pending(仅 image);非 image=skipped
+  thumbs_info    TEXT,                           -- JSON:{档位,格式,像素,大小…;blurhash 预留(Q12)}
+  created_at     INTEGER NOT NULL
+);
+CREATE INDEX idx_files_owner ON files(owner_id, status);      -- 配额结算(求和非 deleted 大小)
+CREATE INDEX idx_files_conv  ON files(conv_id, status) WHERE conv_id IS NOT NULL;
+CREATE INDEX idx_files_gc_ready ON files(status, completed_at, ref_count);   -- GC 判据 A
+CREATE INDEX idx_files_gc_uploading ON files(status, initiated_at);          -- GC 判据 B
+CREATE INDEX idx_files_tombstone ON files(status, deleted_at);               -- tombstone 到期物理删扫描
+
+-- ----------------------------------------------------------------------------
+-- file_chunks —— 骨架 DESIGN §7(file_id,idx,size,hash)。
+-- 分片 8MB/片、每上传并发 2-4 片(Q4);"分片(session)先删"(Q13 GC 顺序)——
+-- 应用层先删 chunks 行再删 files 行/块文件。
+-- ----------------------------------------------------------------------------
+CREATE TABLE file_chunks (
+  file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  idx     INTEGER NOT NULL CHECK (idx >= 0),
+  size    INTEGER NOT NULL CHECK (size >= 0),
+  hash    TEXT NOT NULL,                         -- 该片 sha256
+  received_at INTEGER,                            -- NULL=未收到(断点续传缺口)
+  PRIMARY KEY (file_id, idx)
+);
+CREATE INDEX idx_chunks_missing ON file_chunks(file_id, received_at);  -- complete 前查缺口
+
+-- ----------------------------------------------------------------------------
+-- nodes —— 骨架 DESIGN §7(id,name,addr,tunnel_status,pubkey)。
+-- 扩展依据:§3 云节点(树根)与局域网资源节点、节点证书云端签发(§6)、Q5 资源
+-- 节点上报 LAN 私网地址(同网直传防 hairpin 回环)、§7 判定点"资源→节点定位"。
+-- ----------------------------------------------------------------------------
+CREATE TABLE nodes (
+  id             TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  addr           TEXT,                           -- 公网可达地址(节点自报)
+  lan_addr       TEXT,                           -- LAN 私网通告地址(Q5 三段式候选提示)
+  type           TEXT NOT NULL DEFAULT 'lan'
+                 CHECK (type IN ('cloud','lan')), -- 树根=cloud(全库至多一条,应用层保证)
+  tunnel_status  TEXT NOT NULL DEFAULT 'down'
+                 CHECK (tunnel_status IN ('up','down')),  -- 出站长连接状态(心跳维护)
+  pubkey         TEXT NOT NULL,                  -- 节点证书公钥(Ed25519,PKI 节)
+  cert_serial    TEXT,                           -- 云端签发叶证书序列号(397 天,到期前 30 天换发)
+  cert_expires_at INTEGER,                       -- 到期即吊销(不做 CRL,节点吊销=主动不续签)
+  last_seen      INTEGER,
+  created_at     INTEGER NOT NULL
+);
+CREATE INDEX idx_nodes_status ON nodes(tunnel_status);       -- SVC_LIST 的 online 字段来源(Q11)
+
+-- ----------------------------------------------------------------------------
+-- shares —— 骨架 DESIGN §7(id,node_id,name,path,mode[dir|cloud],bind_conv)。
+-- 两类实体(§3/§4/§5):node_id 非空=局域网共享目录(WebDAV 流经,ACL=会话/群组);
+-- node_id 空 + file_id 非空=云盘共享链接(gateway 直出,不流经节点);二者恰居其一
+-- → 互斥 CHECK。bind_conv 空=未挂载(不向任何会话宣告,SVC_LIST 只发 bind_conv 非空
+-- 项;bind_conv 语义是 ACL 而非开关)。WebDAV 仅 Class 1+Range+ETag,无锁列(§8)。
+-- ----------------------------------------------------------------------------
+CREATE TABLE shares (
+  id         TEXT PRIMARY KEY,
+  node_id    TEXT REFERENCES nodes(id) ON DELETE CASCADE,    -- 共享目录:所在资源节点
+  file_id    TEXT REFERENCES files(id) ON DELETE SET NULL,   -- 云盘共享:指向文件
+  name       TEXT NOT NULL,                                  -- 挂载发现展示名
+  path       TEXT,                                           -- 节点上宿主路径(云盘共享=NULL)
+  mode       TEXT NOT NULL CHECK (mode IN ('dir','cloud')),
+  bind_conv  TEXT REFERENCES conversations(id) ON DELETE CASCADE,  -- NULL=未挂载;ACL=此会话
+  owner_id   TEXT REFERENCES users(id),                      -- 共享创建者(审计/回收)
+  created_at INTEGER NOT NULL,
+  CHECK ((node_id IS NULL) <> (file_id IS NULL)),            -- 恰居其一:node_id 与 file_id
+  CHECK ((mode = 'dir'  AND node_id IS NOT NULL)
+     OR  (mode = 'cloud' AND file_id IS NOT NULL))           -- mode 与实体一致
+);
+CREATE INDEX idx_shares_bindconv ON shares(bind_conv);       -- 挂载发现:按会话列举
+CREATE INDEX idx_shares_node ON shares(node_id) WHERE node_id IS NOT NULL;
+
+-- ----------------------------------------------------------------------------
+-- services —— 骨架 DESIGN §7(id,node_id,name,proto[tcp|udp|http],local_addr,bind_conv)。
+-- 扩展依据:§6 服务转发、Q11 SVC_LIST(原则"id 稳定 name 可弃"→ id 直接取
+-- 主键=注册即冻结;机器执行字段 spec 区缺省=最安全;描述字段永不参与鉴权)。
+-- proto 增 'ws'=HTTP/2 网页服务经隧道透传 WS 升级(见最终答复申报项,如需收敛可并
+-- 入 http)。local_addr 禁 localhost/link-local/多播/广播(Q6)=应用层注册校验。
+-- ----------------------------------------------------------------------------
+CREATE TABLE services (
+  id              TEXT PRIMARY KEY,             -- 稳定 id(注册即冻结;SVC_LIST 同名复用)
+  node_id         TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  name            TEXT,                         -- 可弃展示名(SVC_LIST.name)
+  proto           TEXT NOT NULL CHECK (proto IN ('tcp','udp','http','ws')),
+  local_addr      TEXT NOT NULL,                -- 节点局域网监听地址:port
+  bind_conv       TEXT REFERENCES conversations(id) ON DELETE CASCADE,  -- ACL 随会话
+  required_scope  TEXT NOT NULL DEFAULT 'svc:connect'
+                  CHECK (required_scope IN ('svc:connect')),  -- 白名单校验拒未知(Q11);禁 admin:*
+  access          TEXT NOT NULL DEFAULT 'auth'
+                  CHECK (access IN ('auth','public')),        -- 缺省=最安全(SVC_LIST.access)
+  http_hints      TEXT,                         -- JSON(SVC_LIST.http_hints?,仅 proto=http/ws)
+  direct_hint     TEXT NOT NULL DEFAULT 'auto'
+                  CHECK (direct_hint IN ('auto','lan','relay')), -- SVC_LIST.direct_hint
+  rps_limit       INTEGER,                      -- 预留 SVC_LIST.limits.rps(NULL=最安全)
+  conns_limit     INTEGER,                      -- 预留 SVC_LIST.limits.conns
+  desc            TEXT,                         -- 纯展示,永不参与鉴权(Q11)
+  registered_by   TEXT REFERENCES users(id),    -- 注册/摘除者(§9 审计:节点注册摘除必录)
+  registered_at   INTEGER NOT NULL,
+  removed_at      INTEGER                       -- NULL=活跃;软摘除保留稳定 id 位
+);
+CREATE UNIQUE INDEX ux_services_node_addr ON services(node_id, proto, local_addr)
+  WHERE removed_at IS NULL;                     -- 同节点同协议端口去重
+CREATE INDEX idx_services_bindconv ON services(bind_conv) WHERE removed_at IS NULL;  -- ACL 随会话
+CREATE INDEX idx_services_node ON services(node_id) WHERE removed_at IS NULL;        -- SVC_REG/发现按节点
+
+-- ----------------------------------------------------------------------------
+-- grants —— 骨架 DESIGN §7(id,principal,resource,perm,exp,jti)。
+-- 扩展依据:§6 委托凭证(签名+首用绑定+可撤销 jti 黑名单)、Q11 agent=L2 的
+-- principal 类型(signed(user, agent_id, scope, exp, jti, cnf)),scope 白名单
+-- {svc:connect,msg:send,file:read,file:write,dav:mount},禁 admin:*;agent TTL≤1h。
+-- principal: 'user:<id>' | 'agent:<id>'(Q11 审计 actor=`user:<id>/agent:<id>`)。
+-- resource: 'svc:<service_id>' | 'share:<share_id>' | 'file:<file_id>' | 'conv:<id>'
+--   (命名空间由应用统一;§7 判定点"grants 验签→挂载/下载/服务连接放行")。
+-- 消费路径:STREAM_OPEN → 网关验 grant(PROTOCOL §6);下载鉴权=grant+会话成员(§5)。
+-- ----------------------------------------------------------------------------
+CREATE TABLE grants (
+  id         TEXT PRIMARY KEY,
+  principal  TEXT NOT NULL,                     -- user:<id> / agent:<id>
+  resource   TEXT NOT NULL,                     -- 资源标识(svc:/share:/file:/conv:)
+  perm       TEXT NOT NULL
+             CHECK (perm IN ('svc:connect','msg:send','file:read','file:write','dav:mount')),
+             -- Q11 scope 白名单,DDL 级硬约束,拒未知
+  exp        INTEGER NOT NULL,                  --  unixepoch;L1 15min~2h,agent≤1h
+  jti        TEXT NOT NULL,                     -- 凭证唯一 id(撤销黑名单键)
+  issued_by  TEXT REFERENCES users(id),         -- 签发者(网页控制面发口令)
+  cnf_pubkey TEXT,                              -- 首用绑定的客户端临时公钥(§6/DPoP 式)
+  revoked    INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1)),  -- jti 黑名单落列(短时效自愈)
+  revoked_at INTEGER,
+  issued_at  INTEGER NOT NULL,
+  UNIQUE (jti)
+);
+CREATE INDEX idx_grants_expiry ON grants(exp);              -- 过期清扫(黑名单有界,§6)
+CREATE INDEX idx_grants_principal ON grants(principal, perm, exp);  -- 放行校验主查询
+CREATE INDEX idx_grants_resource ON grants(resource, perm);          -- 资源侧回收
+
+-- ----------------------------------------------------------------------------
+-- invites —— PARAMS Q10 逐字段(DESIGN §7 未列;§8"管理员发邀请码":
+-- 本表按任务书"若 DESIGN 未列 invites 以 PARAMS 为准"建之)。
+-- 核销单事务:UPDATE … SET status='redeemed' WHERE status='pending' AND
+-- use_count<max_uses,affected=0 即失败(防并发双花)→ 该 UPDATE 走 PK/部分索引。
+-- 码只存哈希(code_hash,明文不落库);expires_at 默认 7d。
+-- ----------------------------------------------------------------------------
+CREATE TABLE invites (
+  id          TEXT PRIMARY KEY,
+  code_hash   TEXT NOT NULL,                    -- 邀请码哈希(明文只出现在二维码/文本)
+  issuer      TEXT NOT NULL REFERENCES users(id),           -- 仅管理员(role=admin 应用层校验)
+  max_uses    INTEGER NOT NULL DEFAULT 1 CHECK (max_uses >= 1),
+  use_count   INTEGER NOT NULL DEFAULT 0 CHECK (use_count >= 0),
+  expires_at  INTEGER NOT NULL,                 -- 创建 +7d(Q10)
+  status      TEXT NOT NULL DEFAULT 'pending'
+              CHECK (status IN ('pending','redeemed','expired','revoked')),
+  redeemed_by TEXT REFERENCES users(id),        -- 核销产生的新用户
+  created_at  INTEGER NOT NULL,
+  note        TEXT,                             -- 签发备注(审计/追溯)
+  UNIQUE (code_hash)
+);
+CREATE INDEX idx_invites_status_expiry ON invites(status, expires_at);  -- 过期清扫+待用查询
+CREATE INDEX idx_invites_issuer ON invites(issuer, created_at);         -- 每邀请人每周配额 5-10(Q10)
+
+-- ----------------------------------------------------------------------------
+-- audit_log —— 骨架 DESIGN §7(id,ts,actor,action,target) + PARAMS Q9 扩展:
+-- seq / prev_hash / entry_hash(SHA-256 哈希链,tamper-evident;链头周期签名存
+-- 独立文件,不宣称 tamper-proof——故本表是 append-only,撤销/修订不存在)。
+-- 分级必录(Q9):登录失败/grant 签发撤销/邀请码核销/管理员操作/节点注册摘除;
+-- STREAM_OPEN 必录但精简;不录 DATA 内容(哑管道)。
+-- 安全事件不可静默删(Q9):is_security_event + 硬 CHECK——deleted 状态仅允许
+-- 非安全事件(轮转删除由应用执行,此 CHECK 在 DDL 层兜底"绝不静默删安全事件")。
+-- 保留:热表 180 天(应用自管轮转)→ 归档 gzip JSONL;本表只承载热层。
+-- ----------------------------------------------------------------------------
+CREATE TABLE audit_log (
+  id              TEXT PRIMARY KEY,             -- 应用生成 id(事件 uuid)
+  seq             INTEGER NOT NULL UNIQUE CHECK (seq >= 1),  -- 全库单调递增链序(Q9)
+  ts              INTEGER NOT NULL,
+  actor           TEXT NOT NULL,                -- 'user:<id>'/'agent:<id>'/'system'/'ip:<addr>'(登录失败无主体时,Q11 actor 语义)
+  action          TEXT NOT NULL,                -- 事件码(login_fail/grant_issue/grant_revoke/
+                                                -- invite_redeem/admin_op/node_register/node_remove/
+                                                -- stream_open/rotate/delete… 词表应用层枚举)
+  target          TEXT,                         -- 资源标识(可空)
+  detail          TEXT,                         -- JSON,精简;禁 DATA 内容(§6/§9 哑管道)
+  is_security_event INTEGER NOT NULL DEFAULT 0 CHECK (is_security_event IN (0,1)),
+  prev_hash       TEXT,                         -- 上一条 entry_hash;首条 NULL
+  entry_hash      TEXT NOT NULL,                -- SHA-256(prev_hash || 本条规范化字节)
+  deleted         INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0,1)),  -- 归档后清理位
+  -- 硬约束兜底 Q9"绝不静默删安全事件":安全事件行永远不允许置 deleted=1,
+  -- 触顶回收(删非安全事件)之外的删除路径在 DDL 层直接封死。
+  CHECK (deleted = 0 OR is_security_event = 0)
+);
+CREATE INDEX idx_audit_ts ON audit_log(ts);                    -- 180 天热层轮转扫描
+CREATE INDEX idx_audit_actor_ts ON audit_log(actor, ts);       -- "谁/何时/什么"(§6)
+CREATE INDEX idx_audit_action ON audit_log(action, ts);        -- 分级事件查询(§9 验收"审计可查")
+
+-- ----------------------------------------------------------------------------
+-- schema_version —— 迁移簿(添加申报见头部约定 9;迁移脚本用,非产品表)
+-- ----------------------------------------------------------------------------
+CREATE TABLE schema_version (
+  version    INTEGER PRIMARY KEY,
+  applied_at INTEGER NOT NULL,
+  note       TEXT
+);
+
+-- ============================================================================
+-- 申报区:超出 DESIGN/PARAMS 明文裁决的软性添加(均可一行删改,不动其他表)
+-- ----------------------------------------------------------------------------
+-- A1. files.ref_count / thumb_status / thumbs_info / mime —— Q13 GC 判据含
+--     "引用 0"但未说引用计数落哪;落列避免每次全扫 messages.attachments。
+--     thumb_* 承载 Q12 缩略图一期(档位/EXIF 剥离/计入配额)。
+-- A2. files.hold_reason —— Q13 两种触发(expect_message / 主动 hold)需可区分,
+--     便于 release 与审计;若只要 hold_until 可删此列。
+-- A3. nodes.lan_addr / cert_serial / cert_expires_at —— Q5 判据"节点通告 LAN
+--     私网地址"必须有处存;证书序列/到期承载 PKI 节"到期前 30 天自动换发、
+--     节点吊销=主动不续签"。
+-- A4. shares 双实体设计(共享目录=node_id+path,云盘共享=file_id)+互斥 CHECK ——
+--     §7 骨架只给一行 shares(node_id,...,mode[dir|cloud]);mode='cloud' 时
+--     node_id 语义空缺,按 §4"云盘下载鉴权=会话成员资格"解释为云盘共享链接。
+--     ★ 若本意是"云盘共享也经云节点(树根)流经",应改为 node_id 恒指向云节点、
+--     file_id 恒非空——此为 DDL 阶段发现的骨架歧义,列入最终答复待拍板。
+-- A5. services.required_scope/access/http_hints/direct_hint/rps_limit/
+--     conns_limit/desc/removed_at —— 全部来自 Q11 SVC_LIST 信封字段;DDL 落列
+--     = Q11 "id(稳定)" 与 spec 区的持久化,rps/conns 仅预留列、限速权威在
+--     内存令牌桶(Q15)。
+-- A6. grants.revoked / revoked_at / cnf_pubkey / issued_by —— §6"可撤销
+--     (jti 黑名单)"+Q11"jti 黑名单共用"落到列;黑名单不另建表(短时效自愈,
+--     Q11;有界,§6)。
+-- A7. messages.sender_id 可 NULL —— 为"系统消息"预留(裁决未提,若不想要可改
+--     NOT NULL,应用注入 user_id=0 保留账号占位)。
+-- A8. devices.bound_pubkey / bound_at / refresh_rotated_at / revoked —— 凭证
+--     PKI 节"首用绑设备公钥/旧 refresh 重用检测/吊销"的落库面。
+-- A9. schema_version 表 —— 见头部约定 9。
+-- ============================================================================
