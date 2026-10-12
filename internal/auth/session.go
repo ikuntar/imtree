@@ -91,6 +91,7 @@ func (s *Service) Rotate(ctx context.Context, refreshToken string) (*TokenPair, 
 		return nil, err
 	}
 	var pair *TokenPair
+	var authErr error // 吊销类裁决:须**随事务提交**后再返回(回滚会撤销吊销写)
 	err = s.store.InTx(ctx, func(tx *sql.Tx) error {
 		var status, family string
 		var sessionSince int64
@@ -105,20 +106,22 @@ func (s *Service) Rotate(ctx context.Context, refreshToken string) (*TokenPair, 
 		}
 		switch status {
 		case "rotated":
-			// ★ 重用检测(TV-07):旧值再用=泄露 → 全会话吊销
+			// ★ 重用检测(TV-07):旧值再用=泄露 → 全会话吊销(提交后回错)
 			if err := s.revokeAllTx(ctx, tx, uid); err != nil {
 				return err
 			}
-			return newErr(ErrCodeTokenRevoked, "refresh 重用(泄露信号),已吊销该用户全部会话(TV-07)")
+			authErr = newErr(ErrCodeTokenRevoked, "refresh 重用(泄露信号),已吊销该用户全部会话(TV-07)")
+			return nil
 		case "revoked", "superseded":
 			return newErr(ErrCodeTokenRevoked, "凭证已吊销")
 		}
-		// active:累计 30 天强制重登(§3.1)
+		// active:累计 30 天强制重登(§3.1;吊销同样随事务提交)
 		if s.Now().Unix()-sessionSince > int64(sessionMaxAge/time.Second) {
 			if err := s.revokeAllTx(ctx, tx, uid); err != nil {
 				return err
 			}
-			return newErr(ErrCodeTokenExpired, "会话累计超 30 天,强制重新登录(§3.1)")
+			authErr = newErr(ErrCodeTokenExpired, "会话累计超 30 天,强制重新登录(§3.1)")
+			return nil
 		}
 		// 轮换:旧置 rotated,签新对(继承 family 与 session_since)
 		if _, err := tx.ExecContext(ctx,
@@ -142,6 +145,9 @@ func (s *Service) Rotate(ctx context.Context, refreshToken string) (*TokenPair, 
 	})
 	if err != nil {
 		return nil, err
+	}
+	if authErr != nil {
+		return nil, authErr // 吊销已随事务提交(TV-07/30 天路径)
 	}
 	return pair, nil
 }
