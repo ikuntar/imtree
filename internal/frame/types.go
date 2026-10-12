@@ -1,0 +1,269 @@
+// 各帧型载荷结构体,字段严格按 PROTOCOL §2.3 表(冻结版;JSON 字段名 snake_case,
+// 指针=可省略字段,必填字段解码时校验)。序列化统一走 EncodeJSON:无 BOM UTF-8,
+// Go 标准 json 不产 NaN/Infinity(§2.1 禁止,解码侧用 json.Decoder+UseNumber
+// 之外的语法级校验兜底)。
+package frame
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+)
+
+// jsonNoEscape:v1 载荷无需 HTML 转义;setEscape(false) 保证同样本序列化字节全等
+// (TV-11:三实现对同一样本字节全等——转义策略必须固定)。
+func jsonNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil // Encoder 追加 \n,线上不带
+}
+
+// require 必填字段校验辅助(§2.3 标 * 的字段;缺失=JSON 帧非法)。
+func requireField(frameType string, name string, ok bool) error {
+	if !ok {
+		return fmt.Errorf("%w: %s 缺必填字段 %s", ErrBadFrame, frameType, name)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- AUTH(0x01)
+
+// AuthPayload C→S 登录帧(§2.3;method 词表与凭证语义见 §3,帧层只搬运)。
+type AuthPayload struct {
+	ProtoVersion *int           `json:"proto_version"` // *必填 =1
+	Method       *string        `json:"method"`        // *password|access_token|l1_token|agent_token|node_cert
+	Username     string         `json:"username,omitempty"`
+	Password     string         `json:"password,omitempty"`
+	Token        string         `json:"token,omitempty"`
+	DeviceID     *string        `json:"device_id"` // *
+	Proof        *AuthProof     `json:"proof,omitempty"`
+	ClientCaps   map[string]any `json:"client_caps,omitempty"` // v1 保留空对象
+}
+
+// AuthProof 首用绑定自证(DPoP 式,§3.2)。
+type AuthProof struct {
+	Pubkey string `json:"pubkey,omitempty"`
+	Sig    string `json:"sig,omitempty"`
+}
+
+// Validate 必填齐全 + proto_version 兼容窗(v1 只收 1,§「版本化」)。
+func (p *AuthPayload) Validate() error {
+	if err := requireField("AUTH", "proto_version", p.ProtoVersion != nil); err != nil {
+		return err
+	}
+	if err := requireField("AUTH", "method", p.Method != nil && *p.Method != ""); err != nil {
+		return err
+	}
+	if err := requireField("AUTH", "device_id", p.DeviceID != nil && *p.DeviceID != ""); err != nil {
+		return err
+	}
+	if *p.ProtoVersion != int(Version) {
+		return ErrVersionMismatch
+	}
+	return nil
+}
+
+// ------------------------------------------------------------- AUTH_OK(0x02)
+
+// AuthOKPayload S→C,下发会话参数(§3.1;access/refresh 仅 method=password)。
+type AuthOKPayload struct {
+	SessionID          *string `json:"session_id"` // *
+	UserID             *string `json:"user_id"`    // * user:<id>/agent:<id>
+	AccessToken        string  `json:"access_token,omitempty"`
+	RefreshToken       string  `json:"refresh_token,omitempty"`
+	ExpiresAt          *string `json:"expires_at"` // * RFC3339 UTC
+	ServerTime         *int64  `json:"server_time"`
+	MaxFrameBytes      *int64  `json:"max_frame_bytes"`      // * 示意 16777216
+	HeartbeatInterval  *int    `json:"heartbeat_interval"`   // * PING 间隔秒(示意 25)
+}
+
+// ------------------------------------------------------------------ ERR(0x03)
+
+// ErrPayload 统一错误载荷(§2.3;码表与 retryable 见 §7)。
+type ErrPayload struct {
+	Code      *string `json:"code"`       // * ERR_*
+	Message   string  `json:"message,omitempty"`
+	RIDRef    int64   `json:"rid_ref,omitempty"` // 回填出错请求的 rid
+	Retryable bool    `json:"retryable"`         // 未列码一律 false(§7)
+	AfterMs   int64   `json:"after_ms,omitempty"`
+}
+
+// NewErrFrame 构造 ERR 帧;rid 回填请求帧 rid(§2.1 应答匹配唯一依据)。
+func NewErrFrame(code, message string, rid uint32, retryable bool, afterMs int64) *Frame {
+	p := ErrPayload{Code: &code, Message: message, RIDRef: int64(rid), Retryable: retryable, AfterMs: afterMs}
+	return MustJSONFrame(TypeErr, rid, p)
+}
+
+// ------------------------------------------------------------------ MSG(0x10)
+
+// MsgPayload C↔S 同一帧型双向,字段子集不同(§2.3):
+// 发送方向带 conv_id/client_msg_id/kind/body/head/ts_client,禁止携带 seq;
+// 投递方向服务端补 seq/sender_id。
+type MsgPayload struct {
+	ConvID      *string        `json:"conv_id"`       // *
+	ClientMsgID *string        `json:"client_msg_id"` // * UUID 幂等键(§4.2)
+	Kind        *string        `json:"kind"`          // * text|image|file|audio|video|edit|revoke
+	Body        string         `json:"body,omitempty"`
+	Head        map[string]any `json:"head,omitempty"` // attachments/reply/mentions 预留键
+	TsClient    int64          `json:"ts_client,omitempty"`
+	Seq         *uint64        `json:"seq,omitempty"`       // 仅 S→C;客户端发送必须省略
+	SenderID    string         `json:"sender_id,omitempty"` // 仅 S→C 投递
+	// PULL_RESP 墓碑形态专用(§4.3):{"kind":"revoke","seq":N,"tombstone":true}
+	Tombstone bool `json:"tombstone,omitempty"`
+}
+
+// Kind 枚举白名单(§2.3/schema.sql CHECK 一致;未知 kind=非法帧)。
+var msgKinds = map[string]bool{
+	"text": true, "image": true, "file": true, "audio": true,
+	"video": true, "edit": true, "revoke": true,
+}
+
+// Validate 发送方向必填校验(conv_id/client_msg_id/kind);seq 由服务端分配,
+// 解码客户端帧时忽略携带的 seq(防御:不信任客户端序号)。
+func (p *MsgPayload) Validate() error {
+	if err := requireField("MSG", "conv_id", p.ConvID != nil && *p.ConvID != ""); err != nil {
+		return err
+	}
+	if err := requireField("MSG", "kind", p.Kind != nil && msgKinds[*p.Kind]); err != nil {
+		return err
+	}
+	if p.Seq != nil {
+		return fmt.Errorf("%w: MSG 客户端发送禁止携带 seq", ErrBadFrame)
+	}
+	return nil
+}
+
+// ------------------------------------------------------ PULL(0x12)/PULL_RESP(0x13)
+
+// PullPayload C→S 补拉(§4.4)。limit 缺省 200、上限 500(§2.3)。
+type PullPayload struct {
+	ConvID   *string `json:"conv_id"`             // *
+	SinceSeq *uint64 `json:"since_seq"`           // *
+	Limit    int     `json:"limit,omitempty"`     // 默认 200,上限 500
+}
+
+// Validate 必填校验;limit 越界由服务端钳制(非帧非法)。
+func (p *PullPayload) Validate() error {
+	if err := requireField("PULL", "conv_id", p.ConvID != nil && *p.ConvID != ""); err != nil {
+		return err
+	}
+	return requireField("PULL", "since_seq", p.SinceSeq != nil)
+}
+
+// PullRespPayload S→C 补拉区间(§4.4;messages 按 seq 升序,含墓碑形态)。
+type PullRespPayload struct {
+	ConvID   *string      `json:"conv_id"`
+	SinceSeq *uint64      `json:"since_seq"`
+	Messages []MsgPayload `json:"messages"`
+	MaxSeq   *uint64      `json:"max_seq"`
+	HasMore  *bool        `json:"has_more"`
+}
+
+// ------------------------------------------------------------------ NOTE(0x20)
+
+// NotePayload 即时通知(§2.3;type=read|kp|typing,后两二期)。
+type NotePayload struct {
+	ConvID *string `json:"conv_id"` // *
+	Type   *string `json:"type"`    // * read|kp|typing
+	Seq    uint64  `json:"seq,omitempty"`
+	UserID string  `json:"user_id,omitempty"` // S→C 转发时必填
+}
+
+var noteTypes = map[string]bool{"read": true, "kp": true, "typing": true}
+
+// Validate 词表校验;未知 type=非法帧(§2.3 冻结词表)。
+func (p *NotePayload) Validate() error {
+	if err := requireField("NOTE", "conv_id", p.ConvID != nil && *p.ConvID != ""); err != nil {
+		return err
+	}
+	return requireField("NOTE", "type", p.Type != nil && noteTypes[*p.Type])
+}
+
+// ------------------------------------- STREAM_OPEN(0x30)/CLOSE(0x31)/ACK(0x32)
+
+// StreamOpenPayload 打开服务流(§6.2;之后字节走 yamux 数据流上的 DATA)。
+type StreamOpenPayload struct {
+	StreamID    *string `json:"stream_id"` // *
+	ServiceID   *string `json:"service_id"` // *
+	ProtoHint   string  `json:"proto_hint,omitempty"`   // tcp|udp
+	WindowBytes int64   `json:"window_bytes,omitempty"` // 示意 65536
+}
+
+// Validate 必填校验。
+func (p *StreamOpenPayload) Validate() error {
+	if err := requireField("STREAM_OPEN", "stream_id", p.StreamID != nil && *p.StreamID != ""); err != nil {
+		return err
+	}
+	return requireField("STREAM_OPEN", "service_id", p.ServiceID != nil && *p.ServiceID != "")
+}
+
+// ClosePayload 关闭服务流(§6.2;error_code 取 §7 码)。
+type ClosePayload struct {
+	StreamID  *string `json:"stream_id"` // *
+	Reason    string  `json:"reason,omitempty"`
+	ErrorCode string  `json:"error_code,omitempty"`
+}
+
+// Validate 必填校验。
+func (p *ClosePayload) Validate() error {
+	return requireField("CLOSE", "stream_id", p.StreamID != nil && *p.StreamID != "")
+}
+
+// AckPayload 通用确认(§2.3;rid_ref 必填,失败一律转 ERR 帧)。
+type AckPayload struct {
+	RIDRef *uint64        `json:"rid_ref"` // *
+	OK     *bool          `json:"ok"`
+	Detail map[string]any `json:"detail,omitempty"`
+}
+
+// ------------------------------------ SVC_REG(0x90)/SVC_LIST(0x91)(§6.3 信封)
+
+// SvcEntry 服务条目(SVC_REG 与 SVC_LIST 共用;原则:id 稳定 name 可弃,
+// 机器执行字段缺省=最安全,proto 未知=不可用,desc 永不参与鉴权)。
+type SvcEntry struct {
+	ID            string         `json:"id"`
+	Name          string         `json:"name,omitempty"`
+	Node          map[string]any `json:"node,omitempty"` // {id,online,lan}
+	Proto         string         `json:"proto"`          // tcp|udp|http
+	HTTPHints     map[string]any `json:"http_hints,omitempty"`
+	RequiredScope string         `json:"required_scope,omitempty"`
+	Access        string         `json:"access,omitempty"`
+	DirectHint    string         `json:"direct_hint,omitempty"` // lan|relay;缺省 relay
+	Limits        map[string]any `json:"limits,omitempty"`
+	Desc          string         `json:"desc,omitempty"` // 人类描述,永不参与鉴权
+}
+
+// SvcRegPayload node→S 全量覆盖式注册(§6.1;幂等)。
+type SvcRegPayload struct {
+	NodeID   *string    `json:"node_id"` // *
+	Services []SvcEntry `json:"services"`
+}
+
+// Validate 必填校验。
+func (p *SvcRegPayload) Validate() error {
+	return requireField("SVC_REG", "node_id", p.NodeID != nil && *p.NodeID != "")
+}
+
+// SvcListPayload S→C 服务发现信封(svc_schema 独立版本轴,§6.3)。
+type SvcListPayload struct {
+	SvcSchema *int       `json:"svc_schema"` // =1
+	Services  []SvcEntry `json:"services"`
+}
+
+// ------------------------------------------------------ PING(0xF0)/PONG(0xF1)
+
+// PingPayload 心跳(§2.3;连续 3 周期无 PONG 即拆流)。
+type PingPayload struct {
+	Nonce string `json:"nonce,omitempty"`
+}
+
+// PongPayload 心跳应答(回填 PING 的 nonce 与 rid)。
+type PongPayload struct {
+	Nonce string `json:"nonce,omitempty"`
+}
+
+// __APPEND_POINT_TYPES__
