@@ -2,8 +2,8 @@
 
 ## P0 设计完善(当前)
 - [x] 多方验证 Q1-Q16 完成,拍板值落 docs/PARAMS.md(2026-10-12,5 路一般解调研)
-- [ ] L2 长会话凭证生命周期设计:轮换/滑动续期/吊销(Q3 验证发现的缺口,DESIGN.md 现只定义了 L1 短口令)
-- [ ] 自产 CA 与密钥轮换:服务器证书自动签发/换发流程、根 CA 分发、公钥 pinning 校验、TOFU 指纹核对 UI
+- [x] L2 长会话凭证生命周期拍板:access 2h+refresh 7d 滑动/重用检测,见 PARAMS.md「凭证与 PKI」
+- [x] 自产 CA 与密钥轮换拍板:根 CA 10 年/pin 根 SPKI/叶证书 397 天自动换发(见 PARAMS.md「凭证与 PKI」);实现项并入 P1
 - [x] agent 调用形态设计(Q11):agent=L2 principal + SVC_LIST 信封 JSON + scope 词表,拍板值见 PARAMS.md
 - [x] 核心缺口五项(Q12-Q16)一般解拍板完成(见 PARAMS.md),落实进协议 v1 与 P1 实现
 - [ ] 协议 v1 冻结:补全测试向量、帧格式二进制布局、错误码表(素材已齐:PARAMS.md 消息 schema/文件状态机/SVC_LIST/限速)

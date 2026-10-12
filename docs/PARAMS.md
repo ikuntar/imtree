@@ -60,6 +60,14 @@
 - 核销单事务:`UPDATE … SET status='redeemed' WHERE status='pending' AND use_count<max_uses`,affected=0 即失败(防并发双花)
 - 防滥用:注册端点 IP 限流 10/h、连续失败 5 次冷却 15min、每邀请人每周签发配额 5-10;**新账户默认无签发权**(仅管理员);一键 revoke;inviter→invitee 全链入审计
 
+## 凭证与 PKI 参数(L2/CA,2026-10-12 拍板)
+- L2 长会话凭证(人用):access 2h + refresh 7d 滑动续期(每次使用续期,累计 30 天强制重登);refresh 轮换即旧失效,
+  **旧 refresh 重用=泄露信号→吊销该用户全部会话**;改密/登出/管理员吊销→jti 黑名单+devices.token_hash 删除
+- L1 口令维持 15min~2h;agent TTL≤1h(见前节)
+- PKI:根 CA=Ed25519、10 年、离线保存;**客户端 pin 根 CA 的 SPKI SHA-256(非叶证书)**,叶证书才能自由轮换
+- 叶证书(服务器/节点):Ed25519、397 天(行业上限惯例)、到期前 30 天自动换发;节点吊销=主动不续签(不做 CRL 分发)
+- token 签名密钥:Ed25519,轮换=双密钥重叠(签发用新、验签接受新旧至旧过期)
+
 ## agent 与服务发现(Q11)
 - agent=L2 凭证的 principal 类型,不新建体系:`signed(user, agent_id, scope, exp, jti, cnf)`;每 agent 独立注册/撤销;审计 actor=`user:<id>/agent:<id>`
 - scope 词表白名单校验(拒未知):`svc:connect`、`msg:send`、`file:read`、`file:write`、`dav:mount`;禁 admin:*;agent TTL≤1h;jti 黑名单共用;轮换=重走"一次性核销码→首用绑 agent 密钥";限速按 agent_id 独立计
