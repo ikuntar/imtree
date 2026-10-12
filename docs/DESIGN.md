@@ -86,6 +86,7 @@ grants(id,principal,resource,perm,exp,jti) · audit_log(id,ts,actor,action,targe
 | UDP 服务 | 支持转发;不支持组播/广播 |
 | 云盘单文件上限 | 100MB(Gokapi 磁盘炸弹教训) |
 | 加密 | TLS;不做 E2EE;静态加密不做(自控机房) |
+| 委托凭证 | 两段式:L1 一次性核销码(Crockford base32 ≈130bit,存 code_hash,15min~2h)+ L2 绑定长会话凭证;格式 JWT(钉死 EdDSA)或 PASETO v4.public;首用绑设备公钥(cnf+proof,DPoP 式);jti 黑名单有界+短时效自愈 |
 
 ## 9. 验收标准
 1. 协议一致性测试全过(PROTOCOL.md 测试向量)
