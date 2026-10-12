@@ -137,6 +137,17 @@ func (p *MsgPayload) Validate() error {
 	return nil
 }
 
+// -------------------------------------------------------------- MSG_ACK(0x11)
+
+// MsgAckPayload S→C 发送确认(§2.3;重复投递回原 seq,status=duplicate)。
+type MsgAckPayload struct {
+	ClientMsgID *string `json:"client_msg_id"` // *
+	Seq         *uint64 `json:"seq"`           // *
+	ConvID      *string `json:"conv_id"`       // *
+	Status      *string `json:"status"`        // * ok|duplicate
+	MsgTs       *int64  `json:"msg_ts"`        // * 服务端落库时间(unix 秒)
+}
+
 // ------------------------------------------------------ PULL(0x12)/PULL_RESP(0x13)
 
 // PullPayload C→S 补拉(§4.4)。limit 缺省 200、上限 500(§2.3)。

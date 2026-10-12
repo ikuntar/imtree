@@ -1,0 +1,220 @@
+// server.go:会话循环与帧分发(§2.2/§3.4/§4)——Server 结构 + ServeConn 协商
+// → 读帧 → 鉴权前置闸 → 按帧型分发。registry.go 引用的 frameYield 在末尾定义。
+package api
+
+import (
+	"errors"
+	"io"
+	"log"
+	"strconv"
+	"sync/atomic"
+	"time"
+
+	"imtree/internal/frame"
+)
+
+// heartbeatSeconds §2.3 AUTH_OK.heartbeat_interval 示意值(PING 间隔秒);
+// PARAMS 未钉死 → 用文档示意 25,主会话接线时可改。
+const heartbeatSeconds = 25
+
+// msgACK §11 MSG_ACK 载荷(§2.3 冻结字段:client_msg_id/seq/conv_id/status/msg_ts)。
+type msgACK struct {
+	ClientMsgID string `json:"client_msg_id"`
+	Seq         uint64 `json:"seq"`
+	ConvID      string `json:"conv_id"`
+	Status      string `json:"status"` // ok|duplicate
+	MsgTs       int64  `json:"msg_ts"` // unix ms,服务端时刻
+}
+
+// Server 帧会话层的装配根:注册表 + 存储面 + 鉴权面,全部小接口注入(doc.go),
+// 与 internal/store、internal/auth 的接线是薄适配器,本包不 import 它们。
+type Server struct {
+	registry *Registry
+	store    Store
+	auth     Authenticator
+	authSeq  atomic.Uint64 // AUTH_OK.session_id 兜底生成(§2.3 必填)
+}
+
+// NewServer 建会话服务器。store/auth 允许为 nil(只测协商/心跳路径);
+// 走到 MSG/PULL/NOTE 时缺依赖一律回 ERR_INTERNAL,不断连。
+func NewServer(st Store, a Authenticator) *Server {
+	return &Server{registry: NewRegistry(), store: st, auth: a}
+}
+
+// Registry 暴露注册表(观测/接线用;投递路径不依赖此方法)。
+func (s *Server) Registry() *Registry { return s.registry }
+
+// ServeConn 把一条已建立的字节连接跑成会话循环(阻塞直至对端断开或本端关闭)。
+// 序:transport ID 协商(§2.1,双向 0x49)→ newSession + writer goroutine →
+// 读循环分发。任何返回路径都先 Close(摘注册表、唤醒/停 writer),不留孤儿。
+func (srv *Server) ServeConn(conn Conn) *Session {
+	sess := newSession(srv, conn)
+	defer sess.Close() // LIFO:先停 writer/摘表,再关底层连接
+
+	if err := negotiateTransport(conn); err != nil {
+		log.Printf("api: transport 协商失败: %v", err)
+		return sess
+	}
+	go sess.writeLoop()
+
+	for {
+		f, err := frame.ReadFrame(conn)
+		if err != nil {
+			if err != io.EOF {
+				srv.failFrame(sess, f, err) // §7:坏帧/超限/版本不符 → ERR 后断连
+			}
+			return sess // 帧边界干净 EOF=正常关闭
+		}
+		srv.dispatch(sess, f)
+	}
+}
+
+// negotiateTransport 首字节协商(§2.1):收 0x49、回 0x49。裸 TCP 下直接读写;
+// 不等时回帧边界必然失同步,唯一安全动作=断连。WS 绑定的"首条二进制消息"由
+// cmd 层包装成同样的字节流后复用本函数(字节级同构,§1)。
+func negotiateTransport(conn Conn) error {
+	var b [1]byte
+	if _, err := io.ReadFull(conn, b[:]); err != nil {
+		return err
+	}
+	if b[0] != frame.TransportID {
+		return frame.ErrTransportMismatch
+	}
+	if _, err := conn.Write(b[:]); err != nil {
+		return err
+	}
+	return nil
+}
+
+// failFrame 读帧错误的 §7 映射:错误串已含断连语义,回完 ERR 即返回断连。
+func (srv *Server) failFrame(sess *Session, f *frame.Frame, err error) {
+	code := ErrBadFrameCode
+	switch {
+	case errors.Is(err, frame.ErrVersionMismatch):
+		code = ErrVersionMismatchCode
+	case errors.Is(err, frame.ErrFrameTooLarge):
+		code = ErrFrameTooLargeCode
+	}
+	rid := uint32(0)
+	if f != nil {
+		rid = f.RID
+	}
+	sess.Enqueue(errFromCode(code, err.Error(), rid))
+}
+
+// dispatch 分发中枢。顺序钉死:①鉴权前置闸(§3.2/§7:AUTH 前的任何非 AUTH
+// 帧回 ERR_NOT_AUTHENTICATED,只回 ERR、不动帧边界、不断连——客户端重发
+// AUTH 即可);②按型分发。未知帧型忽略并计数(§版本化:不断连、不回 ERR),
+// 含二期预留 JSON 段与未启用二进制段——前向兼容优先于严格性。
+func (srv *Server) dispatch(sess *Session, f *frame.Frame) {
+	if f.Type == frame.TypeAuth {
+		srv.handleAuth(sess, f)
+		return
+	}
+	if !sess.IsAuthenticated() {
+		sess.Enqueue(errFromCode(ErrNotAuthenticated,
+			"§3.2:AUTH 成功前禁止发送其他帧", f.RID))
+		return
+	}
+	switch f.Type {
+	case frame.TypeMsg:
+		srv.handleMsg(sess, f)
+	case frame.TypePull:
+		srv.handlePull(sess, f)
+	case frame.TypeNote:
+		srv.handleNote(sess, f)
+	case frame.TypePing:
+		srv.handlePing(sess, f)
+	default:
+		sess.countUnknown()
+	}
+}
+
+// ---------------------------------------------------------------- AUTH(0x01)
+
+// handleAuth 委托 Authenticator(doc.go:凭证/设备绑定校验在 internal/auth);
+// 本函数只管连接生命周期语义:
+//  1. 重复 AUTH(已鉴权再来一次)→ ERR §7 未列码归 ERR_INTERNAL,不重签会话;
+//  2. proto_version/必填缺失 → frame.Validate 的哨兵经 authErrToCode 归码
+//     (ErrVersionMismatch 串含 "proto_version" → ERR_VERSION_MISMATCH);
+//  3. 成功 → markAuthed + Registry.Add + attachDevice 顶号(§3.4:旧会话收
+//     ERR_SESSION_SUPERSEDED 后关闭)→ 回 AUTH_OK(rid 回填)。
+func (srv *Server) handleAuth(sess *Session, f *frame.Frame) {
+	if sess.IsAuthenticated() {
+		sess.Enqueue(errFromCode(ErrInternalCode, "连接已鉴权,禁止重复 AUTH", f.RID))
+		return
+	}
+	if srv.auth == nil {
+		sess.Enqueue(errFromCode(ErrInternalCode, "服务端未配置鉴权面", f.RID))
+		return
+	}
+	var p frame.AuthPayload
+	if err := f.DecodeJSON(&p); err != nil {
+		sess.Enqueue(errFromCode(ErrBadFrameCode, err.Error(), f.RID))
+		return // JSON 语法错=帧非法,但边界完好;断不断连由下轮读帧决定(v1:续读)
+	}
+	if err := p.Validate(); err != nil {
+		code, msg := authErrToCode(err)
+		sess.Enqueue(errFromCode(code, msg, f.RID))
+		return
+	}
+	res, err := srv.auth.Authenticate(*p.Method, &p)
+	if err != nil {
+		code, msg := authErrToCode(err) // auth 错误串 "ERR_XXX: …" 前缀解析(§7)
+		sess.Enqueue(errFromCode(code, msg, f.RID))
+		return
+	}
+
+	sess.markAuthed(res.UserID, *p.DeviceID)
+	srv.registry.Add(sess)
+	if old := srv.registry.attachDevice(*p.DeviceID, sess); old != nil {
+		// 顶号:旧连接收 ERR_SESSION_SUPERSEDED 后被服务端关闭(§3.4;
+		// closeAfter = 先入队帧再调度关闭,保证帧写在线上)。
+		old.closeAfter(errFromCode(ErrSessionSuperseded, "同 device_id 新会话接管(§3.4)", 0))
+	}
+	sess.Enqueue(frame.MustJSONFrame(frame.TypeAuthOK, f.RID, authOKPayload(srv, sess, res)))
+}
+
+// authOKPayload 组装 AUTH_OK:优先用 auth 实现自填的 OK;缺失的必填字段
+// (session_id/server_time/max_frame_bytes/heartbeat)由会话层兜底补齐——
+// §2.3 这些字段带 *,帧层序列化前必须非 nil。
+func authOKPayload(srv *Server, sess *Session, res *AuthenticateResult) *frame.AuthOKPayload {
+	p := frame.AuthOKPayload{}
+	if res.OK != nil {
+		p = *res.OK
+	}
+	str := func(s string) *string { return &s }
+	i64 := func(v int64) *int64 { return &v }
+	p.SessionID = firstStr(p.SessionID, str(sess.sessionID()))
+	p.UserID = firstStr(p.UserID, str(res.UserID))
+	p.ExpiresAt = firstStr(p.ExpiresAt, str(res.ExpiresAt))
+	p.ServerTime = firstInt64(p.ServerTime, i64(time.Now().UnixMilli()))
+	p.MaxFrameBytes = firstInt64(p.MaxFrameBytes, i64(int64(frame.MaxFrameBytes)))
+	if p.HeartbeatInterval == nil {
+		hb := heartbeatSeconds
+		p.HeartbeatInterval = &hb
+	}
+	return &p
+}
+
+func firstStr(cur *string, fb *string) *string {
+	if cur != nil && *cur != "" {
+		return cur
+	}
+	return fb
+}
+
+func firstInt64(cur *int64, fb *int64) *int64 {
+	if cur != nil {
+		return cur
+	}
+	return fb
+}
+
+// sessionID auth 未填时的兜底:连接指针 + 全局序号,足够日志关联唯一。
+func (s *Session) sessionID() string {
+	n := s.srv.authSeq.Add(1)
+	return "sess-" + strconv.FormatUint(uint64(n), 10)
+}
+
+// __APPEND_SERVER_2__
