@@ -135,6 +135,10 @@ func (s *Session) countUnknown() {
 	s.mu.Unlock()
 }
 
+// closeMarker 入队关闭哨兵:writer 把它之前的帧全部写出(Write 同步返回)后
+// 才 Close——修复"队列排空≠写完成"竞态(Write 阻塞中被 Close 会截掉末帧)。
+var closeMarker = &frame.Frame{}
+
 // Enqueue 把帧压入会话发送队列(非阻塞;会话已关闭则静默丢弃)。
 // 广播/ACK/ERR 全部走此入口,保证帧边界由 writer goroutine 单点序列化。
 func (s *Session) Enqueue(f *frame.Frame) {
@@ -171,6 +175,10 @@ func (s *Session) writeLoop() {
 			if f == nil {
 				break
 			}
+			if f == closeMarker {
+				s.Close() // 前序帧(含顶号 ERR)已全部写出
+				return
+			}
 			select {
 			case <-s.closed:
 				s.drain()
@@ -203,23 +211,11 @@ func (s *Session) Close() {
 	})
 }
 
-// closeAfter 先把帧(如顶号 ERR)入队,再安排关闭:writer goroutine
-// 大概率已把帧交给 OS 缓冲;读循环结束前会再 flush 一次。
+// closeAfter 先把帧(如顶号 ERR)入队,再排入关闭哨兵:writer 依序写完
+// 帧→哨兵→Close,保证"先回帧后断连"(§3.4/§7)在任何调度下成立。
 func (s *Session) closeAfter(f *frame.Frame) {
 	s.Enqueue(f)
-	go func() {
-		// 给 writer 一个调度窗口把队列写空(仅测试/顶号路径,非热路径)
-		for i := 0; i < 100; i++ {
-			s.wmu.Lock()
-			n := len(s.pending)
-			s.wmu.Unlock()
-			if n == 0 {
-				break
-			}
-			frameYield()
-		}
-		s.Close()
-	}()
+	s.Enqueue(closeMarker)
 }
 
 func (s *Session) wakeUp() {

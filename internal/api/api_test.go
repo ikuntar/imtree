@@ -33,11 +33,15 @@ func newConnPair() (client, server *memConn) {
 	return &memConn{pr: bR, pw: aW}, &memConn{pr: aR, pw: bW}
 }
 
-// side 测试端:握手 + 帧收发通道。
+// side 测试端:握手 + 帧收发通道(帧与错误同通道保序,防 select 乱序误判 EOF)。
+type fr struct {
+	f   *frame.Frame
+	err error
+}
+
 type side struct {
 	c    *memConn
-	frch chan *frame.Frame
-	errc chan error
+	outc chan fr
 }
 
 // start 建连接、起服务端会话、完成 transport 握手(0x49 双向,§2.1)、
@@ -56,15 +60,15 @@ func start(t *testing.T, srv *Server) *side {
 	if b[0] != frame.TransportID {
 		t.Fatalf("握手应答应 0x49,实际 0x%02X", b[0])
 	}
-	s := &side{c: client, frch: make(chan *frame.Frame, 16), errc: make(chan error, 1)}
+	s := &side{c: client, outc: make(chan fr, 16)}
 	go func() {
 		for {
 			f, err := frame.ReadFrame(client)
 			if err != nil {
-				s.errc <- err
+				s.outc <- fr{err: err}
 				return
 			}
-			s.frch <- f
+			s.outc <- fr{f: f}
 		}
 	}()
 	t.Cleanup(func() { _ = client.Close() })
@@ -79,14 +83,15 @@ func (s *side) send(t *testing.T, f *frame.Frame) {
 	}
 }
 
-// next 读下一帧(2s 超时)。
+// next 读下一帧(2s 超时;EOF 在仍有未消费帧时不生效)。
 func (s *side) next(t *testing.T) *frame.Frame {
 	t.Helper()
 	select {
-	case f := <-s.frch:
-		return f
-	case err := <-s.errc:
-		t.Fatalf("读帧: %v", err)
+	case r := <-s.outc:
+		if r.err != nil {
+			t.Fatalf("读帧: %v", r.err)
+		}
+		return r.f
 	case <-time.After(2 * time.Second):
 		t.Fatal("等待帧超时")
 	}
@@ -111,8 +116,11 @@ func (s *side) nextErr(t *testing.T) (code string, rid uint32) {
 func (s *side) expectNone(t *testing.T, d time.Duration) {
 	t.Helper()
 	select {
-	case f := <-s.frch:
-		t.Fatalf("不应有帧,收到 type=0x%02X", f.Type)
+	case r := <-s.outc:
+		if r.err != nil {
+			return // 对端关闭也算"无投递"
+		}
+		t.Fatalf("不应有帧,收到 type=0x%02X", r.f.Type)
 	case <-time.After(d):
 	}
 }
