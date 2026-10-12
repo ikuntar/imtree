@@ -4,9 +4,14 @@
 版本化:握手带 proto_version,老客户端兼容窗口一个版本;破坏性变更升主版本号。
 
 ## 1. 传输绑定
-- 主绑定:WebSocket over TLS(起步,浏览器/小客户端通吃)
-- 候选:QUIC(移动网络表现好,二期评估,见 OPEN-QUESTIONS Q2)
-- 所有平面(消息/控制/服务流)复用同一条连接,按帧类型区分——即"同一个应用协议"
+- 消息/控制面:WebSocket over TLS(浏览器/小客户端通吃)
+- 隧道复用(Q2 已验证):hashicorp/yamux v0.1.2 over TLS1.3;强制显式配置 KeepAliveInterval 15-30s、
+  MaxStreamWindowSize 分级(交互 256KB-1MB/批量≤4MB)、每流读 deadline(规避 GO-2025-3408 挂读);
+  bulk 与交互分两条物理 TCP 缓解队头阻塞
+- 传输抽象:Transport 接口(StreamListener/StreamDialer)+ 首字节协商 transport ID,预留 QUIC 位
+  (quic-go 二期,需 Go≥1.24;UDP 被封 300ms 探测失败回退 TCP;UDP 服务转发将来走 RFC 9221 datagram)
+- HTTP/2 仅用于网页控制面/云盘数据面,不做隧道 mux
+- 所有平面(消息/控制/服务流)复用同一协议栈,按帧类型区分——即"同一个应用协议"
 
 ## 2. 会话与鉴权
 - 账号登录:username + password → access token(短时)+ refresh token(绑 device_id)

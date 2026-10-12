@@ -30,6 +30,7 @@
 ## 4. 文件双模式
 - 共享目录(流经平面):WebDAV over HTTPS 挂载;隧道建立→注册→自动出现;**不自动同步**;
   读=穿透宿主(可临时缓存、不承诺一致性),写=直落宿主(临时文件+原子替换);ACL=会话/群组
+  协议只宣告 DAV Class 1+Range GET+If-Match/ETag(不实现锁,规避 Office/davfs2 锁坑);>4GB 大文件引导走云盘分片协议而非挂载
 - 云盘(存储平面):存云端;initiate/分片 PUT/complete + sha256 校验;
   单文件默认 100MB、每用户配额、未挂接文件 GC;下载鉴权=会话成员资格
 
@@ -87,6 +88,9 @@ grants(id,principal,resource,perm,exp,jti) · audit_log(id,ts,actor,action,targe
 | 云盘单文件上限 | 100MB(Gokapi 磁盘炸弹教训) |
 | 加密 | TLS;不做 E2EE;静态加密不做(自控机房) |
 | 委托凭证 | 两段式:L1 一次性核销码(Crockford base32 ≈130bit,存 code_hash,15min~2h)+ L2 绑定长会话凭证;格式 JWT(钉死 EdDSA)或 PASETO v4.public;首用绑设备公钥(cnf+proof,DPoP 式);jti 黑名单有界+短时效自愈 |
+| 隧道复用 | yamux v0.1.2 over TLS1.3,显式配置(KeepAlive 15-30s/流窗口分级/流 deadline);bulk 与交互分两条 TCP;Transport 接口首字节协商预留 QUIC(quic-go 二期,需 Go≥1.24,300ms 回退) |
+| 共享目录挂载 | WebDAV 仅 Class 1+Range+ETag(不宣告锁);Windows=小客户端内置挂载为主、WebClient 映射为 fallback(.reg 包);安卓=App 内 SAF DocumentsProvider;imtree 根 CA 配对时装入系统信任根 |
+| HTTP/2 | 仅网页控制面/云盘数据面,不做隧道 mux |
 
 ## 9. 验收标准
 1. 协议一致性测试全过(PROTOCOL.md 测试向量)
