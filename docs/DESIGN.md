@@ -30,7 +30,7 @@
 ## 4. 文件双模式
 - 共享目录(流经平面):WebDAV over HTTPS 挂载;隧道建立→注册→自动出现;**不自动同步**;
   读=穿透宿主(可临时缓存、不承诺一致性),写=直落宿主(临时文件+原子替换);ACL=会话/群组
-  协议只宣告 DAV Class 1+Range GET+If-Match/ETag(不实现锁,规避 Office/davfs2 锁坑);>4GB 大文件引导走云盘分片协议而非挂载
+  协议只宣告 DAV Class 1+Range GET+If-Match/ETag(不实现锁,规避 Office/davfs2 锁坑);大文件分流:50MB~4GB 走云盘分片协议而非挂载,>4GB 仅共享目录流式读(云盘硬顶 4GB)
 - 云盘(存储平面):存云端;initiate/分片 PUT/complete + sha256 校验;
   单文件默认 100MB、每用户配额、未挂接文件 GC;下载鉴权=会话成员资格
 
@@ -79,13 +79,13 @@ grants(id,principal,resource,perm,exp,jti) · audit_log(id,ts,actor,action,targe
 | 历史消息 | 永久保留,管理员可删 |
 | 消息排序 | 只认 seq,时间戳以服务器为准 |
 | 幂等窗口 | client_msg_id 保留 30 天 |
-| 编辑/撤回 | 二期;head 预留 replace/del 位 |
+| 编辑/撤回 | 二期实现(协议 v1 已冻结语义:原地 update+墓碑行,帧型占 0x21-0x2F 预留段) |
 | typing/在线状态 | 二期顺手做(内存 presence) |
 | 跨局域网取文件 | 流式转发不落盘 |
 | 挂载缓存 | 默认无缓存(纯穿透) |
 | 消息跨节点 | 不做;消息只存云节点 |
 | UDP 服务 | 支持转发;不支持组播/广播 |
-| 云盘单文件上限 | 100MB(Gokapi 磁盘炸弹教训) |
+| 云盘单文件上限 | 默认 100MB、管理员可调、硬顶 4GB;>4GB 仅共享目录流式(Gokapi 磁盘炸弹教训 × Q1 WebClient 坑 合成裁决,v1.0 勘误) |
 | 加密 | TLS 1.3,证书由 imtree 自产 CA 签发(免购买/免域名/免权威 CA);自有客户端配对时钉公钥指纹(TOFU+口令带外验证),第三方客户端配对装根 CA;不做 E2EE;静态加密不做 |
 | 浏览器信任路径 | 主路径=装根 CA 藏进配对动作(注意 Firefox 单独信任库、iOS 手动启用完全信任、证书含 IP SAN/serverAuth);兜底=页面自建应用层加密(WebCrypto,自举边界明示);小客户端/agent 永远 pinning(rclone --ca、curl --cacert 等按客户端配置);"忽略证书警告"仅列最低档应急(只防被动窃听,防不了中间人) |
 | 并发写共享目录 | 后写覆盖(last-writer-wins),不锁——"不自动同步/不承诺一致"的既定代价 |

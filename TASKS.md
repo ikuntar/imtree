@@ -6,7 +6,8 @@
 - [x] 自产 CA 与密钥轮换拍板:根 CA 10 年/pin 根 SPKI/叶证书 397 天自动换发(见 PARAMS.md「凭证与 PKI」);实现项并入 P1
 - [x] agent 调用形态设计(Q11):agent=L2 principal + SVC_LIST 信封 JSON + scope 词表,拍板值见 PARAMS.md
 - [x] 核心缺口五项(Q12-Q16)一般解拍板完成(见 PARAMS.md),落实进协议 v1 与 P1 实现
-- [ ] 协议 v1 冻结:补全测试向量、帧格式二进制布局、错误码表(素材已齐:PARAMS.md 消息 schema/文件状态机/SVC_LIST/限速)
+- [x] 协议 v1 冻结:docs/PROTOCOL.md 364 行冻结版+27 错误码+12 测试向量(2026-10-12,子代理产出经主会话验收;4 矛盾已裁决勘误:单文件上限 100MB/硬顶 4GB、多设备顶号仅限同 device_id、编辑撤回语义进 v1、双版本轴有意为之)
+- [x] 12 表 schema 定稿:db/schema.sql(14 表 25 索引)+db/schema_fts5.sql(FTS5 增量),本地 sqlite3 验证+功能自测通过
 - [ ] 上线前真机 fio 4k randwrite 重估 SQLite 阈值(Q8,云盘 IOPS 可能缩 1-2 个量级)
 - [ ] 安卓 APK 小客户端技术验证:FGS specialUse、ACCESS_LOCAL_NETWORK(targetSdk 37)、息屏 30min 存活(Q7)
 - [ ] 备份/恢复流水线:VACUUM INTO+restic 离场、manifest 对账、季度演练脚本(Q14)
