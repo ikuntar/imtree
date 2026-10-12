@@ -86,7 +86,7 @@ grants(id,principal,resource,perm,exp,jti) · audit_log(id,ts,actor,action,targe
 | 消息跨节点 | 不做;消息只存云节点 |
 | UDP 服务 | 支持转发;不支持组播/广播 |
 | 云盘单文件上限 | 100MB(Gokapi 磁盘炸弹教训) |
-| 加密 | TLS;不做 E2EE;静态加密不做(自控机房) |
+| 加密 | TLS 1.3,证书由 imtree 自产 CA 签发(免购买/免域名/免权威 CA);自有客户端配对时钉公钥指纹(TOFU+口令带外验证),第三方客户端配对装根 CA;不做 E2EE;静态加密不做 |
 | 委托凭证 | 两段式:L1 一次性核销码(Crockford base32 ≈130bit,存 code_hash,15min~2h)+ L2 绑定长会话凭证;格式 JWT(钉死 EdDSA)或 PASETO v4.public;首用绑设备公钥(cnf+proof,DPoP 式);jti 黑名单有界+短时效自愈 |
 | 隧道复用 | yamux v0.1.2 over TLS1.3,显式配置(KeepAlive 15-30s/流窗口分级/流 deadline);bulk 与交互分两条 TCP;Transport 接口首字节协商预留 QUIC(quic-go 二期,需 Go≥1.24,300ms 回退) |
 | 共享目录挂载 | WebDAV 仅 Class 1+Range+ETag(不宣告锁);Windows=小客户端内置挂载为主、WebClient 映射为 fallback(.reg 包);安卓=App 内 SAF DocumentsProvider;imtree 根 CA 配对时装入系统信任根 |
