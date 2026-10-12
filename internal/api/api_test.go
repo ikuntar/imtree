@@ -1,0 +1,344 @@
+// api 包测试:鉴权前置闸/MSG 幂等/PULL 分批+墓碑/未知帧型容忍/顶号(§3.4)。
+// 假连接用 io.Pipe 交叉对接(阻塞语义同 net.Pipe,两端可分持);帧泵 goroutine
+// 把服务端输出投进 channel,断言走超时选取。
+package api
+
+import (
+	"fmt"
+	"io"
+	"sync"
+	"testing"
+	"time"
+
+	"imtree/internal/frame"
+)
+
+// ---------------------------------------------------------------- 假连接/帧泵
+
+type memConn struct {
+	pr *io.PipeReader
+	pw *io.PipeWriter
+}
+
+func (c *memConn) Read(p []byte) (int, error)  { return c.pr.Read(p) }
+func (c *memConn) Write(p []byte) (int, error) { return c.pw.Write(p) }
+func (c *memConn) Close() error {
+	_ = c.pr.Close()
+	return c.pw.Close()
+}
+
+func newConnPair() (client, server *memConn) {
+	aR, aW := io.Pipe()
+	bR, bW := io.Pipe()
+	return &memConn{pr: bR, pw: aW}, &memConn{pr: aR, pw: bW}
+}
+
+// side 测试端:握手 + 帧收发通道。
+type side struct {
+	c    *memConn
+	frch chan *frame.Frame
+	errc chan error
+}
+
+// start 建连接、起服务端会话、完成 transport 握手(0x49 双向,§2.1)、
+// 起帧泵。
+func start(t *testing.T, srv *Server) *side {
+	t.Helper()
+	client, server := newConnPair()
+	go srv.ServeConn(server) // 同步读循环放 goroutine
+	if _, err := client.Write([]byte{frame.TransportID}); err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err := io.ReadFull(client, b[:]); err != nil {
+		t.Fatalf("握手应答: %v", err)
+	}
+	if b[0] != frame.TransportID {
+		t.Fatalf("握手应答应 0x49,实际 0x%02X", b[0])
+	}
+	s := &side{c: client, frch: make(chan *frame.Frame, 16), errc: make(chan error, 1)}
+	go func() {
+		for {
+			f, err := frame.ReadFrame(client)
+			if err != nil {
+				s.errc <- err
+				return
+			}
+			s.frch <- f
+		}
+	}()
+	t.Cleanup(func() { _ = client.Close() })
+	return s
+}
+
+// send 写一帧。
+func (s *side) send(t *testing.T, f *frame.Frame) {
+	t.Helper()
+	if err := frame.WriteFrame(s.c, f); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// next 读下一帧(2s 超时)。
+func (s *side) next(t *testing.T) *frame.Frame {
+	t.Helper()
+	select {
+	case f := <-s.frch:
+		return f
+	case err := <-s.errc:
+		t.Fatalf("读帧: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待帧超时")
+	}
+	return nil
+}
+
+// nextErrJSON 解出 ERR 帧载荷(不是 ERR 帧即失败)。
+func (s *side) nextErr(t *testing.T) (code string, rid uint32) {
+	t.Helper()
+	f := s.next(t)
+	if f.Type != frame.TypeErr {
+		t.Fatalf("期望 ERR 帧,实际 type=0x%02X", f.Type)
+	}
+	var p frame.ErrPayload
+	if err := f.DecodeJSON(&p); err != nil {
+		t.Fatal(err)
+	}
+	return *p.Code, f.RID
+}
+
+// expectNone 断言窗口内无帧到达(防多余投递)。
+func (s *side) expectNone(t *testing.T, d time.Duration) {
+	t.Helper()
+	select {
+	case f := <-s.frch:
+		t.Fatalf("不应有帧,收到 type=0x%02X", f.Type)
+	case <-time.After(d):
+	}
+}
+
+// ---------------------------------------------------------------- 内存 stub
+
+type stubAuth struct{}
+
+func (a *stubAuth) Authenticate(method string, p *frame.AuthPayload) (*AuthenticateResult, error) {
+	ok := &frame.AuthOKPayload{}
+	return &AuthenticateResult{
+		AuthResult: AuthResult{UserID: "u1", SessionID: "sess-" + *p.DeviceID,
+			ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)},
+		OK: ok,
+	}, nil
+}
+
+type stubStore struct {
+	mu      sync.Mutex
+	members map[string][]string
+	seq     map[string]uint64
+	byCmid  map[string]uint64
+	rows    []MsgRow // PullMessages 可配数据
+}
+
+func newStubStore() *stubStore {
+	return &stubStore{members: map[string][]string{"c1": {"u1", "u2"}},
+		seq: map[string]uint64{}, byCmid: map[string]uint64{}}
+}
+
+func (s *stubStore) InsertMessage(convID, senderID, clientMsgID, kind, body, attachments, head string, createdAt int64) (uint64, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if seq, ok := s.byCmid[clientMsgID]; ok {
+		return seq, true, nil // 幂等命中(§4.2)
+	}
+	s.seq[convID]++
+	seq := s.seq[convID]
+	s.byCmid[clientMsgID] = seq
+	return seq, false, nil
+}
+
+func (s *stubStore) RevokeTarget(convID string, targetSeq uint64, now int64) (uint64, error) {
+	return targetSeq, nil
+}
+
+func (s *stubStore) ConvExists(convID string) (bool, error) {
+	_, ok := s.members[convID]
+	return ok, nil
+}
+
+func (s *stubStore) IsMember(convID, userID string) (bool, error) {
+	for _, u := range s.members[convID] {
+		if u == userID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *stubStore) MemberIDs(convID string) ([]string, error) { return s.members[convID], nil }
+
+func (s *stubStore) PullMessages(convID string, sinceSeq uint64, limit int) ([]MsgRow, uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []MsgRow
+	for _, r := range s.rows {
+		if r.Seq > sinceSeq && len(out) < limit {
+			out = append(out, r)
+		}
+	}
+	var maxSeq uint64
+	for _, r := range s.rows {
+		if r.Seq > maxSeq {
+			maxSeq = r.Seq
+		}
+	}
+	return out, maxSeq, nil
+}
+
+func (s *stubStore) MaxSeq(convID string) (uint64, error) { return s.seq[convID], nil }
+
+// ---------------------------------------------------------------- 帧构造
+
+func authFrame(rid uint32, device string) *frame.Frame {
+	v, m := 1, "password"
+	return frame.MustJSONFrame(frame.TypeAuth, rid, frame.AuthPayload{
+		ProtoVersion: &v, Method: &m, DeviceID: &device, Username: "u1",
+	})
+}
+
+func msgFrame(rid uint32, cmid, body string) *frame.Frame {
+	cv, k := "c1", "text"
+	return frame.MustJSONFrame(frame.TypeMsg, rid, frame.MsgPayload{
+		ConvID: &cv, ClientMsgID: &cmid, Kind: &k, Body: body,
+	})
+}
+
+// login 走完握手后的 AUTH 并断言 AUTH_OK。
+func login(t *testing.T, srv *Server, rid uint32, device string) *side {
+	t.Helper()
+	s := start(t, srv)
+	s.send(t, authFrame(rid, device))
+	f := s.next(t)
+	if f.Type != frame.TypeAuthOK {
+		t.Fatalf("期望 AUTH_OK,实际 0x%02X", f.Type)
+	}
+	return s
+}
+
+// ---------------------------------------------------------------- 用例
+
+// ① 鉴权前置闸:未 AUTH 发 MSG→ERR_NOT_AUTHENTICATED 且连接不断(随后 AUTH 成功)。
+func TestAuthGate(t *testing.T) {
+	srv := NewServer(newStubStore(), &stubAuth{})
+	s := start(t, srv)
+	s.send(t, msgFrame(1, "cmid-1", "hi"))
+	code, rid := s.nextErr(t)
+	if code != ErrNotAuthenticated || rid != 1 {
+		t.Fatalf("期望 ERR_NOT_AUTHENTICATED(rid=1),实际 %s(rid=%d)", code, rid)
+	}
+	// 连接仍在:随后 AUTH 成功
+	s.send(t, authFrame(2, "d1"))
+	if f := s.next(t); f.Type != frame.TypeAuthOK {
+		t.Fatalf("闸后 AUTH 应成功,实际 0x%02X", f.Type)
+	}
+}
+
+// ② MSG 幂等:同 client_msg_id 两发→同 seq、第二回 duplicate、只广播一次。
+func TestMsgIdempotent(t *testing.T) {
+	st := newStubStore()
+	srv := NewServer(st, &stubAuth{})
+	s1 := login(t, srv, 1, "d1")
+	s2 := login(t, srv, 1, "d2")
+
+	s1.send(t, msgFrame(10, "cmid-x", "第一条"))
+	a1 := s1.next(t)
+	if a1.Type != frame.TypeMsgAck {
+		t.Fatalf("期望 MSG_ACK,实际 0x%02X", a1.Type)
+	}
+	s1.send(t, msgFrame(11, "cmid-x", "第一条"))
+	a2 := s1.next(t)
+	var p1, p2 frame.MsgAckPayload
+	_ = a1.DecodeJSON(&p1)
+	_ = a2.DecodeJSON(&p2)
+	if *p1.Seq != *p2.Seq {
+		t.Fatalf("幂等应同 seq:%d vs %d", *p1.Seq, *p2.Seq)
+	}
+	if *p2.Status != "duplicate" || *p1.Status != "ok" {
+		t.Fatalf("status 应 ok/duplicate,实际 %s/%s", *p1.Status, *p2.Status)
+	}
+	// 广播恰一次(发给成员 u2 的连接 s2);重复发送不再投递
+	if f := s2.next(t); f.Type != frame.TypeMsg {
+		t.Fatalf("期望投递 MSG,实际 0x%02X", f.Type)
+	}
+	s2.expectNone(t, 300*time.Millisecond)
+}
+
+// ③ PULL 分批:10 条 limit=5 → has_more 先 true 后 false,seq 升序含墓碑形态。
+func TestPullBatchTombstone(t *testing.T) {
+	st := newStubStore()
+	for i := 1; i <= 10; i++ {
+		r := MsgRow{Seq: uint64(i), Kind: "text", Body: fmt.Sprintf("m%d", i)}
+		if i == 4 {
+			r.Kind, r.Tombstone = "revoke", true // 墓碑形态(§4.3)
+		}
+		st.rows = append(st.rows, r)
+	}
+	srv := NewServer(st, &stubAuth{})
+	s := login(t, srv, 1, "d1")
+
+	pull := func(rid uint32, since uint64) frame.PullRespPayload {
+		cv := "c1"
+		s.send(t, frame.MustJSONFrame(frame.TypePull, rid, frame.PullPayload{
+			ConvID: &cv, SinceSeq: &since, Limit: 5,
+		}))
+		f := s.next(t)
+		if f.Type != frame.TypePullResp {
+			t.Fatalf("期望 PULL_RESP,实际 0x%02X", f.Type)
+		}
+		var p frame.PullRespPayload
+		_ = f.DecodeJSON(&p)
+		return p
+	}
+	p := pull(20, 0)
+	if len(p.Messages) != 5 || !*p.HasMore {
+		t.Fatalf("首批应 5 条 has_more=true,实际 %d 条 %v", len(p.Messages), *p.HasMore)
+	}
+	for i := 1; i < len(p.Messages); i++ {
+		if *p.Messages[i].Seq <= *p.Messages[i-1].Seq {
+			t.Fatal("PULL_RESP 应 seq 升序")
+		}
+	}
+	if !p.Messages[3].Tombstone || *p.Messages[3].Kind != "revoke" {
+		t.Fatalf("seq=4 应墓碑形态 {kind:revoke,tombstone:true},实际 %+v", p.Messages[3])
+	}
+	p2 := pull(21, 5)
+	if len(p2.Messages) != 5 || *p2.HasMore {
+		t.Fatalf("末批应 5 条 has_more=false,实际 %d 条 %v", len(p2.Messages), *p2.HasMore)
+	}
+}
+
+// ④ 未知帧型容忍:忽略+计数+连接存活(随后 PING 仍回 PONG,§版本化)。
+func TestUnknownFrameIgnored(t *testing.T) {
+	st := newStubStore()
+	srv := NewServer(st, &stubAuth{})
+	s := login(t, srv, 1, "d1")
+	s.send(t, frame.MustJSONFrame(0x77, 30, frame.PingPayload{})) // 未知型
+	s.send(t, frame.MustJSONFrame(frame.TypePing, 31, frame.PingPayload{Nonce: "n"}))
+	f := s.next(t) // 若未知帧回了 ERR,这里会先读到 ERR → 失败
+	if f.Type != frame.TypePong || f.RID != 31 {
+		t.Fatalf("期望 PONG(rid=31),实际 type=0x%02X rid=%d", f.Type, f.RID)
+	}
+}
+
+// ⑤ 顶号:同 device_id 二次 AUTH→旧会话收 ERR_SESSION_SUPERSEDED(§3.4)。
+func TestSupersedeSameDevice(t *testing.T) {
+	srv := NewServer(newStubStore(), &stubAuth{})
+	s1 := login(t, srv, 1, "same-dev")
+	s2 := start(t, srv) // 顶号者
+	s2.send(t, authFrame(2, "same-dev"))
+	if f := s2.next(t); f.Type != frame.TypeAuthOK {
+		t.Fatalf("新会话应 AUTH_OK,实际 0x%02X", f.Type)
+	}
+	code, _ := s1.nextErr(t) // 旧会话被踢
+	if code != ErrSessionSuperseded {
+		t.Fatalf("旧会话应 ERR_SESSION_SUPERSEDED,实际 %s", code)
+	}
+}
