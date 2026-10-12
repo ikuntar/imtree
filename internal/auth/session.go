@@ -1,0 +1,203 @@
+// L2 长会话凭证生命周期(§3.1/TV-07):access 2h + refresh 7d 滑动续期;
+// 轮换即旧失效;**旧 refresh 重用=泄露信号→吊销该用户全部会话**。
+// 簿记在 issued_tokens(auth.go Init 建):active→rotated|superseded|revoked。
+package auth
+
+import (
+	"context"
+	"database/sql"
+	"time"
+)
+
+// TTL 参数(PARAMS「凭证与 PKI」拍板值)。
+// TODO(config): 改由 cfg.Auth.* 下发(config 结构暂未含,申报主会话)。
+const (
+	accessTTL     = 2 * time.Hour        // access 2h(§3.1)
+	refreshTTL    = 7 * 24 * time.Hour   // refresh 7d 滑动(§3.1)
+	sessionMaxAge = 30 * 24 * time.Hour  // 累计 30 天强制重登(§3.1)
+)
+
+// TokenPair L2 双凭证(§3.1)。
+type TokenPair struct {
+	AccessToken  string
+	RefreshToken string
+	ExpiresAt    int64 // access 过期(unix 秒)
+}
+
+// issueOneTx 单事务内签发一张 JWT 并登记 issued_tokens(禁嵌套 InTx:
+// 单写队列下嵌套会死锁,Q8;外层事务统一提交)。
+func (s *Service) issueOneTx(ctx context.Context, tx *sql.Tx, userID, deviceID,
+	aud, familyJti string, sessionSince int64, ttl time.Duration) (token, jti string, exp int64, err error) {
+	jti, err = newID()
+	if err != nil {
+		return "", "", 0, err
+	}
+	now := s.Now().Unix()
+	exp = now + int64(ttl/time.Second)
+	claims := &Claims{
+		Sub: serviceID(userID), Aud: aud, Exp: exp, Iat: now,
+		Jti: jti, DeviceID: deviceID,
+	}
+	if aud == "access" {
+		claims.Jti = jti
+	}
+	token, err = SignToken(s.Sign, claims)
+	if err != nil {
+		return "", "", 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO issued_tokens
+		(jti,user_id,device_id,aud,token_hash,status,family_jti,session_since,issued_at,expires_at)
+		VALUES (?,?,?,?,?,'active',?,?,?,?)`,
+		jti, userID, deviceID, aud, hashToken(token), familyJti, sessionSince, now, exp); err != nil {
+		return "", "", 0, newErr(ErrCodeInternal, "登记凭证: %v", err)
+	}
+	return token, jti, exp, nil
+}
+
+// IssuePair 登录成功签发 access+refresh(family=refresh 链根 jti,§3.1)。
+func (s *Service) IssuePair(ctx context.Context, userID, deviceID string) (*TokenPair, error) {
+	now := s.Now().Unix()
+	var pair *TokenPair
+	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
+		refresh, rjti, _, err := s.issueOneTx(ctx, tx, userID, deviceID, "refresh", "", now, refreshTTL)
+		if err != nil {
+			return err
+		}
+		access, _, aexp, err := s.issueOneTx(ctx, tx, userID, deviceID, "access", rjti, now, accessTTL)
+		if err != nil {
+			return err
+		}
+		pair = &TokenPair{AccessToken: access, RefreshToken: refresh, ExpiresAt: aexp}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return pair, nil
+}
+
+// Rotate refresh 轮换(§3.1):旧 refresh 一次性;**发现已轮换/已吊销的旧值再
+// 被提交=重用(泄露信号)→ 吊销该用户全部会话**(TV-07)。
+func (s *Service) Rotate(ctx context.Context, refreshToken string) (*TokenPair, error) {
+	claims, err := ParseToken(refreshToken, s.verify, s.Now().Unix())
+	if err != nil {
+		return nil, err // ErrCodeTokenExpired / NotAuthenticated(jwt.go 语义)
+	}
+	if claims.Aud != "refresh" {
+		return nil, newErr(ErrCodeNotAuthenticated, "非 refresh 凭证不可续期(§3.1)")
+	}
+	uid, err := userIDFrom(claims.Sub)
+	if err != nil {
+		return nil, err
+	}
+	var pair *TokenPair
+	err = s.store.InTx(ctx, func(tx *sql.Tx) error {
+		var status, family string
+		var sessionSince int64
+		err := tx.QueryRowContext(ctx, `SELECT status, COALESCE(family_jti,''), session_since
+			FROM issued_tokens WHERE jti=?`, claims.Jti).Scan(&status, &family, &sessionSince)
+		if err == sql.ErrNoRows {
+			// 未知 jti 按吊销处理(黑名单语义,§3.1)
+			return newErr(ErrCodeTokenRevoked, "凭证不存在或已吊销")
+		}
+		if err != nil {
+			return newErr(ErrCodeInternal, "查凭证: %v", err)
+		}
+		switch status {
+		case "rotated":
+			// ★ 重用检测(TV-07):旧值再用=泄露 → 全会话吊销
+			if err := s.revokeAllTx(ctx, tx, uid); err != nil {
+				return err
+			}
+			return newErr(ErrCodeTokenRevoked, "refresh 重用(泄露信号),已吊销该用户全部会话(TV-07)")
+		case "revoked", "superseded":
+			return newErr(ErrCodeTokenRevoked, "凭证已吊销")
+		}
+		// active:累计 30 天强制重登(§3.1)
+		if s.Now().Unix()-sessionSince > int64(sessionMaxAge/time.Second) {
+			if err := s.revokeAllTx(ctx, tx, uid); err != nil {
+				return err
+			}
+			return newErr(ErrCodeTokenExpired, "会话累计超 30 天,强制重新登录(§3.1)")
+		}
+		// 轮换:旧置 rotated,签新对(继承 family 与 session_since)
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE issued_tokens SET status='rotated', last_used_at=? WHERE jti=?`,
+			s.Now().Unix(), claims.Jti); err != nil {
+			return newErr(ErrCodeInternal, "置 rotated: %v", err)
+		}
+		if family == "" {
+			family = claims.Jti // 链根自指(容旧数据)
+		}
+		refresh, _, _, err := s.issueOneTx(ctx, tx, uid, claims.DeviceID, "refresh", family, sessionSince, refreshTTL)
+		if err != nil {
+			return err
+		}
+		access, _, aexp, err := s.issueOneTx(ctx, tx, uid, claims.DeviceID, "access", family, sessionSince, accessTTL)
+		if err != nil {
+			return err
+		}
+		pair = &TokenPair{AccessToken: access, RefreshToken: refresh, ExpiresAt: aexp}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return pair, nil
+}
+
+// revokeAllTx 吊销用户全部活凭证 + 清设备 token_hash(TV-07/登出/改密共用)。
+func (s *Service) revokeAllTx(ctx context.Context, tx *sql.Tx, userID string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE issued_tokens SET status='revoked'
+		WHERE user_id=? AND status IN ('active','rotated')`, userID); err != nil {
+		return newErr(ErrCodeInternal, "吊销会话: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE devices SET token_hash='' WHERE user_id=?`, userID); err != nil {
+		return newErr(ErrCodeInternal, "清设备凭证: %v", err)
+	}
+	return nil
+}
+
+// RevokeAll 吊销该用户全部会话(改密/管理员吊销,§3.1)。
+func (s *Service) RevokeAll(ctx context.Context, userID string) error {
+	return s.store.InTx(ctx, func(tx *sql.Tx) error { return s.revokeAllTx(ctx, tx, userID) })
+}
+
+// Logout 单设备登出:吊销该设备全部凭证并清其 token_hash(§3.1)。
+func (s *Service) Logout(ctx context.Context, userID, deviceID string) error {
+	return s.store.InTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE issued_tokens SET status='revoked'
+			WHERE user_id=? AND device_id=? AND status IN ('active','rotated')`, userID, deviceID); err != nil {
+			return newErr(ErrCodeInternal, "吊销设备会话: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE devices SET token_hash='' WHERE id=?`, deviceID); err != nil {
+			return newErr(ErrCodeInternal, "清设备凭证: %v", err)
+		}
+		return nil
+	})
+}
+
+// VerifyAccess access 校验(供 api/HTTP 数据面):验签+exp+jti 状态(§3.1)。
+func (s *Service) VerifyAccess(ctx context.Context, token string) (*Claims, error) {
+	claims, err := ParseToken(token, s.verify, s.Now().Unix())
+	if err != nil {
+		return nil, err
+	}
+	if claims.Aud != "access" {
+		return nil, newErr(ErrCodeNotAuthenticated, "非 access 凭证")
+	}
+	var status string
+	err = s.store.QueryRow(ctx, `SELECT status FROM issued_tokens WHERE jti=?`, claims.Jti).Scan(&status)
+	if err == sql.ErrNoRows {
+		return nil, newErr(ErrCodeTokenRevoked, "凭证不存在或已吊销")
+	}
+	if err != nil {
+		return nil, newErr(ErrCodeInternal, "查凭证: %v", err)
+	}
+	if status != "active" {
+		return nil, newErr(ErrCodeTokenRevoked, "凭证状态 %s", status)
+	}
+	return claims, nil
+}

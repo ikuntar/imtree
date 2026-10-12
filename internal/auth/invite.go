@@ -1,0 +1,105 @@
+// 邀请(Q10/PARAMS):invites 表在 schema.sql;单事务核销防双花、
+// 每邀请人每周签发配额、一键 revoke;码只存哈希(HashCode)。
+package auth
+
+import (
+	"context"
+	"database/sql"
+	"time"
+)
+
+// 参数(Q10:默认 7 天过期;配额 5-10 取上限 10)。
+// TODO(config): 并入 cfg.Auth 配置面(申报主会话)。
+const (
+	inviteTTL        = 7 * 24 * 3600 // 7 天(Q10)
+	weeklyIssueQuota = 10            // 每邀请人每周签发上限(Q10)
+)
+
+// CreateInvite 签发邀请码;超配额→ERR_RATE_LIMITED(Q10 防滥用)。
+// 返回明文码(仅此一次)与行 id。
+func (s *Service) CreateInvite(ctx context.Context, issuer, note string) (code, id string, err error) {
+	now := s.Now()
+	weekStart := now.AddDate(0, 0, -int(now.Weekday())).Truncate(24 * time.Hour).Unix()
+	var n int
+	if err := s.store.QueryRow(ctx, `SELECT COUNT(*) FROM invites
+		WHERE issuer=? AND created_at>=?`, issuer, weekStart).Scan(&n); err != nil {
+		return "", "", newErr(ErrCodeInternal, "查签发配额: %v", err)
+	}
+	if n >= weeklyIssueQuota {
+		return "", "", newErr(ErrCodeRateLimited, "本周邀请签发已达 %d 张(Q10 配额)", weeklyIssueQuota)
+	}
+	code, err = GenerateInviteCode() // code.go:Crockford,去易混
+	if err != nil {
+		return "", "", err
+	}
+	id, err = newID()
+	if err != nil {
+		return "", "", err
+	}
+	if err := s.store.InTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO invites
+			(id,code_hash,issuer,max_uses,use_count,status,expires_at,created_at,note)
+			VALUES (?,?,?,1,0,'pending',?,?,?)`,
+			id, HashCode(code), issuer, now.Unix()+inviteTTL, now.Unix(), note)
+		return err
+	}); err != nil {
+		return "", "", newErr(ErrCodeInternal, "落邀请: %v", err)
+	}
+	return code, id, nil
+}
+
+// RedeemInvite 核销(单事务防并发双花,Q10):affected=0 即失败。
+func (s *Service) RedeemInvite(ctx context.Context, code, redeemedBy string) (string, error) {
+	hash := HashCode(code)
+	var id string
+	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE invites
+			SET use_count=use_count+1, status='redeemed', redeemed_by=?
+			WHERE code_hash=? AND status='pending' AND use_count<max_uses AND expires_at>?`,
+			redeemedBy, hash, s.Now().Unix())
+		if err != nil {
+			return newErr(ErrCodeInternal, "核销邀请: %v", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return newErr(ErrCodeInternal, "核销影响行: %v", err)
+		}
+		if n == 0 {
+			// 失败细分:不存在/已用/过期/吊销(Q10 错误可辨)
+			var status string
+			var exp int64
+			e := tx.QueryRowContext(ctx, `SELECT status, expires_at FROM invites WHERE code_hash=?`, hash).
+				Scan(&status, &exp)
+			if e == sql.ErrNoRows {
+				return newErr(ErrCodeNotAuthenticated, "邀请码无效")
+			}
+			if e != nil {
+				return newErr(ErrCodeInternal, "查邀请: %v", e)
+			}
+			if exp <= s.Now().Unix() {
+				return newErr(ErrCodeTokenExpired, "邀请码已过期")
+			}
+			return newErr(ErrCodeTokenRevoked, "邀请码不可用(status=%s)", status)
+		}
+		return tx.QueryRowContext(ctx, `SELECT id FROM invites WHERE code_hash=?`, hash).Scan(&id)
+	})
+	if err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// RevokeInvite 一键吊销(Q10 泄露止血);仅 pending 可吊销。
+func (s *Service) RevokeInvite(ctx context.Context, id string) error {
+	return s.store.InTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE invites SET status='revoked' WHERE id=? AND status='pending'`, id)
+		if err != nil {
+			return newErr(ErrCodeInternal, "吊销邀请: %v", err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return newErr(ErrCodeTokenRevoked, "邀请不存在或已核销/吊销")
+		}
+		return nil
+	})
+}
