@@ -42,9 +42,10 @@ func (b *blobStore) chunkPath(fileID string, idx int) string {
 	return filepath.Join(b.baseDir, fileID, "chunk_"+strconv.Itoa(idx))
 }
 
-// mainPath 主对象路径(files.path 记相对 blobs/ 的路径)。
+// mainPath 主对象路径:<id>/main(与分片目录 <id>/ 共处一目录,防与目录撞名;
+// files.path 记相对 blobs/ 的路径)。
 func (b *blobStore) mainPath(fileID string) string {
-	return filepath.Join(b.baseDir, fileID)
+	return filepath.Join(b.baseDir, fileID, "main")
 }
 
 // writeChunk 原子写一片:tmp→rename 覆盖(同 idx 重传即覆盖,§5.1 续传)。
@@ -127,18 +128,36 @@ func (b *blobStore) mergeMain(fileID string, chunkTotal int) (int64, error) {
 	return total, nil
 }
 
-// dropChunks 删分片目录(合并成功或 GC 回收;GC 语义=分片先删)。
+// dropChunks 删分片目录内容(合并成功或 GC 回收;GC 语义=分片先删)。
+// 只删非 main 的条目(分片/tmp/complete 状态 sidecar),主对象保留。
 func (b *blobStore) dropChunks(fileID string) error {
-	return os.RemoveAll(filepath.Join(b.baseDir, fileID))
+	dir := filepath.Join(b.baseDir, fileID)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil // 幂等
+		}
+		return err
+	}
+	for _, e := range entries {
+		if e.Name() == "main" {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// dropMain 删主对象(GC:分片删完才删主对象,顺序不可反,Q13)。
+// dropMain 删主对象(GC:分片删完才删主对象,顺序不可反,Q13);目录空则一并移除。
 func (b *blobStore) dropMain(fileID string) error {
 	err := os.Remove(b.mainPath(fileID))
-	if os.IsNotExist(err) {
-		return nil // 幂等
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	return err
+	_ = os.Remove(filepath.Join(b.baseDir, fileID)) // 空目录才成功,忽略
+	return nil
 }
 
 // openMain 打开主对象供下载 handler。

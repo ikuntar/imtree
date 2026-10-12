@@ -410,6 +410,12 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
 		}
 	}
 	if sum != row.Size || overall != declared || len(bad) > 0 {
+		if len(bad) == 0 {
+			// 整体不符且逐片一致=差异不可定位(如 initiate 声明错)→ 全片重传(§5.1 可行动语义)
+			for i := 0; i < len(hashes); i++ {
+				bad = append(bad, i)
+			}
+		}
 		_ = h.blobs.writeState(id, per) // sidecar 存实测逐片哈希,重启不丢
 		sortInts(bad)
 		extra := map[string]any{"bad_chunks": bad, "expected_sha256": declared, "actual_sha256": overall}

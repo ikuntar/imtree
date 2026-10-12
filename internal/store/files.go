@@ -23,9 +23,9 @@ func (d *DB) InitiateFile(ctx context.Context, id, ownerID, name, sha256, path, 
 	return d.InTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec(
 			`INSERT INTO files(id,owner_id,name,size,sha256,path,mime,status,initiated_at,hold_until,hold_reason,created_at)
-			 VALUES(?,?,?,?,?,?,?, 'uploading', ?,?,?,?,?)`,
+			 VALUES(?,?,?,?,?,?,?, 'uploading', ?,?,?,?)`,
 			id, ownerID, name, size, sha256, path, mime, now,
-			nullInt64(holdUntil), reason)
+			nullInt64(holdUntil), reason, now)
 		if err != nil {
 			return fmt.Errorf("store: initiate 文件: %w", err)
 		}
