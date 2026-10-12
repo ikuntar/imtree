@@ -3,6 +3,7 @@
 ## P0 设计完善(当前)
 - [ ] 多方验证 Q4-Q10(docs/OPEN-QUESTIONS.md),结论回填 DESIGN.md(Q1-Q3 已验证回填)
 - [ ] L2 长会话凭证生命周期设计:轮换/滑动续期/吊销(Q3 验证发现的缺口,DESIGN.md 现只定义了 L1 短口令)
+- [ ] agent 调用形态设计(Q11):机器凭证(复用 L2,scope 限权)、SVC_LIST JSON 形态、agent 专属限速配额
 - [ ] 协议 v1 冻结:补全测试向量、帧格式二进制布局、错误码表
 - [ ] 12 表 schema 定稿(SQLite DDL)、判定点逐条对表复核
 - [ ] 工作代号/正式命名拍板(可继续沿用 imtree)
