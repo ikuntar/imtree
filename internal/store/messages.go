@@ -77,6 +77,34 @@ func (d *DB) InsertMessage(ctx context.Context, convID, senderID, clientMsgID,
 	return seq, duplicate, nil
 }
 
+// CreateConv 建会话+成员(单事务,§4.1;首成员=owner)。
+// convID/convType 由调用方给(id 稳定原则,type=p2p|grp)。
+func (d *DB) CreateConv(ctx context.Context, convID, convType, createdBy string,
+	memberIDs []string, now int64) error {
+	if convID == "" || len(memberIDs) == 0 {
+		return fmt.Errorf("store: 建会话缺 id 或成员")
+	}
+	return d.InTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO conversations (id, type, seq, created_by, created_at) VALUES (?, ?, 0, ?, ?)`,
+			convID, convType, createdBy, now); err != nil {
+			return err
+		}
+		for i, uid := range memberIDs {
+			role := "member"
+			if i == 0 {
+				role = "owner" // 首成员=owner(schema role CHECK)
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO conversation_members (conv_id, user_id, role, last_read_seq, joined_at)
+				 VALUES (?, ?, ?, 0, ?)`, convID, uid, role, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // AttachFileToMessage 文件挂接:ready→linked 置位与消息 INSERT 在**同一事务**
 // (PARAMS Q13「单库红利」);files.ref_count +1(引用计数是 GC「引用 0」判据的落列)。
 // 输入即 InsertMessage 的载荷集;文件状态非 ready(已回收/未完成)→ ErrNotFound,

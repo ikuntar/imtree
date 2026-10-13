@@ -40,6 +40,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.createL1(w, r, uid)
 	case rest == "admin/users":
 		h.createUser(w, r, uid)
+	case rest == "admin/convs":
+		h.createConv(w, r, uid)
 	case rest == "admin/invites":
 		h.createInvite(w, r, uid)
 	case strings.HasPrefix(rest, "admin/invites/"):

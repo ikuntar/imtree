@@ -42,6 +42,69 @@ func decode(r *http.Request, v any) *APIError {
 	return nil
 }
 
+// createConv 管理员建会话(§4.1;v1 管理面直建,会话邀请语义后续里程碑)。
+// 请求字段:conv_id 可空(空则生成)、type 可空(缺省 grp,p2p|grp)、members 必填
+// (首成员=owner,须已存在的 user id)。响应字段:conv_id。
+func (h *Handler) createConv(w http.ResponseWriter, r *http.Request, uid string) {
+	if !checkPOST(w, r) {
+		return
+	}
+	var req struct {
+		ConvID  string   `json:"conv_id"`
+		Type    string   `json:"type"`
+		Members []string `json:"members"`
+	}
+	if e := decode(r, &req); e != nil {
+		writeErr(w, e)
+		return
+	}
+	if len(req.Members) == 0 {
+		writeErr(w, newErr(CodeBadRequest, "members 必填"))
+		return
+	}
+	if req.Type == "" {
+		req.Type = "grp"
+	}
+	if req.Type != "p2p" && req.Type != "grp" {
+		writeErr(w, newErr(CodeBadRequest, "type 必须为 p2p|grp"))
+		return
+	}
+	if req.ConvID == "" {
+		id, err := newID()
+		if err != nil {
+			writeErr(w, newErr(ErrInternal, "生成会话 id: %v", err))
+			return
+		}
+		req.ConvID = "c-" + id
+	}
+	now := h.now().Unix()
+	err := h.users.InTx(r.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(r.Context(),
+			`INSERT INTO conversations (id, type, seq, created_by, created_at) VALUES (?, ?, 0, ?, ?)`,
+			req.ConvID, req.Type, uid, now); err != nil {
+			return err
+		}
+		for i, m := range req.Members {
+			role := "member"
+			if i == 0 {
+				role = "owner"
+			}
+			if _, err := tx.ExecContext(r.Context(),
+				`INSERT INTO conversation_members (conv_id, user_id, role, last_read_seq, joined_at)
+				 VALUES (?, ?, ?, 0, ?)`, req.ConvID, m, role, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "建会话落库: %v", err))
+		return
+	}
+	h.auditOp(uid, audit.ActionAdminOp, "conv:"+req.ConvID, false)
+	writeJSON(w, http.StatusOK, map[string]any{"conv_id": req.ConvID})
+}
+
 // createL1 临时口令签发(§3.2;管理员为用户生成 L1 一次性核销码,前端对接用)。
 // ttl_secs 在本层先夹进 §3.2 边界 [15min, 2h] 再传 Service(Service 同界幂等再夹);
 // expires_at = now + 夹后 ttl,RFC3339 UTC。响应不含 id(前端只需码与到期)。

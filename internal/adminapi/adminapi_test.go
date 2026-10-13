@@ -70,6 +70,19 @@ func newTestHandler(t *testing.T) (*Handler, *stubCred, *sql.DB) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, err = db.Exec(`CREATE TABLE conversations (
+		id TEXT PRIMARY KEY, type TEXT NOT NULL CHECK (type IN ('p2p','grp')),
+		seq INTEGER NOT NULL DEFAULT 0, created_by TEXT, created_at INTEGER NOT NULL)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE conversation_members (
+		conv_id TEXT NOT NULL, user_id TEXT NOT NULL,
+		role TEXT NOT NULL DEFAULT 'member', last_read_seq INTEGER NOT NULL DEFAULT 0,
+		joined_at INTEGER NOT NULL, PRIMARY KEY (conv_id, user_id))`)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, err = db.Exec(`INSERT INTO users (id,name,pass_hash,role,quota_bytes,created_at)
 		VALUES ('u-admin','a','x','admin',NULL,1),('u-member','m','x','member',NULL,1)`)
 	if err != nil {
@@ -139,6 +152,28 @@ func TestCreateL1(t *testing.T) {
 	}
 	if len(cred.l1Calls) != 1 || cred.l1Calls[0] != "u-member" {
 		t.Fatalf("应以 user_id 签发,得到 %v", cred.l1Calls)
+	}
+}
+
+func TestCreateConv(t *testing.T) {
+	h, _, db := newTestHandler(t)
+	// 成员须先存在(FK):复用种子 u-admin/u-member
+	rec := doReq(h, http.MethodPost, "/v1/admin/convs",
+		`{"conv_id":"c-e2e","type":"grp","members":["u-admin","u-member"]}`, "u-admin")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("建会话应 200,得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "c-e2e") {
+		t.Fatalf("应返回 conv_id: %s", rec.Body.String())
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM conversation_members WHERE conv_id='c-e2e'`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("成员应 2 条(err=%v n=%d)", err, n)
+	}
+	// 缺成员拒
+	rec = doReq(h, http.MethodPost, "/v1/admin/convs", `{"members":[]}`, "u-admin")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("缺成员应 400,得到 %d", rec.Code)
 	}
 }
 
