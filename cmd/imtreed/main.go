@@ -30,6 +30,7 @@ import (
 	"imtree/internal/files"
 	"imtree/internal/pki"
 	"imtree/internal/ratelimit"
+	"imtree/internal/services"
 	"imtree/internal/store"
 	"imtree/internal/transport"
 )
@@ -148,6 +149,10 @@ func run() error {
 	apiSrv.SetAudit(auditor)
 	filesH.SetLimiter(lim)
 	filesH.SetAudit(auditor)
+	// 流经平面装配(服务注册表+STREAM 路由;哑管道,§6.2)
+	svcReg := services.NewRegistry()
+	apiSrv.SetServices(svcReg)
+	apiSrv.SetStreams(api.NewStreamRouter())
 
 	// 定时冷备:VACUUM INTO 快照,滚动保留 7 份(运维节/PARAMS;24h 一档)
 	go func() {

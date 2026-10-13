@@ -26,6 +26,11 @@ const (
 	ErrSeqGap              = "ERR_SEQ_GAP"
 	ErrRateLimitedCode     = "ERR_RATE_LIMITED"
 	ErrInternalCode        = "ERR_INTERNAL"
+	// §7/§6 服务流相关码(PROTOCOL §7 码表;TV-12 文本用 "ERR_SVC_NOT_FOUND",
+	// §7 表钉死同名,以此为准)。
+	ErrSvcNotFoundCode = "ERR_SVC_NOT_FOUND"
+	ErrSvcConflictCode = "ERR_SVC_CONFLICT"
+	ErrNodeOfflineCode = "ERR_NODE_OFFLINE"
 )
 
 // 消息体上限(§4.3:body ≤4000 rune、整条 ≤64KB,超限拒收不拆分)。
@@ -38,9 +43,9 @@ const (
 
 // retryableFor 码表 retryable 判定:§7 仅 ERR_RATE_LIMITED/ERR_QUEUE_FULL/
 // ERR_NODE_OFFLINE/ERR_HASH_MISMATCH/ERR_FILE_NOT_READY(一次)/ERR_INTERNAL(≤3次)
-// 允许退避重试;限速类给 true,其余 false(未列码一律 false)。
+// 允许退避重试;限速类与节点离线给 true,其余 false(未列码一律 false)。
 func retryableFor(code string) bool {
-	return code == ErrRateLimitedCode
+	return code == ErrRateLimitedCode || code == ErrNodeOfflineCode
 }
 
 // errFromCode 统一构造 ERR 帧:rid 回填请求帧 rid;retryable 查码表。

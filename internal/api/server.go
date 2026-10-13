@@ -13,6 +13,7 @@ import (
 	"imtree/internal/audit"
 	"imtree/internal/frame"
 	"imtree/internal/ratelimit"
+	"imtree/internal/services"
 )
 
 // heartbeatSeconds §2.3 AUTH_OK.heartbeat_interval 示意值(PING 间隔秒);
@@ -38,6 +39,11 @@ type Server struct {
 	// 横切接线(nil=不启用):SetLimiter/SetAudit 注入,启动装配期写、运行期只读。
 	limiter *ratelimit.Limiter
 	auditor *audit.Logger
+	// 流经平面接线(同 SetLimiter 注入式,向后兼容,不改 NewServer):
+	// services=服务注册表,streams=STREAM 路由表。任一为 nil → STREAM/SVC 帧
+	// 回 ERR_INTERNAL(未配置),未知帧型容忍语义不受影响。
+	services *services.Registry
+	streams  *streamRouter
 }
 
 // NewServer 建会话服务器。store/auth 允许为 nil(只测协商/心跳路径);
@@ -139,6 +145,22 @@ func (srv *Server) dispatch(sess *Session, f *frame.Frame) {
 		srv.handleNote(sess, f)
 	case frame.TypePing:
 		srv.handlePing(sess, f)
+	case frame.TypeStreamOpen:
+		srv.handleStreamOpen(sess, f)
+	case frame.TypeClose:
+		srv.handleStreamClose(sess, f)
+	case frame.TypeSvcReg:
+		srv.handleSvcReg(sess, f)
+	case frame.TypeSvcList:
+		srv.handleSvcList(sess, f)
+	case frame.TypeData:
+		// 哑管道路由:DATA(0x80)载荷=裸字节,路由层禁止解析内层协议
+		// (DESIGN 裁决/§6.2 协议级不变量)——只按 stream_id 查表转发。
+		// stream_id 在 DATA 帧头无字段(v1 帧头仅 rid)→按 §6.2 冻结,
+		// DATA 只出现在已绑定的流上;路由表用会话+rid 无法定位流,故
+		// v1 会话帧形态的 DATA 以「载荷前不含任何网关可解释结构」处理:
+		// 归属由 handleStreamOpen 记入 sess.curDataKey(见 stream.go 申报)。
+		srv.handleData(sess, f)
 	default:
 		sess.countUnknown()
 	}
