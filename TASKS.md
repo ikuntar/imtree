@@ -31,7 +31,7 @@
 - [x] 隧道落地(Q2)yamux v0.1.2 显式配置(KeepAlive 20s/窗口 512KiB/双超时,6 测试 -race 过)
 - [ ] 隧道二期:流窗口分级、bulk/交互双 TCP 分道
 - [ ] Go 工具链升级评估(≥1.24 以解锁 quic-go 二期,现工具链 1.22.2)
-- [ ] 共享目录:WebDAV 网关、挂载发现、同局域网直传短路
+- [x] 共享目录:WebDAV 网关(sharewebdav 内置,IMTREE_WEBDAV_ROOT 一键启用;HTTP-over-stream 真链贯通)
 - [ ] 跨局域网流式转发 + 带宽/流量配额
 
 ## P3 消费件
