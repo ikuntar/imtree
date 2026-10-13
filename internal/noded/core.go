@@ -1,0 +1,83 @@
+// Package noded:imtree 局域网资源节点守护核心(PROTOCOL §6)。
+// 节点向云端出站拨号(TLS,根 CA 校验)→ yamux 隧道 → 首条流(控制流)上跑
+// 应用帧协议:AUTH → SVC_REG → STREAM_OPEN/CLOSE/DATA 桥接帧循环。
+// 任何断线走指数退避(1s→60s)重连;context 取消则干净退出。
+//
+// 身份 v1 过渡方案申报(DESIGN 裁决):节点侧先用 AUTH method=password 的
+// agent 账号登录云端,设备号 = "node:<node_id>";node_cert 设备证书鉴权
+// 后续替换本实现——届时只改 buildAuthFrame 一处,其余与鉴权方式无关。
+package noded
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"time"
+)
+
+// 默认参数(可被字段覆盖的部分见 NodeCore)。
+const (
+	minBackoff       = time.Second      // 退避下限
+	maxBackoff       = 60 * time.Second // 退避上限(§7 断线重连)
+	dialTimeout      = 10 * time.Second // TLS 拨号超时
+	localDialTimeout = 5 * time.Second  // 桥接本地服务拨号超时
+)
+
+// NodeCore 节点守护核心:一条到云端的自愈隧道会话的持有者。
+type NodeCore struct {
+	CloudAddr string            // 云端隧道地址 host:port(PROTOCOL §6,默认 :8445)
+	CAPath    string            // 根 CA PEM 路径(客户端 pin 根 CA SPKI,DESIGN 加密裁决)
+	NodeID    string            // 节点 ID(SVC_REG.node_id 与设备号后缀)
+	Username  string            // agent 账号用户名(v1 过渡,见包注)
+	Password  string            // agent 账号口令(v1 过渡,见包注)
+	Services  map[string]string // service_id(形如 "node:webdav")→ 本地 TCP 地址
+	Logger    *slog.Logger      // nil = slog.Default()
+
+	// testDial 测试钩子:注入自定义拨号(假云端走本地 TCP)。
+	// 生产恒为 nil → 走 tlsDial。**仅供包内测试使用,不参与任何配置。**
+	testDial func(ctx context.Context) (net.Conn, error)
+}
+
+// logger 返回配置日志器,nil 兜底 slog.Default(避免热路径判空散落)。
+func (n *NodeCore) logger() *slog.Logger {
+	if n.Logger != nil {
+		return n.Logger
+	}
+	return slog.Default()
+}
+
+// Run 主循环:隧道会话 → 断线退避重连,直到 context 取消。
+// context 取消返回 ctx.Err()(cmd 层按 context.Canceled 视为优雅退出)。
+func (n *NodeCore) Run(ctx context.Context) error {
+	log := n.logger()
+	backoff := minBackoff
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		start := time.Now()
+		err := n.sessionOnce(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err() // 取消导致的断开不当故障,直接退出
+		}
+		if err == nil {
+			err = fmt.Errorf("noded: 会话意外正常结束")
+		}
+		// 会话活过退避上限 → 视为链路稳定,退避重置回 1s(防抖)
+		if time.Since(start) >= maxBackoff {
+			backoff = minBackoff
+		}
+		log.Warn("noded: 隧道断线,退避重连", "err", err, "backoff", backoff.String())
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if backoff *= 2; backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}

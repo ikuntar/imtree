@@ -1,0 +1,99 @@
+// core_auth.go:会话建立期的 AUTH 与 SVC_REG 交换(严格线性:一问一答)。
+package noded
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sort"
+
+	"imtree/internal/frame"
+)
+
+// auth 发 AUTH(method=password)并等待 AUTH_OK。
+// 身份 v1 过渡申报:先用 method=password 的 agent 账号(Username/Password),
+// 设备号 = "node:<node_id>";node_cert 鉴权落地后替换 buildAuthPayload,
+// 本函数等待语义不变。
+func (n *NodeCore) auth(ctrl net.Conn, rid *ridRef) error {
+	if err := frame.WriteFrame(ctrl, frame.MustJSONFrame(frame.TypeAuth, rid.rid(), n.buildAuthPayload())); err != nil {
+		return fmt.Errorf("noded: 发 AUTH: %w", err)
+	}
+	f, err := frame.ReadFrame(ctrl)
+	if err != nil {
+		return fmt.Errorf("noded: 等 AUTH_OK: %w", err)
+	}
+	switch f.Type {
+	case frame.TypeAuthOK:
+		return nil
+	case frame.TypeErr:
+		return fmt.Errorf("noded: AUTH 被拒: %s", errDetail(f))
+	default:
+		return fmt.Errorf("noded: AUTH 应答帧型异常 0x%02X(断连重连)", f.Type)
+	}
+}
+
+// buildAuthPayload 组装 v1 过渡态 AUTH 载荷(method=password)。
+func (n *NodeCore) buildAuthPayload() frame.AuthPayload {
+	ver := int(frame.Version)    // proto_version 必填 =1
+	method := "password"         // v1 过渡(见包注);node_cert 后续替换
+	device := "node:" + n.NodeID // 设备号 = 节点身份派生
+	return frame.AuthPayload{
+		ProtoVersion: &ver,
+		Method:       &method,
+		Username:     n.Username,
+		Password:     n.Password,
+		DeviceID:     &device,
+	}
+}
+
+// svcReg 全量覆盖式服务注册(§6.1;幂等),等 ACK。
+// service_id 形如 "node:<名字>"(配置键原样),Proto 固定 tcp(本地地址=TCP)。
+func (n *NodeCore) svcReg(ctrl net.Conn, rid *ridRef) error {
+	ids := make([]string, 0, len(n.Services))
+	for id := range n.Services {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids) // 确定性顺序(测试断言与排障友好)
+	entries := make([]frame.SvcEntry, 0, len(ids))
+	for _, id := range ids {
+		entries = append(entries, frame.SvcEntry{ID: id, Proto: "tcp"})
+	}
+	nodeID := n.NodeID
+	ridNow := rid.rid()
+	if err := frame.WriteFrame(ctrl, frame.MustJSONFrame(frame.TypeSvcReg, ridNow,
+		frame.SvcRegPayload{NodeID: &nodeID, Services: entries})); err != nil {
+		return fmt.Errorf("noded: 发 SVC_REG: %w", err)
+	}
+	f, err := frame.ReadFrame(ctrl)
+	if err != nil {
+		return fmt.Errorf("noded: 等 SVC_REG ACK: %w", err)
+	}
+	switch f.Type {
+	case frame.TypeAck:
+		if f.RID != ridNow {
+			return fmt.Errorf("noded: SVC_REG ACK rid 不符(期望 %d 实际 %d)", ridNow, f.RID)
+		}
+		return nil
+	case frame.TypeErr:
+		return fmt.Errorf("noded: SVC_REG 被拒: %s", errDetail(f))
+	default:
+		return fmt.Errorf("noded: SVC_REG 应答帧型异常 0x%02X(断连重连)", f.Type)
+	}
+}
+
+// errDetail 从 ERR 帧提取可读信息;载荷非 JSON 时退化为原始字节(不断言,由调用方决定)。
+func errDetail(f *frame.Frame) string {
+	var p frame.ErrPayload
+	if err := f.DecodeJSON(&p); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return "<ERR 载荷截断>"
+		}
+		return fmt.Sprintf("<ERR 载荷非法:%v>", err)
+	}
+	code := "?"
+	if p.Code != nil {
+		code = *p.Code
+	}
+	return fmt.Sprintf("%s %s", code, p.Message)
+}

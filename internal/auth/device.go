@@ -34,12 +34,12 @@ func (s *Service) UpsertDevice(ctx context.Context, userID, deviceID, tokenHash,
 				return newErr(ErrCodeInternal, "置 superseded: %v", e)
 			}
 		}
-		// 设备行 upsert(devices.id=device_id,schema.sql)
-		if _, e := tx.ExecContext(ctx, `INSERT INTO devices(id,user_id,token_hash,last_seen,ua)
-			VALUES (?,?,?,?,?)
+		// 设备行 upsert(devices.id=device_id,schema.sql;created_at 仅插入时定,NOT NULL)
+		if _, e := tx.ExecContext(ctx, `INSERT INTO devices(id,user_id,token_hash,last_seen,ua,created_at)
+			VALUES (?,?,?,?,?,?)
 			ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash,
 				last_seen=excluded.last_seen, ua=excluded.ua`,
-			deviceID, userID, tokenHash, now, ua); e != nil {
+			deviceID, userID, tokenHash, now, ua, now); e != nil {
 			return newErr(ErrCodeInternal, "登记设备: %v", e)
 		}
 		return nil

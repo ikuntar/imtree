@@ -1,0 +1,129 @@
+// imtree-node:局域网资源节点守护进程入口(PROTOCOL §6)。
+// 配置 = flag 优先、环境变量兜底;组装 NodeCore 后跑 Run,SIGINT/SIGTERM 优雅退出。
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"imtree/internal/noded"
+)
+
+func main() {
+	if err := run(); err != nil && !errors.Is(err, context.Canceled) {
+		slog.Error("imtree-node 退出", "err", err)
+		os.Exit(1)
+	}
+}
+
+// envOr 环境变量兜底:flag 留空时取 IMTREE_*,再留空取 def。
+func envOr(flagVal, envKey, def string) string {
+	if flagVal != "" {
+		return flagVal
+	}
+	if v := os.Getenv(envKey); v != "" {
+		return v
+	}
+	return def
+}
+
+func run() error {
+	fs := flag.NewFlagSet("imtree-node", flag.ExitOnError)
+	cloudAddr := fs.String("cloud", "", "云端隧道地址 host:port(或 IMTREE_CLOUD_ADDR)")
+	caPath := fs.String("ca", "", "根 CA PEM 路径(或 IMTREE_CA)")
+	nodeID := fs.String("node-id", "", "节点 ID(或 IMTREE_NODE_ID)")
+	user := fs.String("user", "", "agent 账号用户名(v1 过渡,或 IMTREE_NODE_USER)")
+	pass := fs.String("pass", "", "agent 账号口令(v1 过渡,或 IMTREE_NODE_PASS)")
+	svcMap := fs.String("svc", "", `服务映射,逗号分隔,如 "node:webdav=127.0.0.1:8081,node:ssh=127.0.0.1:22"(或 IMTREE_SVC_MAP)`)
+	_ = fs.Parse(os.Args[1:])
+
+	n := &noded.NodeCore{
+		CloudAddr: envOr(*cloudAddr, "IMTREE_CLOUD_ADDR", ""),
+		CAPath:    envOr(*caPath, "IMTREE_CA", ""),
+		NodeID:    envOr(*nodeID, "IMTREE_NODE_ID", ""),
+		Username:  envOr(*user, "IMTREE_NODE_USER", ""),
+		Password:  envOr(*pass, "IMTREE_NODE_PASS", ""),
+		Logger:    slog.Default(),
+	}
+	raw := envOr(*svcMap, "IMTREE_SVC_MAP", "")
+	svcs, err := parseSvcMap(raw)
+	if err != nil {
+		return fmt.Errorf("解析服务映射失败: %w", err)
+	}
+	n.Services = svcs
+	if err := validate(n); err != nil {
+		return err
+	}
+
+	// SIGINT/SIGTERM → cancel → Run 收敛退出(桥与会话在 defer 链里关闭)。
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		sig := <-sigCh
+		slog.Info("收到退出信号", "signal", sig.String())
+		cancel()
+	}()
+
+	slog.Info("imtree-node 启动", "cloud", n.CloudAddr, "node", n.NodeID, "services", len(n.Services))
+	err = n.Run(ctx)
+	if errors.Is(err, context.Canceled) {
+		slog.Info("imtree-node 已优雅退出")
+		return nil
+	}
+	return err
+}
+
+// parseSvcMap "node:webdav=127.0.0.1:8081,node:ssh=127.0.0.1:22" → map。
+// 服务 ID 约定形如 "node:<名字>"(§6.1;不强制校验前缀,原键透传)。
+func parseSvcMap(s string) (map[string]string, error) {
+	out := map[string]string{}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return out, nil
+	}
+	for _, pair := range strings.Split(s, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(pair, "=")
+		if !ok || strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
+			return nil, fmt.Errorf("非法映射项 %q(期望 id=host:port)", pair)
+		}
+		out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	return out, nil
+}
+
+// validate 必填项检查:缺任何一项直接拒绝启动,避免半残隧道。
+func validate(n *noded.NodeCore) error {
+	var missing []string
+	if n.CloudAddr == "" {
+		missing = append(missing, "cloud/IMTREE_CLOUD_ADDR")
+	}
+	if n.CAPath == "" {
+		missing = append(missing, "ca/IMTREE_CA")
+	}
+	if n.NodeID == "" {
+		missing = append(missing, "node-id/IMTREE_NODE_ID")
+	}
+	if n.Username == "" || n.Password == "" {
+		missing = append(missing, "user+pass/IMTREE_NODE_USER+IMTREE_NODE_PASS")
+	}
+	if len(n.Services) == 0 {
+		missing = append(missing, "svc/IMTREE_SVC_MAP")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("缺少必填配置: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}

@@ -12,8 +12,10 @@ package adapters
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -42,9 +44,11 @@ func NewAuthAdapter(svc *auth.Service, db *store.DB) *AuthAdapter {
 	return &AuthAdapter{Svc: svc, DB: db, VerifyPassword: placeholderVerify}
 }
 
-// placeholderVerify 占位:恒定时间全等(不做 KDF;待主会话拍板编码后替换)。
+// placeholderVerify 占位:sha256(password) hex 与 pass_hash 全等(与
+// adminapi 建号同口径);接真 KDF(argon2id)属后续里程碑,两处同换。
 func placeholderVerify(passHash, password string) bool {
-	return subtle.ConstantTimeCompare([]byte(passHash), []byte(password)) == 1
+	sum := sha256.Sum256([]byte(password))
+	return subtle.ConstantTimeCompare([]byte(passHash), []byte(hex.EncodeToString(sum[:]))) == 1
 }
 
 // Authenticate api 前置闸已做 Validate(proto_version/method/device_id 必填)。
