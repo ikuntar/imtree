@@ -25,11 +25,12 @@
 - [x] TLS1.3 三监听(pki 叶证书,pin 根 SPKI)与 transport 双绑定测试
 
 ## P2 流经平面 + 共享目录(进行中)
-- [ ] **服务注册/发现(SVC_REG/SVC_LIST)+ STREAM 复用转发(哑管道,网关不解析内层)** ← 当前
-- [ ] 节点接入:出站隧道、节点证书、心跳/重连
-- [ ] 隧道落地(Q2):yamux v0.1.2 显式配置(KeepAlive/流窗口分级/流 deadline)、Transport 抽象+首字节协商、bulk/交互双 TCP 分道
+- [x] 服务注册/发现(SVC_REG/SVC_LIST)+ STREAM 复用转发(哑管道;双会话 echo 测试过)
+- [x] 节点接入:出站隧道(yamux)+ 本地服务桥 + 退避重连(imtree-node;端到端真链贯通)
+- [ ] 节点证书鉴权(node_cert 替换 password 过渡方案,改 noded buildAuthFrame 一处)
+- [x] 隧道落地(Q2)yamux v0.1.2 显式配置(KeepAlive 20s/窗口 512KiB/双超时,6 测试 -race 过)
+- [ ] 隧道二期:流窗口分级、bulk/交互双 TCP 分道
 - [ ] Go 工具链升级评估(≥1.24 以解锁 quic-go 二期,现工具链 1.22.2)
-- [ ] 服务注册/发现(SVC_REG/SVC_LIST)、STREAM 复用转发
 - [ ] 共享目录:WebDAV 网关、挂载发现、同局域网直传短路
 - [ ] 跨局域网流式转发 + 带宽/流量配额
 
