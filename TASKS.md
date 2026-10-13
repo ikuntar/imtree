@@ -14,16 +14,18 @@
 - [ ] 12 表 schema 定稿(SQLite DDL)、判定点逐条对表复核
 - [ ] 工作代号/正式命名拍板(可继续沿用 imtree)
 
-## P1 云端内核 + 云盘
-- [ ] 账号/邀请制/设备登录(users/devices/grants)
-- [ ] 会话/消息/seq/幂等/补拉/回执/未读
-- [ ] 云盘:分片上传/断点续传/sha256/配额/GC
-- [ ] **帧会话接线:WS+裸 TCP 监听 → api.ServeConn(帧层/transport 协商已就绪,待绑端口)**
-- [ ] 限速(登录/发消息/上传/连接分项,§7 ERR_RATE_LIMITED)+ 审计日志(Q9 哈希链)
-- [ ] 临时口令签发 API(L1,前端对接用)+ 账号管理 API(建号/发邀请)
-- [ ] 部署:systemd 低权用户、SQLite 备份定时任务(VACUUM INTO 离场)
+## P1 云端内核 + 云盘(已收口 2026-10-13)
+- [x] 账号/邀请制/设备登录(users/devices/grants)
+- [x] 会话/消息/seq/幂等/补拉/回执/未读
+- [x] 云盘:分片上传/断点续传/sha256/配额/GC
+- [x] 帧会话接线:WS+裸 TCP 监听 → api.ServeConn(真连冒烟过)
+- [x] 限速(登录/发消息/上传/连接分项)+ 审计日志(Q9 哈希链,真连核验)
+- [x] 临时口令签发 API(L1)+ 账号管理 API(建号/发邀请)
+- [x] 部署:systemd 低权单元(deploy/imtreed.service)+ 备份定时(VACUUM INTO 滚动 7 份)
+- [x] TLS1.3 三监听(pki 叶证书,pin 根 SPKI)与 transport 双绑定测试
 
-## P2 流经平面 + 共享目录
+## P2 流经平面 + 共享目录(进行中)
+- [ ] **服务注册/发现(SVC_REG/SVC_LIST)+ STREAM 复用转发(哑管道,网关不解析内层)** ← 当前
 - [ ] 节点接入:出站隧道、节点证书、心跳/重连
 - [ ] 隧道落地(Q2):yamux v0.1.2 显式配置(KeepAlive/流窗口分级/流 deadline)、Transport 抽象+首字节协商、bulk/交互双 TCP 分道
 - [ ] Go 工具链升级评估(≥1.24 以解锁 quic-go 二期,现工具链 1.22.2)

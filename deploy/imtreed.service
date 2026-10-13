@@ -1,0 +1,30 @@
+# imtreed systemd 单元(部署=阿里云 ECS Debian,低权用户+只读系统面)。
+# 安装:cp imtreed /usr/local/bin/ && cp imtreed.service /etc/systemd/system/
+#       useradd -r -s /usr/sbin/nologin -d /var/lib/imtree imtree
+#       systemctl daemon-reload && systemctl enable --now imtreed
+# 数据面 /var/lib/imtree(DataDir 默认);TLS 叶证随进程自签(客户端 pin 根 SPKI)。
+[Unit]
+Description=imtree daemon (IM + cloud files + service forwarding)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=imtree
+Group=imtree
+WorkingDirectory=/var/lib/imtree
+ExecStart=/usr/local/bin/imtreed
+Restart=on-failure
+RestartSec=2
+# 进程面收权(§安全基线:最小暴露)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/imtree
+CapabilityBoundingSet=
+AmbientCapabilities=
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
