@@ -13,20 +13,23 @@ import (
 	"time"
 )
 
-// 申报:auth.go Init() 里的 l1_codes DDL 用的是 device_id/cnf_pubkey/expires_at
-// 等列名,与本文件(任务书规格)的 bound_kid/exp 不一致;两边都是
-// CREATE TABLE IF NOT EXISTS,先建者生效。测试路径:先调 EnsureL1Table 再 Init,
-// Init 的同名建表即成 no-op。主会话需统一 DDL 后二选一,列入待验证项。
+// EnsureL1Table 测试/独立路径的建表入口。DDL 与 auth.go Init() 完全一致
+// (曾有两套列名打架,已统一到 Init 口径;两边都是 IF NOT EXISTS,先建无碍)。
 func (s *Service) EnsureL1Table(ctx context.Context) error {
 	return s.store.InTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS l1_codes (
-			id        TEXT PRIMARY KEY,
-			code_hash TEXT NOT NULL UNIQUE,
-			user_id   TEXT NOT NULL,
-			status    TEXT NOT NULL DEFAULT 'pending'
-			          CHECK (status IN ('pending','bound','consumed','revoked')),
-			bound_kid TEXT,
-			exp       INTEGER NOT NULL
+			id          TEXT PRIMARY KEY,
+			code_hash   TEXT NOT NULL UNIQUE,
+			user_id     TEXT NOT NULL,
+			max_uses    INTEGER NOT NULL DEFAULT 1 CHECK (max_uses >= 1),
+			use_count   INTEGER NOT NULL DEFAULT 0 CHECK (use_count >= 0),
+			status      TEXT NOT NULL DEFAULT 'pending'
+			            CHECK (status IN ('pending','bound','consumed','revoked')),
+			device_id   TEXT,
+			cnf_pubkey  TEXT,
+			created_at  INTEGER NOT NULL,
+			expires_at  INTEGER NOT NULL,
+			bound_at    INTEGER
 		)`)
 		if err != nil {
 			return fmt.Errorf("auth: 建 l1_codes: %w", err)
@@ -59,7 +62,7 @@ type l1Row struct {
 func lookupL1(ctx context.Context, tx *sql.Tx, codeHash string) (*l1Row, error) {
 	var r l1Row
 	err := tx.QueryRowContext(ctx,
-		`SELECT id, user_id, status, bound_kid, exp FROM l1_codes WHERE code_hash = ?`,
+		`SELECT id, user_id, status, cnf_pubkey, expires_at FROM l1_codes WHERE code_hash = ?`,
 		codeHash).Scan(&r.id, &r.userID, &r.status, &r.boundKid, &r.exp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrL1Invalid
@@ -91,8 +94,8 @@ func (s *Service) CreateL1Code(ctx context.Context, userID string, ttl time.Dura
 	exp := now + int64(ttl.Seconds())
 	err = s.store.InTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx,
-			`INSERT INTO l1_codes (id, code_hash, user_id, status, exp) VALUES (?, ?, ?, 'pending', ?)`,
-			id, HashCode(code), userID, exp)
+			`INSERT INTO l1_codes (id, code_hash, user_id, status, created_at, expires_at) VALUES (?, ?, ?, 'pending', ?, ?)`,
+			id, HashCode(code), userID, now, exp)
 		return err
 	})
 	if err != nil {
@@ -117,7 +120,7 @@ func (s *Service) BindL1(ctx context.Context, code, kid string) error {
 				return ErrTokenExpired
 			}
 			res, err := tx.ExecContext(ctx,
-				`UPDATE l1_codes SET status='bound', bound_kid=? WHERE id=? AND status='pending' AND exp>?`,
+				`UPDATE l1_codes SET status='bound', cnf_pubkey=? WHERE id=? AND status='pending' AND expires_at>?`,
 				kid, r.id, now)
 			if err != nil {
 				return err
@@ -153,7 +156,7 @@ func (s *Service) RedeemL1(ctx context.Context, code string) (string, error) {
 			return ErrTokenExpired // TV-06:过期归 ERR_TOKEN_EXPIRED,不消耗
 		}
 		res, err := tx.ExecContext(ctx,
-			`UPDATE l1_codes SET status='consumed' WHERE id=? AND status IN ('pending','bound') AND exp>?`,
+			`UPDATE l1_codes SET status='consumed' WHERE id=? AND status IN ('pending','bound') AND expires_at>?`,
 			r.id, now)
 		if err != nil {
 			return err
