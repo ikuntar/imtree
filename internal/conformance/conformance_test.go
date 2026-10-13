@@ -7,6 +7,7 @@
 package conformance
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -368,6 +369,17 @@ func TestTV04_并发seq唯一(t *testing.T) {
 	}
 }
 
+// recvRaw 读原始帧(类型+裸载荷),供字节级断言。
+func (c *fcli) recvRaw() (byte, []byte) {
+	c.t.Helper()
+	_ = c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	f, err := frame.ReadFrame(c.conn)
+	if err != nil {
+		c.t.Fatalf("读帧: %v", err)
+	}
+	return f.Type, f.Payload
+}
+
 // recvAck 供提供方会话用:跳过哑管道透传帧(STREAM_OPEN/CLOSE/DATA)等 ACK。
 func (c *fcli) recvAck(t *testing.T, what string) map[string]any {
 	t.Helper()
@@ -444,6 +456,54 @@ func TestTV10_兼容窗(t *testing.T) {
 	if typ != frame.TypeAck {
 		t.Fatalf("改名后同 id 应仍可开,得 0x%02X", typ)
 	}
+}
+
+// TestDumbPipe_字节原样:哑管道不变量——DATA 载荷含协议样字节(伪帧头/
+// JSON/控制字符)必须逐字节原样透传,网关不得解析/改写/断连(§6.2 红线)。
+func TestDumbPipe_字节原样(t *testing.T) {
+	h := newHarness(t)
+	h.seedUser("ua", "alice", "pw")
+	h.seedUser("un", "nodeuser", "pw")
+	h.seedConv("c1", "ua", "un")
+
+	prov := h.dial()
+	prov.auth("nodeuser", "pw")
+	cli := h.dial()
+	cli.auth("alice", "pw")
+	prov.send(frame.TypeSvcReg, map[string]any{
+		"node_id":  "n1",
+		"services": []any{map[string]any{"id": "node:pipe", "proto": "tcp"}},
+	})
+	prov.recvAck(t, "SVC_REG")
+
+	cli.send(frame.TypeStreamOpen, frame.StreamOpenPayload{
+		StreamID: ptrStr("p1"), ServiceID: ptrStr("node:pipe"),
+	})
+	if typ, _ := cli.recv(); typ != frame.TypeAck {
+		t.Fatalf("STREAM_OPEN 应 ACK,得 0x%02X", typ)
+	}
+	// 提供方收透传 STREAM_OPEN,跳到 DATA
+	// 恶意样载荷:伪帧头(长度前缀+0x01 AUTH)、JSON、NUL、UTF-8 边界字节
+	evil := []byte{
+		0x00, 0x00, 0x00, 0x15, 0x01, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2A,
+		'{', '"', 'c', 'o', 'd', 'e', '"', ':', '"', 'E', 'R', 'R', '"', '}',
+		0x00, 0xFF, 0xFE, 0x7F,
+	}
+	df := &frame.Frame{Header: frame.Header{Ver: 1, Type: frame.TypeData, RID: 99}, Payload: evil}
+	if err := frame.WriteFrame(cli.conn, df); err != nil { // TypeData 裸字节
+		t.Fatal(err)
+	}
+	// 提供方读透传帧(跳 STREAM_OPEN)
+	for i := 0; i < 8; i++ {
+		typ, pl := prov.recvRaw()
+		if typ == frame.TypeData {
+			if !bytes.Equal(pl, evil) {
+				t.Fatalf("DATA 被改写:\n原 %v\n收 %v", evil, pl)
+			}
+			return // 判定:逐字节原样,网关零解析
+		}
+	}
+	t.Fatal("未收到透传 DATA")
 }
 
 // ---------------------------------------------------------------- TV-08
