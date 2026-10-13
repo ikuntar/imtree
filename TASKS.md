@@ -49,4 +49,4 @@
 - [ ] 每日 push 备份 Gitea(localhost:3000)
 - [x] 交付验收:三条端到端旅程(scripts/e2e/journeys.py 可复跑,J1 消息/J2 云盘/J3 服务全 PASS 2026-10-13)
 - [x] 交付验收:协议一致性测试(internal/conformance:TV-01/02/03/04/08/10 真组件自动化,余五条包测覆盖、TV-05 待 yamux;映射见其 README)
-- [ ] 选型挂钩回归用例(Q2):对端写停滞 30s 不挂死、1% 注入丢包交互流 p95 延迟、热点切换 5s 内全服务恢复
+- [x] 选型挂钩回归(Q2)三件:停滞30s不挂死/丢包代理p95≈184ms/断线1.0s恢复(internal/regress+noded,近似边界见 README)
