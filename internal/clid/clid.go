@@ -1,0 +1,105 @@
+// Package clid:imtree 小客户端(P3)。网页口令委托的消费端:拿管理员签发的
+// 一次性 L1 码 → TLS 拨云端(根 CA 校验,严禁 InsecureSkipVerify)→ transport
+// 握手 → AUTH(method=l1_token,Proof.Pubkey=Ed25519 裸公钥 base64url,首用绑
+// kid)→ SVC_LIST 服务发现 → 把云端服务映射到本地回环端口,双向泵 DATA
+// (本地端口映射,DESIGN §6)。断线退避重连(1s→60s),用 refresh_token 再认证。
+//
+// 单活跃流过渡态申报(与云端 internal/api/stream.go 同语义):v1 帧头无
+// stream_id,云端流路由目前每会话同时仅一路流(yamux 数据流升级后解除),
+// 故客户端 v1 串行处理连接:每映射同一路,后来的排队;并发多路等 yamux 升级。
+package clid
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"time"
+)
+
+// 会话参数(与 noded 对齐)。
+const (
+	minBackoff        = time.Second      // 退避下限
+	maxBackoff        = 60 * time.Second // 退避上限(§7 断线重连)
+	dialTimeout       = 10 * time.Second // TLS 拨号超时
+	streamOpenTimeout = 10 * time.Second // 等 STREAM_OPEN ACK
+	closeAckTimeout   = 5 * time.Second  // 等 CLOSE ACK
+	bridgeChunk       = 32 * 1024        // 泵读块(哑管道,一帧一 chunk)
+)
+
+// errListDone --list 模式内部哨兵:列完服务干净结束会话,Run 归为正常退出。
+var errListDone = errors.New("clid: --list 模式,服务表已列出")
+
+// Client 小客户端核心:一条到云端的自愈会话 + 本地回环端口映射。
+type Client struct {
+	CloudAddr string            // 云端地址 host:port
+	CAPath    string            // 根 CA PEM 路径(客户端 pin 根 CA,DESIGN 加密裁决)
+	L1Code    string            // 管理员签发的一次性 L1 码(首用;换 refresh 后可续)
+	DeviceID  string            // 稳定设备号(留空默认 "clid")
+	Mappings  map[string]string // service_id(形如 "node:webdav")→ 本地端口
+	ListOnly  bool              // true=只打印服务表,不起映射(--list)
+	Logger    *slog.Logger      // nil = slog.Default()
+
+	refresh  string // L1 换取后保留 refresh_token,断线重连再认证用(§3.1)
+	pubB64   string // Ed25519 裸公钥 base64url(kid 首用绑定,跨会话恒定)
+	priv     ed25519.PrivateKey
+	testDial func(ctx context.Context) (net.Conn, error) // 仅供包内测试(假云端裸 TCP)
+	stdout   io.Writer                                   // 人读输出,默认 os.Stdout
+}
+
+// logger 返回配置日志器,nil 兜底 slog.Default。
+func (c *Client) logger() *slog.Logger {
+	if c.Logger != nil {
+		return c.Logger
+	}
+	return slog.Default()
+}
+
+// out 人读输出流,默认标准输出(测试注入 discard)。
+func (c *Client) out() io.Writer {
+	if c.stdout != nil {
+		return c.stdout
+	}
+	return os.Stdout
+}
+
+// Run 主循环:云端会话 → 断线退避重连,直到 context 取消。
+// context 取消返回 ctx.Err()(cmd 层按 context.Canceled 视为优雅退出)。
+func (c *Client) Run(ctx context.Context) error {
+	log := c.logger()
+	backoff := minBackoff
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		start := time.Now()
+		err := c.sessionOnce(ctx)
+		if errors.Is(err, errListDone) {
+			return nil // --list:一次性任务,列完即退
+		}
+		if ctx.Err() != nil {
+			return ctx.Err() // 取消导致的断开不当故障
+		}
+		if err == nil {
+			err = errors.New("clid: 会话意外正常结束")
+		}
+		// 会话活过退避上限 → 链路稳定,退避重置回 1s(防抖)
+		if time.Since(start) >= maxBackoff {
+			backoff = minBackoff
+		}
+		log.Warn("clid: 云端断线,退避重连", "err", err, "backoff", backoff.String())
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if backoff *= 2; backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
