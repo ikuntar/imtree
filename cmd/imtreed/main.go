@@ -33,6 +33,7 @@ import (
 	"imtree/internal/services"
 	"imtree/internal/store"
 	"imtree/internal/transport"
+	"imtree/internal/tunnel"
 )
 
 func main() {
@@ -231,6 +232,42 @@ func run() error {
 		}
 	}()
 
+	// 节点隧道监听(PROTOCOL §6;默认 :8445,IMTREE_NODE_ADDR 覆盖):
+	// TLS 接入→yamux 会话→控制流跑标准帧会话(node=agent 身份,哑管道)。
+	nodeAddr := os.Getenv("IMTREE_NODE_ADDR")
+	if nodeAddr == "" {
+		nodeAddr = ":8445"
+	}
+	nodeLn, err := tls.Listen("tcp", nodeAddr, tlsCfg)
+	if err != nil {
+		return err
+	}
+	go func() {
+		logger.Info("节点隧道监听启动", "addr", nodeAddr)
+		for {
+			conn, err := nodeLn.Accept()
+			if err != nil {
+				return // 监听关闭=优雅退出路径
+			}
+			go func(c net.Conn) {
+				ts, err := tunnel.NewServer(c, tunnel.DefaultConfig())
+				if err != nil {
+					logger.Warn("yamux 会话建立失败", "err", err)
+					_ = c.Close()
+					return
+				}
+				ctrl, err := ts.Control() // 约定:首条流=控制流(应用协议帧)
+				if err != nil {
+					logger.Warn("取控制流失败", "err", err)
+					_ = ts.Close()
+					return
+				}
+				_ = apiSrv.ServeConn(ctrl) // 节点帧会话(注册/STREAM 全走这里)
+				_ = ts.Close()
+			}(conn)
+		}
+	}()
+
 	// ---- 5. 优雅退出:SIGINT/SIGTERM → 关 HTTP → 取消 ctx → 关 store ----
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -244,6 +281,7 @@ func run() error {
 
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout())
 	defer shutCancel()
+	_ = nodeLn.Close()    // 停收新节点隧道
 	_ = wsSrv.Shutdown()  // 掐 WS 在活连接并等会话收敛(http.Shutdown 不管 hijack)
 	_ = tcpSrv.Shutdown() // 关帧 TCP 监听与在连
 	if err := srv.Shutdown(shutCtx); err != nil {
