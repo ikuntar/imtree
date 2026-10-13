@@ -46,7 +46,7 @@
 - [ ] 限速/封禁/审计贯穿每个对外端点
 - [x] 安全复测(docs/SECURITY-REVIEW.md:三不变量实测过)
 - [x] 三条上线红线修复:管理面/files Bearer token 鉴权、argon2id KDF、节点 mTLS+certgen(2026-10-13 三旅程带加固全 PASS)
-- [ ] 每日 push 备份 Gitea(localhost:3000)
+- [x] 每日 push 备份 Gitea(cron 6d96e3671f2d,每日 04:00,看门狗模式;远端 backup=root/imtree)
 - [x] 交付验收:三条端到端旅程(scripts/e2e/journeys.py 可复跑,J1 消息/J2 云盘/J3 服务全 PASS 2026-10-13)
 - [x] 交付验收:协议一致性测试(internal/conformance:TV-01/02/03/04/08/10 真组件自动化,余五条包测覆盖、TV-05 待 yamux;映射见其 README)
 - [x] 选型挂钩回归(Q2)三件:停滞30s不挂死/丢包代理p95≈184ms/断线1.0s恢复(internal/regress+noded,近似边界见 README)
