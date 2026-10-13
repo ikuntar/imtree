@@ -32,6 +32,7 @@ type NodeCore struct {
 	Username  string            // agent 账号用户名(v1 过渡,见包注)
 	Password  string            // agent 账号口令(v1 过渡,见包注)
 	Services  map[string]string // service_id(形如 "node:webdav")→ 本地 TCP 地址
+	LANAddr   string            // 节点局域网地址 IP:port(可空;非空则 SVC_REG 通告 lan 子键并 DirectHint=lan)
 	Logger    *slog.Logger      // nil = slog.Default()
 
 	// testDial 测试钩子:注入自定义拨号(假云端走本地 TCP)。

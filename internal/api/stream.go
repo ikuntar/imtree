@@ -11,9 +11,11 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
 
+	"imtree/internal/bwlimit"
 	"imtree/internal/frame"
 	"imtree/internal/services"
 )
@@ -23,6 +25,9 @@ func (s *Server) SetServices(r *services.Registry) { s.services = r }
 
 // SetStreams 注入 STREAM 路由表(装配期;newStreamRouter() 构造)。
 func (s *Server) SetStreams(r *streamRouter) { s.streams = r }
+
+// SetBWLimit 注入三层字节限速器(Q15;nil=不限)。装配期写、运行期只读。
+func (s *Server) SetBWLimit(b *bwlimit.Limiter) { s.bw = b }
 
 // streamBinding 一条服务流两端绑定(client=发起端,provider=提供方)。
 type streamBinding struct {
@@ -198,6 +203,14 @@ func (srv *Server) handleData(sess *Session, f *frame.Frame) {
 	if !ok {
 		sess.countUnknown() // 无归属 DATA 当未知帧容忍,不回错
 		return
+	}
+	// Q15 三层限速(流/用户/节点):整形优先;取消或超限=丢弃计数,
+	// 哑管道不回控制帧不解析载荷。
+	if srv.bw != nil {
+		if err := srv.bw.Wait(context.Background(), b.streamID, sess.UserID(), int64(len(f.Payload))); err != nil {
+			sess.countUnknown()
+			return
+		}
 	}
 	if b.client == sess {
 		b.provider.Send(f) // 发起端→提供方

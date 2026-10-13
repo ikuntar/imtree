@@ -59,6 +59,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("解析服务映射失败: %w", err)
 	}
+	n.LANAddr = envOr("", "IMTREE_NODE_LAN", "") // 局域网通告(direct_hint 铺垫)
 	n.Services = svcs
 
 	// SIGINT/SIGTERM → cancel → Run 收敛退出(桥与会话在 defer 链里关闭)。

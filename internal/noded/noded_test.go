@@ -313,3 +313,97 @@ func TestReconnectAfterKick(t *testing.T) {
 		t.Fatalf("重连后 SVC_REG 累计应为 2,实际 %d", got)
 	}
 }
+
+// TestSvcRegLANAnnouncement:SVC_REG 载荷的局域网通告断言——每条 SvcEntry 的
+// Node 子键 id=NodeID、online=true;LANAddr 非空时附带 lan 且 DirectHint=lan,
+// LANAddr 为空时不含 lan 键且 DirectHint=relay。走 net.Pipe 直调 svcReg。
+func TestSvcRegLANAnnouncement(t *testing.T) {
+	cases := []struct {
+		name       string
+		lanAddr    string
+		wantHint   string
+		wantLanKey bool
+	}{
+		{"有局域网地址", "192.168.1.5:8445", "lan", true},
+		{"空局域网地址", "", "relay", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &NodeCore{
+				NodeID:   "n-test",
+				Username: "svc-node", Password: "pw",
+				Services: map[string]string{"node:a": "127.0.0.1:1", "node:b": "127.0.0.1:2"},
+				LANAddr:  tc.lanAddr,
+				Logger:   discardLogger(),
+			}
+			ctrl, peer := net.Pipe()
+			defer ctrl.Close()
+			type result struct {
+				p   frame.SvcRegPayload
+				err error
+			}
+			ch := make(chan result, 1)
+			go func() { // 假云端:收 SVC_REG → 解载荷 → 回 ACK(rid 对齐)
+				f, err := frame.ReadFrame(peer)
+				if err != nil {
+					ch <- result{err: err}
+					return
+				}
+				if f.Type != frame.TypeSvcReg {
+					ch <- result{err: errors.New("期望 SVC_REG 帧")}
+					return
+				}
+				var p frame.SvcRegPayload
+				if err := f.DecodeJSON(&p); err != nil {
+					ch <- result{err: err}
+					return
+				}
+				ref, ok := uint64(f.RID), true
+				if werr := frame.WriteFrame(peer, frame.MustJSONFrame(frame.TypeAck, f.RID,
+					frame.AckPayload{RIDRef: &ref, OK: &ok})); werr != nil {
+					ch <- result{err: werr}
+					return
+				}
+				ch <- result{p: p}
+			}()
+			if err := node.svcReg(ctrl, &ridRef{}); err != nil {
+				t.Fatalf("svcReg 失败: %v", err)
+			}
+			var res result
+			select {
+			case res = <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatal("等待 SVC_REG 载荷超时")
+			}
+			if res.err != nil {
+				t.Fatal(res.err)
+			}
+			if len(res.p.Services) != 2 {
+				t.Fatalf("应注册 2 条服务,实际 %d", len(res.p.Services))
+			}
+			for _, e := range res.p.Services {
+				if e.DirectHint != tc.wantHint {
+					t.Errorf("%s DirectHint 应为 %q,实际 %q", e.ID, tc.wantHint, e.DirectHint)
+				}
+				if e.Node == nil {
+					t.Fatalf("%s Node 子键缺失", e.ID)
+				}
+				if id, _ := e.Node["id"].(string); id != "n-test" {
+					t.Errorf("%s Node.id 应为 NodeID n-test,实际 %v", e.ID, e.Node["id"])
+				}
+				if on, _ := e.Node["online"].(bool); !on {
+					t.Errorf("%s Node.online 应为 true,实际 %v", e.ID, e.Node["online"])
+				}
+				lan, hasLan := e.Node["lan"]
+				if hasLan != tc.wantLanKey {
+					t.Errorf("%s lan 键存在性应为 %v,实际 %v", e.ID, tc.wantLanKey, hasLan)
+				}
+				if tc.wantLanKey && tc.lanAddr != "" {
+					if l, _ := lan.(string); l != tc.lanAddr {
+						t.Errorf("%s Node.lan 应为 %q,实际 %q", e.ID, tc.lanAddr, l)
+					}
+				}
+			}
+		})
+	}
+}

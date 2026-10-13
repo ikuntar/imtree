@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"imtree/internal/audit"
+	"imtree/internal/bwlimit"
 	"imtree/internal/frame"
 	"imtree/internal/ratelimit"
 	"imtree/internal/services"
@@ -44,6 +45,7 @@ type Server struct {
 	// 回 ERR_INTERNAL(未配置),未知帧型容忍语义不受影响。
 	services *services.Registry
 	streams  *streamRouter
+	bw       *bwlimit.Limiter // Q15 三层字节限速(nil=不限,SetBWLimit 注入)
 }
 
 // NewServer 建会话服务器。store/auth 允许为 nil(只测协商/心跳路径);

@@ -26,6 +26,7 @@ import (
 	"imtree/internal/audit"
 	"imtree/internal/auth"
 	"imtree/internal/backup"
+	"imtree/internal/bwlimit"
 	"imtree/internal/config"
 	"imtree/internal/files"
 	"imtree/internal/pki"
@@ -154,6 +155,10 @@ func run() error {
 	svcReg := services.NewRegistry()
 	apiSrv.SetServices(svcReg)
 	apiSrv.SetStreams(api.NewStreamRouter())
+	// Q15 三层字节限速(单流 1MB/s、用户 2MB/s、节点档 10MB/s 占位——
+	// 节点档应按出口标称 80% 配,部署时经参数定)
+	ps, pu, pn := bwlimit.DefaultQ15()
+	apiSrv.SetBWLimit(bwlimit.New(ps, pu, pn, 0))
 
 	// 定时冷备:VACUUM INTO 快照,滚动保留 7 份(运维节/PARAMS;24h 一档)
 	go func() {

@@ -57,7 +57,16 @@ func (n *NodeCore) svcReg(ctrl net.Conn, rid *ridRef) error {
 	sort.Strings(ids) // 确定性顺序(测试断言与排障友好)
 	entries := make([]frame.SvcEntry, 0, len(ids))
 	for _, id := range ids {
-		entries = append(entries, frame.SvcEntry{ID: id, Proto: "tcp"})
+		// 局域网通告(P2):Node 子键约定 id/online/lan;LANAddr 为空则省略 lan 键,
+		// DirectHint 缺省 relay(最安全);LANAddr 非空 → 附带 lan 且 DirectHint=lan,
+		// 云端原样透传,客户端探测与同网段短路在 P3 做。
+		node := map[string]any{"id": n.NodeID, "online": true}
+		hint := "relay"
+		if n.LANAddr != "" {
+			node["lan"] = n.LANAddr
+			hint = "lan"
+		}
+		entries = append(entries, frame.SvcEntry{ID: id, Proto: "tcp", Node: node, DirectHint: hint})
 	}
 	nodeID := n.NodeID
 	ridNow := rid.rid()
