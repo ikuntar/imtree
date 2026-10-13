@@ -34,9 +34,11 @@
 - [x] 共享目录:WebDAV 网关(sharewebdav 内置,IMTREE_WEBDAV_ROOT 一键启用;HTTP-over-stream 真链贯通)
 - [ ] 跨局域网流式转发 + 带宽/流量配额
 
-## P3 消费件
-- [ ] 小客户端:口令委托、本地端口映射、映射表输出、跨平台构建
-- [ ] 网页临时口令流程(文本+二维码,首用绑设备)
+## P3 消费件(进行中)
+- [x] 小客户端 imtree-cli:L1 口令委托、服务表输出、本地端口映射(旅程一真链贯通 2026-10-13)
+- [x] 节点 LAN 通告(direct_hint 铺垫):SVC_REG 带 lan 地址,服务表透传
+- [ ] 网页临时口令流程(文本+二维码,首用绑设备;前端另立项目,后端 API 已备)
+- [ ] 直传短路:客户端探测 lan 地址直连,失败回落云端 relay(§6.2 三段式)
 - [ ] WireGuard 轮廓生成(手机/整机形态)与使用文档
 - [ ] 挂载体验(Q1):Windows 小客户端内置挂载 + WebClient fallback 一键 .reg 包;安卓 SAF DocumentsProvider;imtree 根 CA 配对时装入系统信任根
 
