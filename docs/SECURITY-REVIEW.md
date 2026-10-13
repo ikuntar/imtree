@@ -7,7 +7,11 @@
 
 以下弱点**真实存在**,按「上线前必须修」与「设计取舍」分级:
 
-### 上线前必须修(红线)
+### 上线前必须修(红线)——已全部修复(2026-10-13,dd6917a/f04696d)
+> ①管理面/files 换 Bearer L2 token 鉴权(伪造头路径删除,fail-closed);
+> ②argon2id 口令哈希(旧 sha256 串兼容+登录即升级);
+> ③节点隧道 mTLS(RequireAndVerifyClientCert,imtree-certgen 签 ClientOnly 叶,
+> 口令降第二因子)。三旅程带加固全 PASS。原文如下留档:
 1. **管理面鉴权是占位**:/v1/* 只读 `X-Imtree-User` 头并查角色,等于信任反向
    代理能洗干净该头。反例:直连 8443 伪造头即可建号/发口令/建会话。
    → 必须换成 L2 access_token 校验(复用 auth.VerifyAccess),部署时前置
