@@ -1,0 +1,64 @@
+// Package ratelimit 提供纯内存分项限速器(令牌桶 + 失败冷却窗口)。
+// 对应 PARAMS/Q15 精神:按 kind 维度配置配额,key 维度由调用方决定
+// (login/conn 传 IP,msg/upload 传 user;agent 按 agent_id 计,PROTOCOL §7)。
+// 限流命中返回 after_ms 退避建议,语义对齐 §7 ERR_RATE_LIMITED(retryable)。
+// 纯内存、零外部依赖;满桶/冷却拒绝,内部 map+互斥+惰性回收防无界增长。
+package ratelimit
+
+import (
+	"errors"
+	"time"
+)
+
+// kind 词表:调用方 Allow/ReportFailure 只应使用下列取值(维度约定见注释)。
+const (
+	KindLogin  = "login"  // IP 维度:10/小时,连续失败 5 次冷却 15 分钟(Q10)
+	KindMsg    = "msg"    // user 维度:30/分钟
+	KindUpload = "upload" // user 维度:10/分钟(配额可配)
+	KindConn   = "conn"   // IP 维度:5/分钟
+)
+
+// ErrUnknownKind 供上层做严格校验(保留;本包 Allow 对未知 kind 默认放行)。
+var ErrUnknownKind = errors.New("ratelimit: unknown kind")
+
+// defaultIdleTTL:空桶闲置超过该时长即被 Recycle 惰性回收。
+const defaultIdleTTL = time.Hour
+
+// Rule 定义某一 kind 的配额规则(配额可配:调用方可增删 kind/改参数)。
+type Rule struct {
+	Cap      float64       // 桶容量 = 突发上限
+	Per      float64       // 每 Period 补充 Per 个令牌
+	Period   time.Duration // 补充周期
+	MaxFails int           // 连续失败阈值(<=0 表示不启用冷却)
+	CoolDown time.Duration // 达阈值后的冷却时长
+	IdleTTL  time.Duration // 空桶回收时限(<=0 用默认 1h)
+}
+
+// ratePerSec 返回每秒令牌补充速率(速率<=0 视为 0)。
+func (r Rule) ratePerSec() float64 {
+	if r.Period <= 0 || r.Per <= 0 {
+		return 0
+	}
+	return r.Per / r.Period.Seconds()
+}
+
+// idleTTL 返回生效的空桶回收时限。
+func (r Rule) idleTTL() time.Duration {
+	if r.IdleTTL > 0 {
+		return r.IdleTTL
+	}
+	return defaultIdleTTL
+}
+
+// DefaultRules 返回 PARAMS(Q10 登录三件套 + §7 分项)约定的默认配额表。
+func DefaultRules() map[string]Rule {
+	return map[string]Rule{
+		KindLogin: {
+			Cap: 10, Per: 10, Period: time.Hour,
+			MaxFails: 5, CoolDown: 15 * time.Minute,
+		},
+		KindMsg:    {Cap: 30, Per: 30, Period: time.Minute},
+		KindUpload: {Cap: 10, Per: 10, Period: time.Minute},
+		KindConn:   {Cap: 5, Per: 5, Period: time.Minute},
+	}
+}

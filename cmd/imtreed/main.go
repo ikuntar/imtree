@@ -4,9 +4,15 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -29,6 +35,40 @@ func main() {
 		slog.Error("imtreed 退出", "err", err)
 		os.Exit(1)
 	}
+}
+
+// serverTLS 组装 TLS(§1/§3.3):pki 自产 CA 签叶(Ed25519,叶钥随进程)。
+// 客户端 pin 根 CA SPKI(DESIGN 加密裁决),故叶钥/叶证书可自由换发;
+// TODO: 叶证书落盘+到期前 30 天自动换发(PKI 换发里程碑)。
+func serverTLS(ca *pki.CA) (*tls.Config, error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	host, _ := os.Hostname()
+	leafPEM, _, err := ca.IssueLeaf(pki.LeafRequest{
+		CommonName: "imtree-" + host,
+		DNSNames:   []string{"localhost", host},
+		IPs:        []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		PublicKey:  pub,
+	})
+	if err != nil {
+		return nil, err
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, err
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	cert, err := tls.X509KeyPair(leafPEM, keyPEM)
+	if err != nil {
+		return nil, err
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS13, // §1 钉死 TLS 1.3
+		NextProtos:   []string{"h2", "http/1.1"},
+	}, nil
 }
 
 func run() error {
@@ -95,6 +135,10 @@ func run() error {
 	go files.NewGCer(filesH).Run(ctx) // GC 循环(PROTOCOL §5.2/Q13)
 
 	// ---- 4. HTTP/WS/TCP 监听 ----
+	tlsCfg, err := serverTLS(ca)
+	if err != nil {
+		return err
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -104,18 +148,18 @@ func run() error {
 	wsSrv := transport.NewWSServer(apiSrv) // WS 帧通道(/ws,PROTOCOL §2.1)
 	mux.Handle("/ws", wsSrv.Handler())
 	// TODO(P1 收尾): 管理/口令 REST(/v1/auth、/v1/admin,L1 签发/建号/邀请)
-	// TODO(P1 收尾): TLS 包装(HTTP+WS+TCP 统一套 pki 叶证书 tls.NewListener)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		TLSConfig:         tlsCfg,
 	}
 
 	errCh := make(chan error, 2)
 	go func() {
-		logger.Info("HTTP 监听启动", "addr", cfg.ListenAddr)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Info("HTTP 监听启动(TLS)", "addr", cfg.ListenAddr)
+		if err := srv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
@@ -126,7 +170,7 @@ func run() error {
 		frameAddr = ":8444"
 	}
 	tcpSrv := transport.NewTCPServer(apiSrv)
-	if err := tcpSrv.Listen(frameAddr, nil); err != nil {
+	if err := tcpSrv.Listen(frameAddr, tlsCfg); err != nil {
 		return err
 	}
 	go func() {
