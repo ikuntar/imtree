@@ -12,8 +12,10 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"imtree/internal/noded"
+	"imtree/internal/sharewebdav"
 )
 
 func main() {
@@ -58,9 +60,6 @@ func run() error {
 		return fmt.Errorf("解析服务映射失败: %w", err)
 	}
 	n.Services = svcs
-	if err := validate(n); err != nil {
-		return err
-	}
 
 	// SIGINT/SIGTERM → cancel → Run 收敛退出(桥与会话在 defer 链里关闭)。
 	ctx, cancel := context.WithCancel(context.Background())
@@ -73,6 +72,36 @@ func run() error {
 		cancel()
 	}()
 
+	// 共享目录(内置 WebDAV,DESIGN「共享目录=内置功能」):root 设置即
+	// 本地起 WebDAV 并自动注册 node:webdav;安全边界在流平面,本地绑回环。
+	if root := os.Getenv("IMTREE_WEBDAV_ROOT"); root != "" {
+		davAddr := envOr("", "IMTREE_WEBDAV_ADDR", "127.0.0.1:0")
+		dav := sharewebdav.New(root, davAddr)
+		ro := os.Getenv("IMTREE_WEBDAV_READONLY") == "1"
+		dav.SetReadOnly(ro)
+		go func() {
+			if err := dav.Run(ctx); err != nil {
+				slog.Warn("WebDAV 服务退出", "err", err)
+			}
+		}()
+		deadline := time.Now().Add(3 * time.Second)
+		bound := ""
+		for time.Now().Before(deadline) {
+			if bound = dav.BoundAddr(); bound != "" {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if bound == "" {
+			return fmt.Errorf("WebDAV 监听未就绪(root=%s)", root)
+		}
+		svcs["node:webdav"] = bound
+		slog.Info("共享目录就绪", "root", root, "addr", bound, "readOnly", ro)
+	}
+	// 必填校验放共享目录注册之后(空 svc 映射+webdav=合法形态)
+	if err := validate(n); err != nil {
+		return err
+	}
 	slog.Info("imtree-node 启动", "cloud", n.CloudAddr, "node", n.NodeID, "services", len(n.Services))
 	err = n.Run(ctx)
 	if errors.Is(err, context.Canceled) {
