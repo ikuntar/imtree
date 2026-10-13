@@ -14,14 +14,14 @@ import (
 // §7 码常量(命名严格照表;ERR_RATE_LIMITED=429 retryable,
 // ERR_SCOPE_DENIED=403,ERR_NOT_AUTHENTICATED=401)。
 const (
-	ErrNotAuthenticated = "ERR_NOT_AUTHENTICATED" // 401
-	ErrTokenExpired     = "ERR_TOKEN_EXPIRED"     // 401
-	ErrTokenRevoked     = "ERR_TOKEN_REVOKED"     // 401
-	ErrDeviceMismatch   = "ERR_DEVICE_MISMATCH"   // 403
-	ErrScopeDenied      = "ERR_SCOPE_DENIED"      // 403
+	ErrNotAuthenticated  = "ERR_NOT_AUTHENTICATED"  // 401
+	ErrTokenExpired      = "ERR_TOKEN_EXPIRED"      // 401
+	ErrTokenRevoked      = "ERR_TOKEN_REVOKED"      // 401
+	ErrDeviceMismatch    = "ERR_DEVICE_MISMATCH"    // 403
+	ErrScopeDenied       = "ERR_SCOPE_DENIED"       // 403
 	ErrSessionSuperseded = "ERR_SESSION_SUPERSEDED" // 409
-	ErrRateLimited      = "ERR_RATE_LIMITED"      // 429(retryable,§7)
-	ErrInternal         = "ERR_INTERNAL"          // 500
+	ErrRateLimited       = "ERR_RATE_LIMITED"       // 429(retryable,§7)
+	ErrInternal          = "ERR_INTERNAL"           // 500
 	// CodeBadRequest:§7 无 HTTP 面 400 专码(ERR_BAD_FRAME 是帧边界语义不可挪),
 	// 按 §7 末注「未列码=retryable=false 透传」新增,与 files 包口径一致。
 	CodeBadRequest = "ERR_BAD_REQUEST" // 400

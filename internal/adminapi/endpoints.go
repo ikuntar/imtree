@@ -1,8 +1,9 @@
 // endpoints.go:四个业务端点的处理器。
-//   POST   /v1/auth/l1           {user_id, ttl_secs} → {code, expires_at}
-//   POST   /v1/admin/users       {name, password, role} → {user_id}
-//   POST   /v1/admin/invites     {note} → {code, id}
-//   DELETE /v1/admin/invites/{id} → {id, status:"revoked"}
+//
+//	POST   /v1/auth/l1           {user_id, ttl_secs} → {code, expires_at}
+//	POST   /v1/admin/users       {name, password, role} → {user_id}
+//	POST   /v1/admin/invites     {note} → {code, id}
+//	DELETE /v1/admin/invites/{id} → {id, status:"revoked"}
 package adminapi
 
 import (
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"time"
 
+	"imtree/internal/audit"
 	"imtree/internal/config"
 )
 
@@ -43,7 +45,7 @@ func decode(r *http.Request, v any) *APIError {
 // createL1 临时口令签发(§3.2;管理员为用户生成 L1 一次性核销码,前端对接用)。
 // ttl_secs 在本层先夹进 §3.2 边界 [15min, 2h] 再传 Service(Service 同界幂等再夹);
 // expires_at = now + 夹后 ttl,RFC3339 UTC。响应不含 id(前端只需码与到期)。
-func (h *Handler) createL1(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) createL1(w http.ResponseWriter, r *http.Request, uid string) {
 	if !checkPOST(w, r) {
 		return
 	}
@@ -73,6 +75,7 @@ func (h *Handler) createL1(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, mapAuthErr(err))
 		return
 	}
+	h.auditOp(uid, audit.ActionAdminOp, "l1:"+req.UserID, true) // 发码=安全事件(Q9)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"code":       code,
 		"expires_at": h.now().Add(ttl).UTC().Format(time.RFC3339),
@@ -129,5 +132,6 @@ func (h *Handler) createUser(w http.ResponseWriter, r *http.Request, uid string)
 		writeErr(w, newErr(ErrInternal, "建号落库: %v", err))
 		return
 	}
+	h.auditOp(uid, audit.ActionAdminOp, "user:"+id, false)
 	writeJSON(w, http.StatusOK, map[string]any{"user_id": id})
 }

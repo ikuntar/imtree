@@ -6,6 +6,7 @@
 package transport
 
 import (
+	"net"
 	"net/http"
 	"sync"
 
@@ -13,6 +14,7 @@ import (
 
 	"imtree/internal/api"
 	"imtree/internal/frame"
+	"imtree/internal/ratelimit"
 )
 
 // WSServer 把 api.Server 的会话循环挂到 HTTP 升级路径上。
@@ -22,11 +24,17 @@ type WSServer struct {
 	apiSrv   *api.Server
 	upgrader websocket.Upgrader
 
+	// 横切接线(接线③,nil=不启用):/ws 入口 Allow(KindConn, 远端 IP)。
+	limiter *ratelimit.Limiter
+
 	mu     sync.Mutex
 	conns  map[*websocket.Conn]struct{}
 	wg     sync.WaitGroup
 	closed bool
 }
+
+// SetLimiter 注入连接限速器(nil=不启用)。仅启动装配期调用。
+func (w *WSServer) SetLimiter(l *ratelimit.Limiter) { w.limiter = l }
 
 // NewWSServer 建 WS 绑定;P1 开发态 CheckOrigin 全放(浏览器调试友好),
 // TODO(P2):按部署形态收紧 Origin 白名单,防跨站 WS 劫持。
@@ -48,6 +56,18 @@ func (w *WSServer) Handler() http.HandlerFunc {
 		if closed {
 			http.Error(rw, "shutting down", http.StatusServiceUnavailable)
 			return
+		}
+		// 限速闸(接线③):升级前 Allow(KindConn, 远端 IP);拒绝=不发帧直接拒,
+		// 回 429(尚未 hijack,HTTP 层拒绝最接近 TCP 侧"关连接不发帧"语义)。
+		if w.limiter != nil {
+			host, _, err := net.SplitHostPort(r.RemoteAddr)
+			if err != nil {
+				host = r.RemoteAddr
+			}
+			if ok, _ := w.limiter.Allow(ratelimit.KindConn, host); !ok {
+				http.Error(rw, "too many connections", http.StatusTooManyRequests)
+				return
+			}
 		}
 		ws, err := w.upgrader.Upgrade(rw, r, nil)
 		if err != nil {

@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"imtree/internal/api"
+	"imtree/internal/ratelimit"
 )
 
 // TCPServer 裸 TCP 帧监听:Accept → 每连接 go api.Server.ServeConn。
@@ -21,11 +22,28 @@ import (
 type TCPServer struct {
 	apiSrv *api.Server
 
+	// 横切接线(接线③,nil=不启用):accept 时 Allow(KindConn, 远端 IP)。
+	limiter *ratelimit.Limiter
+
 	mu      sync.Mutex
 	ln      net.Listener          // 已 Hold 的监听器(tlsCfg 非 nil 时是 tls.NewListener 包装)
 	conns   map[net.Conn]struct{} // 在活连接集(Shutdown 时逐个 Close 解锁读循环)
 	closed  bool
 	accepts sync.WaitGroup // 会话 goroutine 计数
+}
+
+// SetLimiter 注入连接限速器(nil=不启用)。仅启动装配期调用。
+func (t *TCPServer) SetLimiter(l *ratelimit.Limiter) { t.limiter = l }
+
+// remoteIP 取远端地址的 IP 部分(net.SplitHostPort 容错裸 IPv6)。
+func remoteIP(a net.Addr) string {
+	if a == nil {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(a.String()); err == nil {
+		return host
+	}
+	return a.String()
 }
 
 // NewTCPServer 建 TCP 帧服务器;apiSrv 为帧会话装配根(api.NewServer 产物)。
@@ -83,6 +101,15 @@ func (t *TCPServer) Serve() error {
 			t.mu.Unlock()
 			_ = conn.Close()
 			return nil
+		}
+		// 限速闸(接线③):accept 时 Allow(KindConn, 远端 IP);拒绝=立即关连接,
+		// 不发帧(此刻尚未进入协商,任何字节都可能被误当 0x49 流)。
+		if t.limiter != nil {
+			if ok, _ := t.limiter.Allow(ratelimit.KindConn, remoteIP(conn.RemoteAddr())); !ok {
+				t.mu.Unlock()
+				_ = conn.Close()
+				continue
+			}
 		}
 		t.conns[conn] = struct{}{}
 		t.mu.Unlock()

@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -25,7 +26,9 @@ import (
 	"syscall"
 	"time"
 
+	"imtree/internal/audit"
 	"imtree/internal/config"
+	"imtree/internal/ratelimit"
 	"imtree/internal/store"
 )
 
@@ -68,6 +71,25 @@ type Handler struct {
 	identify func(*http.Request) string              // 占位:请求→user_id
 	diskStat func(dir string) (total, free int64, err error) // 水位预检(Statfs)
 	clock    func() time.Time
+	// 横切接线(接线②,nil=不启用):SetLimiter/SetAudit 注入,装配期写、运行期只读。
+	limiter *ratelimit.Limiter
+	auditor *audit.Logger
+}
+
+// SetLimiter 注入分项限速器(nil=不启用;initiate/分片 PUT 入口用 KindUpload)。
+func (h *Handler) SetLimiter(l *ratelimit.Limiter) { h.limiter = l }
+
+// SetAudit 注入审计日志器(nil=不启用;hold/release 落 admin_op)。
+func (h *Handler) SetAudit(a *audit.Logger) { h.auditor = a }
+
+// auditOp 落一条管理员/资源操作审计(security=false;失败只记日志不影响响应)。
+func (h *Handler) auditOp(actor, action, target string) {
+	if h.auditor == nil {
+		return
+	}
+	if err := h.auditor.Log(actor, action, target, false); err != nil {
+		log.Printf("files: 审计写入失败(%s): %v", action, err)
+	}
 }
 
 // NewHandler 组装 handler;blobStore 建在 <DataDir>/blobs。
@@ -154,6 +176,14 @@ func (h *Handler) initiate(w http.ResponseWriter, r *http.Request) {
 	if e != nil {
 		writeErr(w, e)
 		return
+	}
+	// 限速闸(接线②):入口 Allow(KindUpload, userID);拒绝→429+JSON error
+	// (code=ERR_RATE_LIMITED、after_ms 平铺于 error 对象,retryable=true)。
+	if h.limiter != nil {
+		if ok, afterMs := h.limiter.Allow(ratelimit.KindUpload, uid); !ok {
+			writeErr(w, errRateLimited(afterMs))
+			return
+		}
 	}
 	var req InitiateRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, bodyLimitJSON)).Decode(&req); err != nil {
@@ -282,6 +312,13 @@ func (h *Handler) putChunk(w http.ResponseWriter, r *http.Request, id, idxStr st
 	if e != nil {
 		writeErr(w, e)
 		return
+	}
+	// 限速闸(接线②):分片 PUT 入口同用 KindUpload 配额(user 维度)。
+	if h.limiter != nil {
+		if ok, afterMs := h.limiter.Allow(ratelimit.KindUpload, uid); !ok {
+			writeErr(w, errRateLimited(afterMs))
+			return
+		}
 	}
 	if !validFileID(id) {
 		writeErr(w, newErr(ErrFileNotFound, "file_id 非法"))
@@ -476,6 +513,8 @@ func (h *Handler) hold(w http.ResponseWriter, r *http.Request, id string) {
 		writeErr(w, newErr(ErrInternal, "hold: "+err.Error()))
 		return
 	}
+	// 审计(接线②):hold=资源操作,admin_op,security=false(非安全事件)。
+	h.auditOp(uid, audit.ActionAdminOp, "file:"+id)
 	writeJSON(w, http.StatusOK, map[string]any{"file_id": id, "status": row.Status, "hold_until": until})
 }
 
@@ -498,6 +537,8 @@ func (h *Handler) release(w http.ResponseWriter, r *http.Request, id string) {
 		writeErr(w, newErr(ErrInternal, "release: "+err.Error()))
 		return
 	}
+	// 审计(接线②):release=资源操作,admin_op,security=false。
+	h.auditOp(uid, audit.ActionAdminOp, "file:"+id)
 	writeJSON(w, http.StatusOK, map[string]any{"file_id": id, "hold_until": nil})
 }
 

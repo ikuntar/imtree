@@ -7,6 +7,7 @@
 // 错误做 §7 码映射):
 //   - CredService:*auth.Service 的方法子集(签发 L1 码/邀请、吊销邀请);
 //   - Store:*store.DB 的方法子集(InTx 建号 INSERT users;QueryRow 查 role)。
+//
 // 装配根见 handlers.go NewHandler,生产传 (*auth.Service, *store.DB) 即可。
 package adminapi
 
@@ -15,7 +16,9 @@ import (
 	"database/sql"
 	"time"
 
+	"imtree/internal/audit"
 	"imtree/internal/auth"
+	"imtree/internal/ratelimit"
 	"imtree/internal/store"
 )
 
@@ -39,16 +42,23 @@ var (
 )
 
 // Handler REST 处理器:cred 为凭证服务,users 为库面,Now 为时钟注入位
-// (测试拨表用;零值/nil=时间走 time.Now)。
+// (测试拨表用;零值/nil=时间走 time.Now);auditor/limiter 见 options.go。
 type Handler struct {
-	cred  CredService
-	users Store
-	Now   func() time.Time
+	cred    CredService
+	users   Store
+	Now     func() time.Time
+	auditor *audit.Logger
+	limiter *ratelimit.Limiter
 }
 
-// NewHandler 装配;cred 为 *auth.Service(或其方法子集实现),users 为 *store.DB。
-func NewHandler(cred CredService, users Store) *Handler {
-	return &Handler{cred: cred, users: users}
+// NewHandler 装配;cred 为 *auth.Service(或其方法子集实现),users 为 *store.DB;
+// opts 可选(WithAudit/WithLimiter),不传即不启用横切面(向后兼容)。
+func NewHandler(cred CredService, users Store, opts ...Option) *Handler {
+	h := &Handler{cred: cred, users: users}
+	for _, o := range opts {
+		o(h)
+	}
+	return h
 }
 
 func (h *Handler) now() time.Time {

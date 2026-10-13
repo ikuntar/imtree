@@ -105,6 +105,16 @@ func (d *DB) IntegrityCheck(mode string) error {
 	return nil
 }
 
+// ExecRaw 裸执行(非事务语句专用:VACUUM INTO 等;VACUUM 禁进事务)。
+// 走单写连接(writer 独占),天然与业务写串行,不破坏单写队列语义。
+func (d *DB) ExecRaw(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return d.writer.ExecContext(ctx, query, args...)
+}
+
+// RawDB 暴露底层单写连接池(审计等旁路面用;调用方仅限轻量写/只读,
+// 业务写一律走 InTx 保单写队列语义)。
+func (d *DB) RawDB() *sql.DB { return d.writer }
+
 // initSchema 启动时执行 db/schema.sql + db/schema_fts5.sql(两文件必须配套,
 // schema.sql 头约定 8:messages rowid 是 FTS external-content 的联接键)。
 // 整文件一次性 Exec:驱动内部逐条 prepare,能正确处理 CREATE TRIGGER 里的

@@ -3,6 +3,8 @@ package adminapi
 
 import (
 	"net/http"
+
+	"imtree/internal/audit"
 )
 
 // createInvite 签发邀请码;uid = 当前管理员(由路由自鉴权结果传入,幂等可信)。
@@ -23,13 +25,14 @@ func (h *Handler) createInvite(w http.ResponseWriter, r *http.Request, uid strin
 		writeErr(w, mapAuthErr(err))
 		return
 	}
+	h.auditOp(uid, audit.ActionAdminOp, "invite:"+id, false)
 	writeJSON(w, http.StatusOK, map[string]any{"code": code, "id": id})
 }
 
 // revokeInvite 一键吊销(Q10 泄露止血)。DELETE /v1/admin/invites/{id};
 // 仅 pending 可吊销,不存在/已核销 → auth 包回 ERR_TOKEN_REVOKED,
 // statusOf 依 §7 映射 401。
-func (h *Handler) revokeInvite(w http.ResponseWriter, r *http.Request, id string) {
+func (h *Handler) revokeInvite(w http.ResponseWriter, r *http.Request, uid, id string) {
 	if r.Method != http.MethodDelete {
 		writeJSON(w, http.StatusMethodNotAllowed,
 			errEnvelope{Error: newErr(CodeBadRequest, "method must be DELETE, got %s", r.Method)})
@@ -39,5 +42,6 @@ func (h *Handler) revokeInvite(w http.ResponseWriter, r *http.Request, id string
 		writeErr(w, mapAuthErr(err))
 		return
 	}
+	h.auditOp(uid, audit.ActionAdminOp, "invite:"+id+":revoke", false)
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": "revoked"})
 }

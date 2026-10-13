@@ -23,10 +23,13 @@ import (
 	"imtree/internal/adapters"
 	"imtree/internal/adminapi"
 	"imtree/internal/api"
+	"imtree/internal/audit"
 	"imtree/internal/auth"
+	"imtree/internal/backup"
 	"imtree/internal/config"
 	"imtree/internal/files"
 	"imtree/internal/pki"
+	"imtree/internal/ratelimit"
 	"imtree/internal/store"
 	"imtree/internal/transport"
 )
@@ -135,6 +138,46 @@ func run() error {
 	}
 	go files.NewGCer(filesH).Run(ctx) // GC 循环(PROTOCOL §5.2/Q13)
 
+	// 横切装配:限速器(分项令牌桶)+审计哈希链(全部注入,nil 语义的对立面)
+	lim := ratelimit.New(ratelimit.DefaultRules())
+	auditor, err := audit.New(audit.NewSQLStore(db.RawDB()))
+	if err != nil {
+		return err
+	}
+	apiSrv.SetLimiter(lim)
+	apiSrv.SetAudit(auditor)
+	filesH.SetLimiter(lim)
+	filesH.SetAudit(auditor)
+
+	// 定时冷备:VACUUM INTO 快照,滚动保留 7 份(运维节/PARAMS;24h 一档)
+	go func() {
+		exec := func(c context.Context, q string, args ...any) error {
+			_, err := db.ExecRaw(c, q, args...) // VACUUM INTO 须裸执行(store.ExecRaw)
+			return err
+		}
+		dest := filepath.Join(cfg.DataDir, "backups")
+		run := func() {
+			p, err := backup.Do(ctx, exec, dest, time.Now())
+			if err != nil {
+				logger.Warn("备份失败", "err", err)
+				return
+			}
+			n, _ := backup.Prune(dest, 7)
+			logger.Info("备份完成", "path", p, "pruned", n)
+		}
+		run() // 启动即首备
+		t := time.NewTicker(24 * time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				run()
+			}
+		}
+	}()
+
 	// ---- 4. HTTP/WS/TCP 监听 ----
 	tlsCfg, err := serverTLS(ca)
 	if err != nil {
@@ -147,6 +190,7 @@ func run() error {
 	})
 	filesH.Register(mux)                   // 云盘数据面(/files,PROTOCOL §5)
 	wsSrv := transport.NewWSServer(apiSrv) // WS 帧通道(/ws,PROTOCOL §2.1)
+	wsSrv.SetLimiter(lim)
 	mux.Handle("/ws", wsSrv.Handler())
 	mux.Handle("/v1/", adminapi.NewHandler(authSvc, db)) // 管理/口令 REST(L1/建号/邀请,§8)
 
@@ -171,6 +215,7 @@ func run() error {
 		frameAddr = ":8444"
 	}
 	tcpSrv := transport.NewTCPServer(apiSrv)
+	tcpSrv.SetLimiter(lim) // 连接限速(KindConn,远端 IP)
 	if err := tcpSrv.Listen(frameAddr, tlsCfg); err != nil {
 		return err
 	}

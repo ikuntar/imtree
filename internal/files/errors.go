@@ -27,6 +27,8 @@ const (
 	ErrFileTooLarge = "ERR_FILE_TOO_LARGE" // 413
 	// ErrBadRequest 同理:HTTP 数据面无 ERR_BAD_FRAME(那是帧边界语义),新增 400。
 	ErrBadRequest = "ERR_BAD_REQUEST" // 400
+	// ErrRateLimited:§7 正表码(429,retryable,退避提示放 error.after_ms)。
+	ErrRateLimited = "ERR_RATE_LIMITED" // 429
 )
 
 // retryable 表(§7:未列码一律 false=禁止自动重试)。
@@ -34,6 +36,7 @@ const (
 var retryableCodes = map[string]bool{
 	ErrFileNotReady: true,
 	ErrHashMismatch: true,
+	ErrRateLimited:  true, // §7:可按 after_ms 退避重试
 }
 
 // APIError 一次协议错误:码 + 人类可读 message + 可选附加数据(bad_chunks 等)。
@@ -61,6 +64,10 @@ func statusOf(code string) int {
 		return http.StatusUnprocessableEntity
 	case ErrStorageFull, ErrQuotaExceeded:
 		return http.StatusInsufficientStorage
+	case ErrRateLimited:
+		return http.StatusTooManyRequests // §7:429
+	case ErrBadRequest:
+		return http.StatusBadRequest
 	default:
 		return http.StatusInternalServerError
 	}
@@ -75,6 +82,13 @@ func newErr(code, msg string) *APIError {
 func (e *APIError) with(kv map[string]any) *APIError {
 	e.Extra = kv
 	return e
+}
+
+// errRateLimited 限速命中(接线②):429 + after_ms 平铺进 error 对象
+// (writeErr 把 Extra 并入 error,body 含 code=ERR_RATE_LIMITED/after_ms/retryable)。
+func errRateLimited(afterMs int64) *APIError {
+	return newErr(ErrRateLimited, "上传请求超配额,按 after_ms 退避后重试(§7)").
+		with(map[string]any{"after_ms": afterMs})
 }
 
 // Error 实现 error,便于内部流转。

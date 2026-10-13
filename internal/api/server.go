@@ -10,7 +10,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"imtree/internal/audit"
 	"imtree/internal/frame"
+	"imtree/internal/ratelimit"
 )
 
 // heartbeatSeconds §2.3 AUTH_OK.heartbeat_interval 示意值(PING 间隔秒);
@@ -33,6 +35,9 @@ type Server struct {
 	store    Store
 	auth     Authenticator
 	authSeq  atomic.Uint64 // AUTH_OK.session_id 兜底生成(§2.3 必填)
+	// 横切接线(nil=不启用):SetLimiter/SetAudit 注入,启动装配期写、运行期只读。
+	limiter *ratelimit.Limiter
+	auditor *audit.Logger
 }
 
 // NewServer 建会话服务器。store/auth 允许为 nil(只测协商/心跳路径);
@@ -118,6 +123,15 @@ func (srv *Server) dispatch(sess *Session, f *frame.Frame) {
 	}
 	switch f.Type {
 	case frame.TypeMsg:
+		// 限速闸(接线①):分发前 Allow(KindMsg, sess.UserID());拒绝→
+		// ERR_RATE_LIMITED 帧(rid 对齐请求帧,after_ms 带退避提示)。
+		if srv.limiter != nil {
+			if ok, afterMs := srv.limiter.Allow(ratelimit.KindMsg, sess.UserID()); !ok {
+				sess.Enqueue(errFromCodeAfter(ErrRateLimitedCode,
+					"消息发送超配额,按 after_ms 退避重试(§7)", f.RID, afterMs))
+				return
+			}
+		}
 		srv.handleMsg(sess, f)
 	case frame.TypePull:
 		srv.handlePull(sess, f)
@@ -158,12 +172,31 @@ func (srv *Server) handleAuth(sess *Session, f *frame.Frame) {
 		sess.Enqueue(errFromCode(code, msg, f.RID))
 		return
 	}
+	// 限速闸(接线①):AUTH 前 Allow(KindLogin, 来源标识);拒绝→ERR_RATE_LIMITED
+	// 帧带 after_ms(§7 retryable=true),不落到 auth(凭证未被尝试,不记失败)。
+	if srv.limiter != nil {
+		if ok, afterMs := srv.limiter.Allow(ratelimit.KindLogin, loginKey(&p, f.RID)); !ok {
+			sess.Enqueue(errFromCodeAfter(ErrRateLimitedCode,
+				"登录尝试超配额,退避后重试(§7)", f.RID, afterMs))
+			return
+		}
+	}
 	res, err := srv.auth.Authenticate(*p.Method, &p)
 	if err != nil {
 		code, msg := authErrToCode(err) // auth 错误串 "ERR_XXX: …" 前缀解析(§7)
 		sess.Enqueue(errFromCode(code, msg, f.RID))
+		if srv.limiter != nil {
+			// 凭证失败计 strikes(达阈值进冷却);凭证有效但归 auth 侧的错才计,
+			// 帧非法/未配置类(ERR_INTERNAL 且 auth 未调用)已在上面 return。
+			srv.limiter.ReportFailure(ratelimit.KindLogin, loginKey(&p, f.RID))
+		}
+		srv.auditLogin(auditActor(&p), audit.ActionLoginFail)
 		return
 	}
+	if srv.limiter != nil {
+		srv.limiter.ReportSuccess(ratelimit.KindLogin, loginKey(&p, f.RID))
+	}
+	srv.auditLogin(auditActor(&p), ActionLoginOk)
 
 	sess.markAuthed(res.UserID, *p.DeviceID)
 	srv.registry.Add(sess)

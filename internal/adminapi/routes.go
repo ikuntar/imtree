@@ -30,10 +30,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, e)
 		return
 	}
+	if ok, afterMs := h.allowIn(uid); !ok { // 端点防刷(KindConn 档,§7 ERR_RATE_LIMITED)
+		writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
+		return
+	}
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1/"), "/")
 	switch {
 	case rest == "auth/l1":
-		h.createL1(w, r)
+		h.createL1(w, r, uid)
 	case rest == "admin/users":
 		h.createUser(w, r, uid)
 	case rest == "admin/invites":
@@ -44,7 +48,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, newErr(CodeBadRequest, "invite id 非法"))
 			return
 		}
-		h.revokeInvite(w, r, id)
+		h.revokeInvite(w, r, uid, id)
 	default:
 		// §7 无路由未命中专码→404 + ERR_BAD_REQUEST(retryable=false,申报)。
 		writeJSON(w, http.StatusNotFound, errEnvelope{Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})
