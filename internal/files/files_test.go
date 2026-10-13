@@ -17,6 +17,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -61,16 +62,23 @@ func newHandler(t *testing.T, adjust func(*config.Config)) (*Handler, *store.DB)
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
 	}
+	// 红线①后默认 identify=Bearer fail-closed;测试注入 stub 验证器
+	h.SetTokenVerifier(func(tok string) (string, error) {
+		if strings.HasPrefix(tok, "tok-") {
+			return strings.TrimPrefix(tok, "tok-"), nil
+		}
+		return "", errors.New("无效 token")
+	})
 	t.Cleanup(func() { _ = db.Close() })
 	return h, db
 }
 
-// do 发任意方法请求(user 非空则设 X-Imtree-User,identify 默认读它)。
+// do 发任意方法请求(user 非空则设 Authorization: Bearer tok-<user>)。
 func do(t *testing.T, h *Handler, method, path, user string, body io.Reader) (int, []byte) {
 	t.Helper()
 	req := httptest.NewRequest(method, path, body)
 	if user != "" {
-		req.Header.Set("X-Imtree-User", user)
+		req.Header.Set("Authorization", "Bearer tok-"+user)
 	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -90,7 +98,7 @@ func doJSON(t *testing.T, h *Handler, method, path, user string, payload any) (i
 	req := httptest.NewRequest(method, path, bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
 	if user != "" {
-		req.Header.Set("X-Imtree-User", user)
+		req.Header.Set("Authorization", "Bearer tok-"+user)
 	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)

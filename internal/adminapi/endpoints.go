@@ -8,7 +8,6 @@ package adminapi
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +16,7 @@ import (
 	"time"
 
 	"imtree/internal/audit"
+	"imtree/internal/auth"
 	"imtree/internal/config"
 )
 
@@ -153,9 +153,8 @@ type newUserReq struct {
 }
 
 // createUser 管理员建号(§8 邀请制补充路径)。
-// 密码哈希占位:pass_hash = SHA-256(password) hex。申报:SHA-256 是快散列,
-// 不抗 GPU 暴破,不是合规口令存储——上线前必须替换 argon2id/bcrypt(schema.sql
-// 注释「argon2id/bcrypt 编码串,格式由应用约定」),此处仅为 P1 骨架占位。
+// 口令存储:auth.HashPassword 的 argon2id 编码串(安全红线②修复;旧 sha256
+// 快散列占位已删,存量旧串经登录路径升级,见 internal/auth/argon2.go)。
 func (h *Handler) createUser(w http.ResponseWriter, r *http.Request, uid string) {
 	// uid=操作管理员;审计动作(who-did-what)留待 audit 接线里程碑补录。
 	if !checkPOST(w, r) {
@@ -177,8 +176,12 @@ func (h *Handler) createUser(w http.ResponseWriter, r *http.Request, uid string)
 		writeErr(w, newErr(CodeBadRequest, "role 必须为 admin|member"))
 		return
 	}
-	sum := sha256.Sum256([]byte(req.Password))
-	passHash := hex.EncodeToString(sum[:])
+	encoded, err := auth.HashPassword(req.Password)
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "口令哈希: %v", err))
+		return
+	}
+	passHash := encoded
 	id, err := newID()
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "生成用户 id: %v", err))

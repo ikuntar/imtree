@@ -10,7 +10,8 @@ import (
 	"strings"
 )
 
-// headerUser 鉴权占位头(与 files 包同头名;接入 L2 access token 后删,见 TODO)。
+// [已废弃] 旧占位头常量保留仅为测试引用兼容;红线①后鉴权走
+// Authorization: Bearer <access token>,任何代码不得再读该头。
 // TODO(internal/auth): 接 §3.1 凭证校验,替代表头声明。
 const headerUser = "X-Imtree-User"
 
@@ -57,15 +58,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// requireAdmin 鉴权占位(④):头缺 user → ERR_NOT_AUTHENTICATED(401);
-// 用户不存在 → 同上(不泄露枚举差异);存在但非 admin → ERR_SCOPE_DENIED(403,§7)。
+// requireAdmin 真鉴权(SECURITY-REVIEW 红线①修复):Authorization: Bearer
+// <L2 access token> → VerifyAccess 验签/过期/黑名单 → sub 取用户 → 查 role。
+// 缺/无效 token → ERR_NOT_AUTHENTICATED(401,不泄露差异);非 admin →
+// ERR_SCOPE_DENIED(403,§7)。旧 X-Imtree-User 头信任路径已删(防伪造头)。
 func (h *Handler) requireAdmin(ctx context.Context, r *http.Request) (string, *APIError) {
-	uid := strings.TrimSpace(r.Header.Get(headerUser))
+	token := bearerToken(r)
+	if token == "" {
+		return "", newErr(ErrNotAuthenticated, "缺少 Authorization: Bearer 凭证(§3.1)")
+	}
+	claims, err := h.cred.VerifyAccess(ctx, token)
+	if err != nil || claims == nil {
+		return "", newErr(ErrNotAuthenticated, "凭证无效或已过期(§3.1)")
+	}
+	uid := strings.TrimPrefix(claims.Sub, "user:")
 	if uid == "" {
-		return "", newErr(ErrNotAuthenticated, "缺少 %s 头(鉴权占位,待接 §3.1)", headerUser)
+		return "", newErr(ErrNotAuthenticated, "凭证主体非法")
 	}
 	var role string
-	err := h.users.QueryRow(ctx, `SELECT role FROM users WHERE id=?`, uid).Scan(&role)
+	err = h.users.QueryRow(ctx, `SELECT role FROM users WHERE id=?`, uid).Scan(&role)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", newErr(ErrNotAuthenticated, "用户 %q 不存在", uid)
 	}
@@ -76,6 +87,16 @@ func (h *Handler) requireAdmin(ctx context.Context, r *http.Request) (string, *A
 		return "", newErr(ErrScopeDenied, "用户 %q role=%q,管理面要求 admin", uid, role)
 	}
 	return uid, nil
+}
+
+// bearerToken 解 Authorization 头 Bearer 段(大小写不敏感前缀)。
+func bearerToken(r *http.Request) string {
+	const p = "Bearer "
+	v := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(v) > len(p) && strings.EqualFold(v[:len(p)], p) {
+		return strings.TrimSpace(v[len(p):])
+	}
+	return ""
 }
 
 // checkPOST 方法闸:非 POST → 405(码复用 ERR_BAD_REQUEST,retryable=false)。

@@ -12,10 +12,7 @@ package adapters
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -30,10 +27,9 @@ import (
 type AuthAdapter struct {
 	Svc *auth.Service
 	DB  *store.DB
-	// VerifyPassword pass_hash 校验策略注入位。默认 placeholderVerify:
-	// 恒定时间全等比对。申报:pass_hash 编码格式(P1 未拍板 argon2id/bcrypt,
-	// schema.sql 注「格式由应用约定」),接真 KDF 属后续里程碑,接线在 main.go
-	// 替换本字段即可。
+	// VerifyPassword pass_hash 校验策略注入位。默认 auth.VerifyPasswordHash:
+	// argon2id 编码串校验(兼容旧 sha256 hex 串,过渡期口径见 internal/auth/
+	// argon2.go 文件头)。测试可注入桩替换本字段。
 	VerifyPassword func(passHash, password string) bool
 }
 
@@ -41,14 +37,7 @@ var _ api.Authenticator = (*AuthAdapter)(nil)
 
 // NewAuthAdapter 组装;svc/db 必须非 nil(auth.NewService 已强检查 Sign/Verify)。
 func NewAuthAdapter(svc *auth.Service, db *store.DB) *AuthAdapter {
-	return &AuthAdapter{Svc: svc, DB: db, VerifyPassword: placeholderVerify}
-}
-
-// placeholderVerify 占位:sha256(password) hex 与 pass_hash 全等(与
-// adminapi 建号同口径);接真 KDF(argon2id)属后续里程碑,两处同换。
-func placeholderVerify(passHash, password string) bool {
-	sum := sha256.Sum256([]byte(password))
-	return subtle.ConstantTimeCompare([]byte(passHash), []byte(hex.EncodeToString(sum[:]))) == 1
+	return &AuthAdapter{Svc: svc, DB: db, VerifyPassword: auth.VerifyPasswordHash}
 }
 
 // Authenticate api 前置闸已做 Validate(proto_version/method/device_id 必填)。
@@ -93,7 +82,26 @@ func (a *AuthAdapter) authPassword(ctx context.Context, p *frame.AuthPayload, de
 	if !a.VerifyPassword(passHash, p.Password) {
 		return nil, auth.ErrUserNotFound
 	}
+	// 登录即升级(过渡期口径,见 internal/auth/argon2.go 文件头):原串是旧
+	// sha256 hex 形态时,口令已验对,重算 argon2id 回写 users.pass_hash,
+	// 存量旧串随登录自然清零。回写失败不影响本次登录(下次登录再试)。
+	if auth.IsLegacySHA256Hash(passHash) {
+		a.upgradePassHash(ctx, uid, p.Password)
+	}
 	return a.issuePair(ctx, uid, deviceID)
+}
+
+// upgradePassHash 登录升级回写:argon2id 重算 + UPDATE users.pass_hash。
+func (a *AuthAdapter) upgradePassHash(ctx context.Context, uid, password string) {
+	encoded, err := auth.HashPassword(password)
+	if err != nil {
+		return
+	}
+	_ = a.DB.InTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`UPDATE users SET pass_hash=? WHERE id=?`, encoded, uid)
+		return err
+	})
 }
 
 // resultWithPair 以新签发双凭证组装 AUTH_OK(§2.3 access/refresh/expires_at)。

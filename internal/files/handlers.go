@@ -1,11 +1,13 @@
 // HTTP 数据面 handler(标准库 net/http,PROTOCOL §5 状态机/§7 错误码;PARAMS Q13/Q14)。
 // 路由(前缀 /files,§5.1 的 POST /files 等端点即此):
-//   POST /files                     initiate(预检:大小/配额/水位)
-//   PUT  /files/{id}/chunks/{idx}   分片上传(同 idx 覆盖=断点续传,§5.1)
-//   POST /files/{id}/complete       整体 sha256 校验→ready;失败回 bad_chunks
-//   POST /files/{id}/hold           outbox 续命 30 天(Q13)
-//   POST /files/{id}/release        主动解 hold(Q13)
-//   GET  /files/{id}                下载(鉴权占位骨架,§5.4)
+//
+//	POST /files                     initiate(预检:大小/配额/水位)
+//	PUT  /files/{id}/chunks/{idx}   分片上传(同 idx 覆盖=断点续传,§5.1)
+//	POST /files/{id}/complete       整体 sha256 校验→ready;失败回 bad_chunks
+//	POST /files/{id}/hold           outbox 续命 30 天(Q13)
+//	POST /files/{id}/release        主动解 hold(Q13)
+//	GET  /files/{id}                下载(鉴权占位骨架,§5.4)
+//
 // 鉴权:internal/auth 由并行子代理开发中,此处以可注入的 identify 占位
 // (默认读 X-Imtree-User 头),接入后只换 identify 实现,不动业务路径。
 package files
@@ -34,10 +36,10 @@ import (
 
 // 协议常量(§5.1/§7;PARAMS 未给配置项的钉死值,注释锚点)。
 const (
-	headerUser    = "X-Imtree-User"     // 鉴权占位头(TODO internal/auth 接入后删)
-	uploadGraceS  = 24 * 3600           // uploading 超 24h 归 GC(Q13/§5.1;config 暂无此参)
-	bodyLimitJSON = 64 << 10            // initiate/complete JSON 体上限(防御)
-	hex64         = 64                  // sha256 hex 长度
+	// headerUser    = "X-Imtree-User" // [已废弃]旧占位头;红线①后走 Bearer token,勿再用
+	uploadGraceS  = 24 * 3600 // uploading 超 24h 归 GC(Q13/§5.1;config 暂无此参)
+	bodyLimitJSON = 64 << 10  // initiate/complete JSON 体上限(防御)
+	hex64         = 64        // sha256 hex 长度
 )
 
 // InitiateRequest POST /files 请求体(§5.1;mime 为 v1 扩展字段,缺省 octet-stream)。
@@ -65,12 +67,13 @@ type ChunkRef struct {
 
 // Handler 数据面 HTTP 入口。diskStat/clock/identify 均可注入(测试桩)。
 type Handler struct {
-	cfg      *config.Config
-	db       *store.DB
-	blobs    *blobStore
-	identify func(*http.Request) string              // 占位:请求→user_id
-	diskStat func(dir string) (total, free int64, err error) // 水位预检(Statfs)
-	clock    func() time.Time
+	cfg         *config.Config
+	db          *store.DB
+	blobs       *blobStore
+	identify    func(*http.Request) string                      // 请求→user_id(Bearer token 校验,红线①)
+	verifyToken func(token string) (string, error)              // L2 access token 校验注入
+	diskStat    func(dir string) (total, free int64, err error) // 水位预检(Statfs)
+	clock       func() time.Time
 	// 横切接线(接线②,nil=不启用):SetLimiter/SetAudit 注入,装配期写、运行期只读。
 	limiter *ratelimit.Limiter
 	auditor *audit.Logger
@@ -98,13 +101,36 @@ func NewHandler(cfg *config.Config, db *store.DB) (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Handler{cfg: cfg, db: db, blobs: b,
-		identify: defaultIdentify, diskStat: statfsDisk, clock: time.Now}, nil
+	h := &Handler{cfg: cfg, db: db, blobs: b, diskStat: statfsDisk, clock: time.Now}
+	h.identify = h.bearerIdentify // 默认真鉴权(Bearer);测试可注入覆盖
+	return h, nil
 }
 
-// defaultIdentify 鉴权占位:读 X-Imtree-User。
+// SetTokenVerifier 注入 L2 access token 校验(红线①:HTTP 数据面真鉴权;
+// 未注入时 identify 恒空=fail closed,绝不回落信头)。
+func (h *Handler) SetTokenVerifier(v func(token string) (string, error)) {
+	h.verifyToken = v
+}
+
+// bearerIdentify 默认 identify:Authorization: Bearer <access token> →
+// verifyToken 校验出 user_id;任何失败返回空串 → 上层 401(§5.4)。
+func (h *Handler) bearerIdentify(r *http.Request) string {
+	if h.verifyToken == nil {
+		return "" // fail closed:未接凭证面不得当已认证
+	}
+	const p = "Bearer "
+	v := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(v) <= len(p) || !strings.EqualFold(v[:len(p)], p) {
+		return ""
+	}
+	uid, err := h.verifyToken(strings.TrimSpace(v[len(p):]))
+	if err != nil {
+		return ""
+	}
+	return uid
+}
+
 // TODO(internal/auth): 接 L2 access token / grant 校验(§3.1/§5.4),返回 ERR_NOT_AUTHENTICATED 语义不变。
-func defaultIdentify(r *http.Request) string { return r.Header.Get(headerUser) }
 
 // statfsDisk Linux statfs:total/free 字节(Q14 水位按实际盘算)。
 func statfsDisk(dir string) (int64, int64, error) {
@@ -121,6 +147,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("/files", h)
 	mux.Handle("/files/", h)
 }
+
 // ServeHTTP 手解路径(不依赖 Go 1.22 模式语法;§5.1 端点全部落在 /files 下)。
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/files"), "/")
@@ -252,13 +279,14 @@ func (h *Handler) initiate(w http.ResponseWriter, r *http.Request) {
 	}
 	chunkTotal := int((req.Size + chunkSize - 1) / chunkSize)
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"file_id":    fileID,
-		"upload_url": "/files/" + fileID + "/chunks/",
-		"chunk_size": chunkSize,
+		"file_id":     fileID,
+		"upload_url":  "/files/" + fileID + "/chunks/",
+		"chunk_size":  chunkSize,
 		"chunk_total": chunkTotal,
-		"chunks":     []int{}, // 新上传无已收片;续传语义经 GET 对账(见缺口注)
+		"chunks":      []int{}, // 新上传无已收片;续传语义经 GET 对账(见缺口注)
 	})
 }
+
 // storageCheck Q14 写满保护预检:使用率 ≥90%(WriteProtectPct)或
 // 剩余空间扣掉本次声明 size 后 <2G(FreeProtectBytes)→ ERR_STORAGE_FULL(507)。
 // 「消息写入永不拒」——本检查只挂云盘写路径(§7 ERR_STORAGE_FULL 行)。
@@ -303,6 +331,7 @@ func (h *Handler) loadOwnFile(ctx context.Context, id, uid string) (fileRow, *AP
 	}
 	return r, nil
 }
+
 // putChunk 分片 PUT /files/{id}/chunks/{idx}(§5.1):
 // 8MiB/片(Q4);同 idx 重传覆盖=断点续传(blob.writeChunk tmp+rename 原子覆盖,
 // store_bridge.recordChunk UPSERT 刷新 received_at);服务端边写边算 sha256,
@@ -484,6 +513,7 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
 	// 属并行子代理/后续接线,本包只留钩子位。
 	writeJSON(w, http.StatusOK, map[string]any{"file_id": id, "status": "ready", "size": total})
 }
+
 // --------------------------------------------------------- hold/release/download
 
 const holdDays = 30 // outbox 续命 30 天(Q13,对齐 client_msg_id 幂等窗)
@@ -640,7 +670,5 @@ func containsInt(list []int, v int) bool {
 
 // sortInts bad_chunks 升序输出(响应稳定,§5.1)。
 func sortInts(a []int) { sort.Ints(a) }
+
 // __APPEND__
-
-
-

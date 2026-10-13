@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,8 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
+
+	"imtree/internal/auth"
 )
 
 // stubCred 记录调用并返回可断言产物。
@@ -34,6 +37,14 @@ func (s *stubCred) CreateInvite(_ context.Context, issuer, note string) (string,
 func (s *stubCred) RevokeInvite(_ context.Context, id string) error {
 	s.revokeIDs = append(s.revokeIDs, id)
 	return nil
+}
+
+// VerifyAccess stub:token 形如 tok-<uid> → Claims{Sub:user:<uid>}(红线①)。
+func (s *stubCred) VerifyAccess(_ context.Context, token string) (*auth.Claims, error) {
+	if strings.HasPrefix(token, "tok-") {
+		return &auth.Claims{Sub: "user:" + strings.TrimPrefix(token, "tok-")}, nil
+	}
+	return nil, errors.New("无效 token")
 }
 
 // sqlStore 给 *sql.DB 补 InTx(测试专用最小事务包装,同 store.DB 语义)。
@@ -102,7 +113,7 @@ func doReq(h *Handler, method, path, body, user string) *httptest.ResponseRecord
 	}
 	req := httptest.NewRequest(method, path, rdr)
 	if user != "" {
-		req.Header.Set(headerUser, user)
+		req.Header.Set("Authorization", "Bearer tok-"+user)
 	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)

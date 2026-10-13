@@ -27,6 +27,9 @@ type CredService interface {
 	CreateL1Code(ctx context.Context, userID string, ttl time.Duration) (string, string, error)
 	CreateInvite(ctx context.Context, issuer, note string) (string, string, error)
 	RevokeInvite(ctx context.Context, id string) error
+	// VerifyAccess L2 access token 校验(红线①:管理面真鉴权;与
+	// *auth.Service.VerifyAccess 精确同形,生产直配零适配)。
+	VerifyAccess(ctx context.Context, token string) (*auth.Claims, error)
 }
 
 // Store 用户落库面:写走 InTx(*store.DB 的单写队列,Q8),读走 QueryRow。
