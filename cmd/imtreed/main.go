@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"imtree/internal/adapters"
+	"imtree/internal/adminapi"
 	"imtree/internal/api"
 	"imtree/internal/auth"
 	"imtree/internal/config"
@@ -147,7 +148,7 @@ func run() error {
 	filesH.Register(mux)                   // 云盘数据面(/files,PROTOCOL §5)
 	wsSrv := transport.NewWSServer(apiSrv) // WS 帧通道(/ws,PROTOCOL §2.1)
 	mux.Handle("/ws", wsSrv.Handler())
-	// TODO(P1 收尾): 管理/口令 REST(/v1/auth、/v1/admin,L1 签发/建号/邀请)
+	mux.Handle("/v1/", adminapi.NewHandler(authSvc, db)) // 管理/口令 REST(L1/建号/邀请,§8)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,

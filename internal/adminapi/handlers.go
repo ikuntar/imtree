@@ -1,0 +1,79 @@
+// Package adminapi:管理面/口令签发 REST(标准库 net/http,前缀 /v1,注册进 *http.ServeMux)。
+// 协议依据:PROTOCOL §7(错误码表)、§3.2(L1 码)、§8(邀请制+管理员发码)、
+// PARAMS Q10(邀请配额)、Q14(配额列)。响应/错误 JSON 形态仿 internal/files/errors.go:
+// 外层键 error,内含 code/message/retryable。
+//
+// 依赖方向(仿 internal/api 的接口注入,但本包 import internal/auth 仅取类型化
+// 错误做 §7 码映射):
+//   - CredService:*auth.Service 的方法子集(签发 L1 码/邀请、吊销邀请);
+//   - Store:*store.DB 的方法子集(InTx 建号 INSERT users;QueryRow 查 role)。
+// 装配根见 handlers.go NewHandler,生产传 (*auth.Service, *store.DB) 即可。
+package adminapi
+
+import (
+	"context"
+	"database/sql"
+	"time"
+
+	"imtree/internal/auth"
+	"imtree/internal/store"
+)
+
+// CredService 凭证签发面(测试可注入 stub;*auth.Service 天然满足)。
+type CredService interface {
+	CreateL1Code(ctx context.Context, userID string, ttl time.Duration) (string, string, error)
+	CreateInvite(ctx context.Context, issuer, note string) (string, string, error)
+	RevokeInvite(ctx context.Context, id string) error
+}
+
+// Store 用户落库面:写走 InTx(*store.DB 的单写队列,Q8),读走 QueryRow。
+type Store interface {
+	InTx(ctx context.Context, fn func(tx *sql.Tx) error) error
+	QueryRow(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// 编译期接线断言:真实依赖必须满足上面两个小接口(签名漂移在编译期暴露)。
+var (
+	_ CredService = (*auth.Service)(nil)
+	_ Store       = (*store.DB)(nil)
+)
+
+// Handler REST 处理器:cred 为凭证服务,users 为库面,Now 为时钟注入位
+// (测试拨表用;零值/nil=时间走 time.Now)。
+type Handler struct {
+	cred  CredService
+	users Store
+	Now   func() time.Time
+}
+
+// NewHandler 装配;cred 为 *auth.Service(或其方法子集实现),users 为 *store.DB。
+func NewHandler(cred CredService, users Store) *Handler {
+	return &Handler{cred: cred, users: users}
+}
+
+func (h *Handler) now() time.Time {
+	if h.Now != nil {
+		return h.Now()
+	}
+	return time.Now()
+}
+
+// methodPOST/methodDELETE 405 统一口径(§7 无专码→新增 ERR_BAD_REQUEST,仿 files)。
+func methodErr(got string) *APIError {
+	return newErr(CodeBadRequest, "method must be POST, got %s", got)
+}
+
+// validID 路径段白名单:仅 [0-9a-zA-Z_-],长度 ≤64(防路径注入/超长枚举)。
+func validID(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for _, c := range s {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}

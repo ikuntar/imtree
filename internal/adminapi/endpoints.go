@@ -1,0 +1,133 @@
+// endpoints.go:四个业务端点的处理器。
+//   POST   /v1/auth/l1           {user_id, ttl_secs} → {code, expires_at}
+//   POST   /v1/admin/users       {name, password, role} → {user_id}
+//   POST   /v1/admin/invites     {note} → {code, id}
+//   DELETE /v1/admin/invites/{id} → {id, status:"revoked"}
+package adminapi
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"time"
+
+	"imtree/internal/config"
+)
+
+// newID 应用生成主键(UUIDv4 hex;schema.sql 头约定 2:TEXT 主键不用自增,
+// 同 internal/auth newID 手法,auth 版私有不可复用)。
+func newID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant 10
+	return hex.EncodeToString(b[:8]) + hex.EncodeToString(b[8:]), nil
+}
+
+// decode 读 JSON 体(限长 + 禁未知字段,防脏参数静默生效)。
+func decode(r *http.Request, v any) *APIError {
+	dec := json.NewDecoder(io.LimitReader(r.Body, bodyLimit))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return newErr(CodeBadRequest, "请求体 JSON 非法: %v", err)
+	}
+	return nil
+}
+
+// createL1 临时口令签发(§3.2;管理员为用户生成 L1 一次性核销码,前端对接用)。
+// ttl_secs 在本层先夹进 §3.2 边界 [15min, 2h] 再传 Service(Service 同界幂等再夹);
+// expires_at = now + 夹后 ttl,RFC3339 UTC。响应不含 id(前端只需码与到期)。
+func (h *Handler) createL1(w http.ResponseWriter, r *http.Request) {
+	if !checkPOST(w, r) {
+		return
+	}
+	var req struct {
+		UserID  string `json:"user_id"`
+		TTLSecs int64  `json:"ttl_secs"`
+	}
+	if e := decode(r, &req); e != nil {
+		writeErr(w, e)
+		return
+	}
+	if req.UserID == "" {
+		writeErr(w, newErr(CodeBadRequest, "user_id 必填"))
+		return
+	}
+	cfg := config.Default()
+	minT, maxT := cfg.Tokens.L1MinTTL.Duration, cfg.Tokens.L1MaxTTL.Duration
+	ttl := time.Duration(req.TTLSecs) * time.Second
+	switch {
+	case req.TTLSecs <= 0, ttl < minT:
+		ttl = minT // 缺省/过短 → 15min(§3.2 下限)
+	case ttl > maxT:
+		ttl = maxT // 过长 → 2h(§3.2 上限)
+	}
+	code, _, err := h.cred.CreateL1Code(r.Context(), req.UserID, ttl)
+	if err != nil {
+		writeErr(w, mapAuthErr(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code":       code,
+		"expires_at": h.now().Add(ttl).UTC().Format(time.RFC3339),
+	})
+}
+
+// newUserReq 建号请求。role 白名单照 schema.sql CHECK(admin|member),缺省 member。
+type newUserReq struct {
+	Name     string `json:"name"`
+	Password string `json:"password"`
+	Role     string `json:"role"`
+}
+
+// createUser 管理员建号(§8 邀请制补充路径)。
+// 密码哈希占位:pass_hash = SHA-256(password) hex。申报:SHA-256 是快散列,
+// 不抗 GPU 暴破,不是合规口令存储——上线前必须替换 argon2id/bcrypt(schema.sql
+// 注释「argon2id/bcrypt 编码串,格式由应用约定」),此处仅为 P1 骨架占位。
+func (h *Handler) createUser(w http.ResponseWriter, r *http.Request, uid string) {
+	// uid=操作管理员;审计动作(who-did-what)留待 audit 接线里程碑补录。
+	if !checkPOST(w, r) {
+		return
+	}
+	var req newUserReq
+	if e := decode(r, &req); e != nil {
+		writeErr(w, e)
+		return
+	}
+	if req.Name == "" || req.Password == "" {
+		writeErr(w, newErr(CodeBadRequest, "name/password 必填"))
+		return
+	}
+	if req.Role == "" {
+		req.Role = "member"
+	}
+	if req.Role != "admin" && req.Role != "member" {
+		writeErr(w, newErr(CodeBadRequest, "role 必须为 admin|member"))
+		return
+	}
+	sum := sha256.Sum256([]byte(req.Password))
+	passHash := hex.EncodeToString(sum[:])
+	id, err := newID()
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "生成用户 id: %v", err))
+		return
+	}
+	err = h.users.InTx(r.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(r.Context(),
+			`INSERT INTO users (id, name, pass_hash, role, quota_bytes, created_at)
+			 VALUES (?, ?, ?, ?, NULL, ?)`,
+			id, req.Name, passHash, req.Role, h.now().Unix())
+		return err
+	})
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "建号落库: %v", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user_id": id})
+}
