@@ -30,9 +30,9 @@
 - [ ] 节点证书鉴权(node_cert 替换 password 过渡方案,改 noded buildAuthFrame 一处)
 - [x] 隧道落地(Q2)yamux v0.1.2 显式配置(KeepAlive 20s/窗口 512KiB/双超时,6 测试 -race 过)
 - [ ] 隧道二期:流窗口分级、bulk/交互双 TCP 分道
-- [ ] Go 工具链升级评估(≥1.24 以解锁 quic-go 二期,现工具链 1.22.2)
+- [x] Go 工具链:GOTOOLCHAIN=auto 已随 x/net 自动拉起 go1.26(quic-go 二期已解锁)
 - [x] 共享目录:WebDAV 网关(sharewebdav 内置,IMTREE_WEBDAV_ROOT 一键启用;HTTP-over-stream 真链贯通)
-- [ ] 跨局域网流式转发 + 带宽/流量配额
+- [x] 流式转发(STREAM 哑管道,旅程三验)+ 带宽配额(Q15 三层限速接 DATA 路径)
 
 ## P3 消费件(进行中)
 - [x] 小客户端 imtree-cli:L1 口令委托、服务表输出、本地端口映射(旅程一真链贯通 2026-10-13)
