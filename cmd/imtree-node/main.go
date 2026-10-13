@@ -44,15 +44,19 @@ func run() error {
 	user := fs.String("user", "", "agent 账号用户名(v1 过渡,或 IMTREE_NODE_USER)")
 	pass := fs.String("pass", "", "agent 账号口令(v1 过渡,或 IMTREE_NODE_PASS)")
 	svcMap := fs.String("svc", "", `服务映射,逗号分隔,如 "node:webdav=127.0.0.1:8081,node:ssh=127.0.0.1:22"(或 IMTREE_SVC_MAP)`)
+	certPath := fs.String("cert", "", "mTLS 客户端证书 PEM 路径(安全红线三;或 IMTREE_NODE_CERT)")
+	keyPath := fs.String("key", "", "mTLS 客户端私钥 PKCS8 PEM 路径(安全红线三;或 IMTREE_NODE_KEY)")
 	_ = fs.Parse(os.Args[1:])
 
 	n := &noded.NodeCore{
-		CloudAddr: envOr(*cloudAddr, "IMTREE_CLOUD_ADDR", ""),
-		CAPath:    envOr(*caPath, "IMTREE_CA", ""),
-		NodeID:    envOr(*nodeID, "IMTREE_NODE_ID", ""),
-		Username:  envOr(*user, "IMTREE_NODE_USER", ""),
-		Password:  envOr(*pass, "IMTREE_NODE_PASS", ""),
-		Logger:    slog.Default(),
+		CloudAddr:      envOr(*cloudAddr, "IMTREE_CLOUD_ADDR", ""),
+		CAPath:         envOr(*caPath, "IMTREE_CA", ""),
+		NodeID:         envOr(*nodeID, "IMTREE_NODE_ID", ""),
+		Username:       envOr(*user, "IMTREE_NODE_USER", ""),
+		Password:       envOr(*pass, "IMTREE_NODE_PASS", ""),
+		ClientCertPath: envOr(*certPath, "IMTREE_NODE_CERT", ""),
+		ClientKeyPath:  envOr(*keyPath, "IMTREE_NODE_KEY", ""),
+		Logger:         slog.Default(),
 	}
 	raw := envOr(*svcMap, "IMTREE_SVC_MAP", "")
 	svcs, err := parseSvcMap(raw)

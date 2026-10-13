@@ -17,6 +17,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -36,6 +38,21 @@ import (
 	"imtree/internal/transport"
 	"imtree/internal/tunnel"
 )
+
+// overrideRule 环境变量覆盖限速档(形如 "100"=容量与速率同值;"0"/空=不覆盖;
+// 配额可配规格,压测/多会话场景调大,生产默认表不动)。
+func overrideRule(rules map[string]ratelimit.Rule, kind, v string) {
+	if v == "" || v == "0" {
+		return
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 {
+		return
+	}
+	r := rules[kind]
+	r.Cap, r.Per, r.Period = float64(n), float64(n), time.Minute
+	rules[kind] = r
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -141,8 +158,12 @@ func run() error {
 	}
 	go files.NewGCer(filesH).Run(ctx) // GC 循环(PROTOCOL §5.2/Q13)
 
-	// 横切装配:限速器(分项令牌桶)+审计哈希链(全部注入,nil 语义的对立面)
-	lim := ratelimit.New(ratelimit.DefaultRules())
+	// 横切装配:限速器(分项令牌桶,档位可配)+审计哈希链(nil 语义的对立面)
+	rules := ratelimit.DefaultRules()
+	overrideRule(rules, ratelimit.KindConn, os.Getenv("IMTREE_LIMIT_CONN"))
+	overrideRule(rules, ratelimit.KindMsg, os.Getenv("IMTREE_LIMIT_MSG"))
+	overrideRule(rules, ratelimit.KindLogin, os.Getenv("IMTREE_LIMIT_LOGIN"))
+	lim := ratelimit.New(rules)
 	auditor, err := audit.New(audit.NewSQLStore(db.RawDB()))
 	if err != nil {
 		return err
@@ -151,6 +172,14 @@ func run() error {
 	apiSrv.SetAudit(auditor)
 	filesH.SetLimiter(lim)
 	filesH.SetAudit(auditor)
+	// 红线①:HTTP 数据面 Bearer L2 token 验证(失败 fail-closed 401)
+	filesH.SetTokenVerifier(func(tok string) (string, error) {
+		cl, err := authSvc.VerifyAccess(context.Background(), tok)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimPrefix(cl.Sub, "user:"), nil
+	})
 	// 流经平面装配(服务注册表+STREAM 路由;哑管道,§6.2)
 	svcReg := services.NewRegistry()
 	apiSrv.SetServices(svcReg)
@@ -159,7 +188,6 @@ func run() error {
 	// 节点档应按出口标称 80% 配,部署时经参数定)
 	ps, pu, pn := bwlimit.DefaultQ15()
 	apiSrv.SetBWLimit(bwlimit.New(ps, pu, pn, 0))
-
 	// 定时冷备:VACUUM INTO 快照,滚动保留 7 份(运维节/PARAMS;24h 一档)
 	go func() {
 		exec := func(c context.Context, q string, args ...any) error {
@@ -239,11 +267,19 @@ func run() error {
 
 	// 节点隧道监听(PROTOCOL §6;默认 :8445,IMTREE_NODE_ADDR 覆盖):
 	// TLS 接入→yamux 会话→控制流跑标准帧会话(node=agent 身份,哑管道)。
+	//
+	// 安全红线三:节点口单独克隆一份 tls.Config 开 mTLS——
+	// ClientAuth=RequireAndVerifyClientCert + ClientCAs=自家根池,节点必须出示
+	// 本 CA 签的客户端叶(EKU ClientAuth)才能完成握手;口令(AUTH password)
+	// 降为第二因子。HTTP/帧口不受影响,仍纯服务端证书。
 	nodeAddr := os.Getenv("IMTREE_NODE_ADDR")
 	if nodeAddr == "" {
 		nodeAddr = ":8445"
 	}
-	nodeLn, err := tls.Listen("tcp", nodeAddr, tlsCfg)
+	nodeTLS := tlsCfg.Clone()
+	nodeTLS.ClientAuth = tls.RequireAndVerifyClientCert
+	nodeTLS.ClientCAs = ca.RootCertPool()
+	nodeLn, err := tls.Listen("tcp", nodeAddr, nodeTLS)
 	if err != nil {
 		return err
 	}

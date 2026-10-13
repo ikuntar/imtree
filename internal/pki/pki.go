@@ -131,6 +131,14 @@ func (c *CA) RootPEM() []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.root.Raw})
 }
 
+// RootCertPool 仅含自家根的 x509 池(红线三:网关节点口 mTLS 的 ClientCAs
+// 由此构建——只信本 CA 签出的客户端叶;测试与生产同用此构造,不留手拼缝隙)。
+func (c *CA) RootCertPool() *x509.CertPool {
+	pool := x509.NewCertPool()
+	pool.AddCert(c.root)
+	return pool
+}
+
 // LeafRequest 叶证书签发请求(CN=服务器或节点名;DNS/IP SAN 按接入形态)。
 type LeafRequest struct {
 	CommonName string
@@ -138,10 +146,14 @@ type LeafRequest struct {
 	IPs        []net.IP // 节点可直连 IP(§3.3 假节点攻击面:证书必绑标识)
 	PublicKey  ed25519.PublicKey
 	NotAfter   time.Time // 零值=now+397d(cfg.PKI.LeafValidityDays,§3.3 行业上限惯例)
+	// ClientOnly=true 时 EKU 只含 ClientAuth(节点隧道 mTLS 客户端叶,
+	// 安全红线三);零值=false,现有双用叶签发语义不变(加法不改法)。
+	ClientOnly bool
 }
 
 // IssueLeaf 签发叶证书:Ed25519、397 天、ServerAuth+ClientAuth 双用
-// (消息面服务端鉴 + 节点出站长连接客户端鉴,§3.3/§1)。
+// (消息面服务端鉴 + 节点出站长连接客户端鉴,§3.3/§1);
+// LeafRequest.ClientOnly=true 则只签 ClientAuth(红线三节点 mTLS 客户端叶)。
 // 序列号取自单调计数;到期前 30 天由调用方重签(§3.3「自动换发」,不做 CRL,
 // 节点吊销=主动不续签)。
 func (c *CA) IssueLeaf(req LeafRequest) ([]byte, *big.Int, error) {
@@ -158,13 +170,19 @@ func (c *CA) IssueLeaf(req LeafRequest) ([]byte, *big.Int, error) {
 	}
 
 	c.nextSerial++
+	// EKU:默认 ServerAuth+ClientAuth 双用;ClientOnly(红线三节点客户端叶)
+	// 只含 ClientAuth——客户端专用证书拿去当服务端证书会被链校验拒。
+	eku := []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}
+	if req.ClientOnly {
+		eku = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(c.nextSerial),
 		Subject:      pkix.Name{CommonName: req.CommonName, Organization: []string{"imtree"}},
 		NotBefore:    notBefore,
 		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		ExtKeyUsage:  eku,
 		DNSNames:     req.DNSNames,
 		IPAddresses:  req.IPs,
 	}

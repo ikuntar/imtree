@@ -34,7 +34,8 @@ def log(msg):
 
 
 def build():
-    for name, pkg in (("imtreed", "./cmd/imtreed"), ("imtree-node", "./cmd/imtree-node")):
+    for name, pkg in (("imtreed", "./cmd/imtreed"), ("imtree-node", "./cmd/imtree-node"),
+                      ("imtree-certgen", "./cmd/imtree-certgen")):
         out = os.path.join(BASE, name)
         subprocess.run(["go", "build", "-o", out, pkg], cwd=REPO, check=True)
     log("二进制就绪 " + BASE)
@@ -47,6 +48,8 @@ def start_gateway():
         "IMTREE_LISTEN_ADDR": "127.0.0.1:%d" % PORTS["http"],
         "IMTREE_FRAME_ADDR": "127.0.0.1:%d" % PORTS["frame"],
         "IMTREE_NODE_ADDR": "127.0.0.1:%d" % PORTS["node"],
+        "IMTREE_LIMIT_CONN": "100",  # e2e 多会话突发;生产默认 5/min 不动
+        "IMTREE_LIMIT_MSG": "10000",
     })
     p = subprocess.Popen([os.path.join(BASE, "imtreed")], env=env,
                          stdout=open(os.path.join(BASE, "gw.log"), "w"),
@@ -72,6 +75,14 @@ def seed_users():
     log("种子用户就绪")
 
 
+def issue_node_cert():
+    """红线三:给节点签 mTLS 客户端叶(certgen 工具)。"""
+    subprocess.run([os.path.join(BASE, "imtree-certgen"),
+                    "-data", os.path.join(BASE, "data"),
+                    "-cn", "e2e-node", "-out", os.path.join(BASE, "nodecred")],
+                   check=True, capture_output=True)
+
+
 def start_node():
     share = os.path.join(BASE, "share")
     os.makedirs(share, exist_ok=True)
@@ -83,6 +94,8 @@ def start_node():
         "IMTREE_NODE_USER": "nodeagent",
         "IMTREE_NODE_PASS": "nodepw",
         "IMTREE_WEBDAV_ROOT": share,
+        "IMTREE_NODE_CERT": os.path.join(BASE, "nodecred.crt"),
+        "IMTREE_NODE_KEY": os.path.join(BASE, "nodecred.key"),
     })
     p = subprocess.Popen([os.path.join(BASE, "imtree-node")], env=env,
                          stdout=open(os.path.join(BASE, "node.log"), "w"),
@@ -144,12 +157,25 @@ class FrameClient:
         self.s.close()
 
 
+TOKEN = ""  # 红线①后管理面走 Bearer L2 token;登录后填充
+
+
+def admin_login_token():
+    """AUTH 换 access_token(红线①:管理面真鉴权)。"""
+    c = FrameClient("e2e-admin")
+    ok = c.auth("admin", "adminpw")
+    c.close()
+    tok = ok.get("access_token", "")
+    assert tok, "AUTH_OK 缺 access_token: %s" % ok
+    return tok
+
+
 def rest(method, path, body=None, user="u-admin"):
     ctx = ssl.create_default_context(
         cafile=os.path.join(BASE, "data", "pki", "root_ca.crt"))
     ctx.check_hostname = False
     conn = http.client.HTTPSConnection("127.0.0.1", PORTS["http"], context=ctx, timeout=8)
-    headers = {"X-Imtree-User": user}
+    headers = {"Authorization": "Bearer " + TOKEN}
     data = json.dumps(body) if body is not None else None
     conn.request(method, path, body=data, headers=headers)
     r = conn.getresponse()
@@ -164,6 +190,8 @@ def run_journey(name, fn):
         RESULTS.append((name, "PASS", ""))
         log("旅程 PASS: " + name)
     except Exception as e:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
         RESULTS.append((name, "FAIL", str(e)))
         log("旅程 FAIL: %s -- %s" % (name, e))
 
@@ -201,7 +229,7 @@ def journey_files():
     content = b"journey-file-payload-" + os.urandom(64)
     sha = hashlib.sha256(content).hexdigest()
     st, out = rest("POST", "/files", {"name": "j2.bin", "size": len(content),
-                                      "sha256": sha, "chunk_size": 4096}, user="u-alice")
+                                      "sha256": sha, "chunk_size": 4096})
     assert st in (200, 201), "initiate %s %s" % (st, out)
     fid = (out.get("file_id") or out.get("id")) if isinstance(out, dict) else None
     assert fid, "缺 file_id: %s" % out
@@ -215,7 +243,8 @@ def journey_files():
         conn = http.client.HTTPSConnection("127.0.0.1", PORTS["http"], context=ctx, timeout=8)
         conn.request("PUT", "/files/%s/chunks/%d" % (fid, idx),
                      body=content[i:i + 4096],
-                     headers={"X-Imtree-User": "u-alice", "Content-Type": "application/octet-stream"})
+                     headers={"Authorization": "Bearer " + TOKEN,
+                              "Content-Type": "application/octet-stream"})
         r = conn.getresponse()
         body = r.read()
         conn.close()
@@ -305,7 +334,10 @@ def main():
         build()
         start_gateway()
         seed_users()
+        issue_node_cert()
         start_node()
+        global TOKEN
+        TOKEN = admin_login_token()
         run_journey("J1 消息(发/ACK/补拉)", journey_message)
         run_journey("J2 云盘(分片/对账/下载)", journey_files)
         run_journey("J3 服务(隧道/WebDAV 穿云)", journey_service)
@@ -316,7 +348,14 @@ def main():
             except OSError:
                 pass
         time.sleep(0.5)
-        shutil.rmtree(BASE, ignore_errors=True)
+        if any(res != "PASS" for _, res, _ in RESULTS):
+            log("失败现场保留: " + BASE)
+            try:
+                log("gw.log 尾: " + open(os.path.join(BASE, "gw.log")).read()[-400:])
+            except OSError:
+                pass
+        else:
+            shutil.rmtree(BASE, ignore_errors=True)
 
     print()
     failed = 0

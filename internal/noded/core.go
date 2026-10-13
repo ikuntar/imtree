@@ -35,6 +35,13 @@ type NodeCore struct {
 	LANAddr   string            // 节点局域网地址 IP:port(可空;非空则 SVC_REG 通告 lan 子键并 DirectHint=lan)
 	Logger    *slog.Logger      // nil = slog.Default()
 
+	// 安全红线三:节点隧道 mTLS 客户端证书(本 CA 签的 EKU ClientAuth 叶)。
+	// 两者都提供时 tlsDial 装载证书链;任一为空则仅服务端校验(兼容旧部署形态,
+	// 此时云端节点口若已开 RequireAndVerifyClientCert 会在握手期拒连——申报:
+	// 升级顺序=先给节点发证再开网关强校验)。
+	ClientCertPath string // 客户端叶证书 PEM 路径(可空)
+	ClientKeyPath  string // 客户端叶私钥 PKCS8 PEM 路径(可空)
+
 	// testDial 测试钩子:注入自定义拨号(假云端走本地 TCP)。
 	// 生产恒为 nil → 走 tlsDial。**仅供包内测试使用,不参与任何配置。**
 	testDial func(ctx context.Context) (net.Conn, error)

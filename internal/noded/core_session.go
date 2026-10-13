@@ -81,6 +81,8 @@ func (n *NodeCore) sessionOnce(ctx context.Context) error {
 }
 
 // tlsDial 出站 TLS 拨号:RootCAs = 指定根 CA,InsecureSkipVerify 恒为 false。
+// 安全红线三:配置了 ClientCertPath+ClientKeyPath 时装载客户端叶(网关节点口
+// mTLS 双向认证);两者缺一则不装载(旧部署形态兼容,握手成败取决于网关策略)。
 func (n *NodeCore) tlsDial(ctx context.Context) (net.Conn, error) {
 	caPEM, err := os.ReadFile(n.CAPath)
 	if err != nil {
@@ -94,6 +96,14 @@ func (n *NodeCore) tlsDial(ctx context.Context) (net.Conn, error) {
 		RootCAs:    pool, // 仅信自家 CA 链
 		MinVersion: tls.VersionTLS13,
 		// 严禁 InsecureSkipVerify:置 true 即跳过证书链校验,协议红线(DESIGN §3.3)
+	}
+	// 客户端叶(mTLS):成对提供才装载,读取/解析失败即报错(半残配置不静默降级)。
+	if n.ClientCertPath != "" && n.ClientKeyPath != "" {
+		cert, err := tls.LoadX509KeyPair(n.ClientCertPath, n.ClientKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("装载客户端证书失败: %w", err)
+		}
+		cfg.Certificates = []tls.Certificate{cert}
 	}
 	d := &tls.Dialer{NetDialer: &net.Dialer{Timeout: dialTimeout}, Config: cfg}
 	return d.DialContext(ctx, "tcp", n.CloudAddr)
