@@ -2,17 +2,37 @@
 package clid
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"imtree/internal/frame"
 )
+
+// lockedBuf 并发安全输出缓冲:客户端多连接 goroutine 并发写 stdout,测试侧只读。
+type lockedBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
 
 // fakeCloud 假云端:手写帧层回 AUTH_OK/SVC_LIST/ACK,DATA 原样回显。
 type fakeCloud struct {
@@ -22,6 +42,7 @@ type fakeCloud struct {
 	authOK int
 	opened []string
 	closed []string
+	svc    []frame.SvcEntry // SVC_LIST 下发条目;nil=缺省 relay 回显(node:echo)
 }
 
 func newFakeCloud(t *testing.T) *fakeCloud {
@@ -45,6 +66,13 @@ func newFakeCloud(t *testing.T) *fakeCloud {
 }
 
 func (f *fakeCloud) addr() string { return f.ln.Addr().String() }
+
+// setSvc 指定 SVC_LIST 下发条目(须在 Run 前调用;锁保护防数据竞争)。
+func (f *fakeCloud) setSvc(e []frame.SvcEntry) {
+	f.mu.Lock()
+	f.svc = e
+	f.mu.Unlock()
+}
 
 func (f *fakeCloud) serve(conn net.Conn) {
 	defer conn.Close()
@@ -70,9 +98,15 @@ func (f *fakeCloud) serve(conn net.Conn) {
 			_ = frame.WriteFrame(conn, frame.MustJSONFrame(frame.TypeAuthOK, fm.RID, ok))
 		case frame.TypeSvcList:
 			schema := 1
+			f.mu.Lock()
+			svcs := f.svc
+			f.mu.Unlock()
+			if svcs == nil { // 缺省:relay 回显(node:echo),现有用例语义不变
+				svcs = []frame.SvcEntry{{ID: "node:echo", Proto: "tcp", DirectHint: "relay"}}
+			}
 			_ = frame.WriteFrame(conn, frame.MustJSONFrame(frame.TypeSvcList, fm.RID, frame.SvcListPayload{
 				SvcSchema: &schema,
-				Services:  []frame.SvcEntry{{ID: "node:echo", Proto: "tcp", DirectHint: "relay"}},
+				Services:  svcs,
 			}))
 		case frame.TypeStreamOpen:
 			var p frame.StreamOpenPayload
@@ -105,6 +139,11 @@ func (f *fakeCloud) serve(conn net.Conn) {
 
 // newTestClient 组装走假云端的客户端(stdout 丢弃)。
 func newTestClient(fc *fakeCloud, mappings map[string]string) *Client {
+	return newTestClientOut(fc, mappings, io.Discard)
+}
+
+// newTestClientOut 组装客户端并指定 stdout(直传/回落行为可在测试中断言)。
+func newTestClientOut(fc *fakeCloud, mappings map[string]string, out io.Writer) *Client {
 	return &Client{
 		CloudAddr: fc.addr(),
 		CAPath:    "unused", // testDial 直连,不经 TLS
@@ -112,7 +151,7 @@ func newTestClient(fc *fakeCloud, mappings map[string]string) *Client {
 		DeviceID:  "cli-test",
 		Mappings:  mappings,
 		Logger:    nil,
-		stdout:    io.Discard,
+		stdout:    out,
 		testDial: func(ctx context.Context) (net.Conn, error) {
 			d := &net.Dialer{Timeout: 2 * time.Second}
 			return d.DialContext(ctx, "tcp", fc.addr())
@@ -228,4 +267,155 @@ func TestCloseConvergence(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatal("云端未收到 CLOSE")
+}
+
+// ---------------------------------------------------------------- 直传短路用例
+
+// freePort 取一个当前空闲的 TCP 端口(监听后立即关闭;窗口内由后续监听复用)。
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+// lanEchoServer 假 LAN 回显服务(直传对端):逐连接字节级回显。
+func lanEchoServer(t *testing.T) (addr string, stop func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return // 监听关闭=退出
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), func() { _ = ln.Close() }
+}
+
+// waitLocalDial 等映射就绪后拨本地端口(3s 轮询,超时即测试失败)。
+func waitLocalDial(t *testing.T, port int) net.Conn {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(port), 500*time.Millisecond)
+		if err == nil {
+			return conn
+		}
+		lastErr = err
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("本地映射未就绪: %v", lastErr)
+	return nil
+}
+
+// roundTripLocal 本地连接写 payload 并读回同长度,返回回显字节(3s 读超时)。
+func roundTripLocal(t *testing.T, conn net.Conn, payload string) string {
+	t.Helper()
+	if _, err := conn.Write([]byte(payload)); err != nil {
+		t.Fatalf("写本地连接: %v", err)
+	}
+	buf := make([]byte, len(payload))
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatalf("读回显: %v", err)
+	}
+	return string(buf)
+}
+
+// TestDirectShortcut 直传生效:SVC_LIST 按服务通告 lan(指向本地假 LAN 回显服务)
+// → 本地连接与假 LAN 直接对拷,收发一致;假云端不应收到任何 STREAM_OPEN(直传不进云)。
+func TestDirectShortcut(t *testing.T) {
+	fc := newFakeCloud(t)
+	lanAddr, stopLAN := lanEchoServer(t)
+	defer stopLAN()
+	fc.setSvc([]frame.SvcEntry{{
+		ID: "node:echo", Proto: "tcp", DirectHint: "lan",
+		Node: map[string]any{"lan": lanAddr},
+	}})
+
+	port := freePort(t)
+	var buf lockedBuf
+	c := newTestClientOut(fc, map[string]string{"node:echo": strconv.Itoa(port)}, &buf)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = c.Run(ctx) }()
+
+	conn := waitLocalDial(t, port)
+	defer conn.Close()
+	if got := roundTripLocal(t, conn, "direct-ping"); got != "direct-ping" {
+		t.Fatalf("直传回显失真: %q", got)
+	}
+	// 直传不进云:给任何误发 STREAM_OPEN 留到达时间后断言为零
+	time.Sleep(300 * time.Millisecond)
+	fc.mu.Lock()
+	opened := append([]string(nil), fc.opened...)
+	fc.mu.Unlock()
+	if len(opened) != 0 {
+		t.Fatalf("直传不应开云端流,假云端收到 STREAM_OPEN: %v", opened)
+	}
+	if !strings.Contains(buf.String(), "直传 node:echo → "+lanAddr) {
+		t.Fatalf("stdout 应含直传行,实际 %q", buf.String())
+	}
+}
+
+// TestDirectFallbackRelay 回落生效:SVCLan 通告 lan 但地址为死端口 → 探测失败
+// 立即回落 relay,本地连接仍经云端流回显,且假云端收到 STREAM_OPEN(旧路径生效)。
+func TestDirectFallbackRelay(t *testing.T) {
+	fc := newFakeCloud(t)
+	deadPort := freePort(t)
+	port := freePort(t)
+	for port == deadPort { // 防端口复用致探测误连到映射监听自身
+		port = freePort(t)
+	}
+	deadAddr := "127.0.0.1:" + strconv.Itoa(deadPort)
+	fc.setSvc([]frame.SvcEntry{{
+		ID: "node:echo", Proto: "tcp", DirectHint: "lan",
+		Node: map[string]any{"lan": deadAddr},
+	}})
+
+	var buf lockedBuf
+	c := newTestClientOut(fc, map[string]string{"node:echo": strconv.Itoa(port)}, &buf)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = c.Run(ctx) }()
+
+	conn := waitLocalDial(t, port)
+	defer conn.Close()
+	if got := roundTripLocal(t, conn, "relay-ping"); got != "relay-ping" {
+		t.Fatalf("回落 relay 回显失真: %q", got)
+	}
+	// 云端应收到 STREAM_OPEN(回落必然走旧路径)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		fc.mu.Lock()
+		opened := append([]string(nil), fc.opened...)
+		fc.mu.Unlock()
+		if len(opened) >= 1 {
+			if opened[0] != "node:echo" {
+				t.Fatalf("STREAM_OPEN 服务应为 node:echo,实际 %v", opened)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("假云端未收到 STREAM_OPEN(回落失败)")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(buf.String(), "回落 relay node:echo") {
+		t.Fatalf("stdout 应含回落行,实际 %q", buf.String())
+	}
 }

@@ -35,7 +35,7 @@ def log(msg):
 
 def build():
     for name, pkg in (("imtreed", "./cmd/imtreed"), ("imtree-node", "./cmd/imtree-node"),
-                      ("imtree-certgen", "./cmd/imtree-certgen")):
+                      ("imtree-certgen", "./cmd/imtree-certgen"), ("imtree-cli", "./cmd/imtree-cli")):
         out = os.path.join(BASE, name)
         subprocess.run(["go", "build", "-o", out, pkg], cwd=REPO, check=True)
     log("二进制就绪 " + BASE)
@@ -94,6 +94,8 @@ def start_node():
         "IMTREE_NODE_USER": "nodeagent",
         "IMTREE_NODE_PASS": "nodepw",
         "IMTREE_WEBDAV_ROOT": share,
+        "IMTREE_WEBDAV_ADDR": "127.0.0.1:18099",  # 直传用固定口(lan 指向它)
+        "IMTREE_SVC_LAN_MAP": "node:webdav=127.0.0.1:18099",
         "IMTREE_NODE_CERT": os.path.join(BASE, "nodecred.crt"),
         "IMTREE_NODE_KEY": os.path.join(BASE, "nodecred.key"),
     })
@@ -327,6 +329,54 @@ def journey_service():
     c2.close()
 
 
+# ---------------------------------------------------------------- 旅程四
+
+def journey_service_direct():
+    """直传短路:CLI 经 SVC_LIST 拿 lan 提示 → 探测 → 直连本地 WebDAV
+    (字节不进云);断言 CLI 输出含「直传」且读写正常。"""
+    st, out = rest("POST", "/v1/auth/l1", {"user_id": "u-admin", "ttl_secs": 3600})
+    assert st == 200 and isinstance(out, dict) and out.get("code"), "L1 签发失败 %s %s" % (st, out)
+    l1 = out["code"]
+
+    env = os.environ.copy()
+    env.update({
+        "IMTREE_CLOUD_ADDR": "127.0.0.1:%d" % PORTS["frame"],
+        "IMTREE_CA": os.path.join(BASE, "data", "pki", "root_ca.crt"),
+        "IMTREE_L1": l1,
+        "IMTREE_CLI_MAP": "node:webdav=%d" % PORTS["map"],
+        "IMTREE_DEVICE_ID": "j4-cli",
+    })
+    logf = open(os.path.join(BASE, "cli.log"), "w")
+    p = subprocess.Popen([os.path.join(BASE, "imtree-cli")], env=env, stdout=logf, stderr=subprocess.STDOUT)
+    PROCS.append(p)
+    # 等映射口就绪
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", PORTS["map"]), 0.3).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+
+    conn = http.client.HTTPConnection("127.0.0.1", PORTS["map"], timeout=6)
+    conn.request("PUT", "/j4.txt", body=b"direct-hello")
+    r = conn.getresponse()
+    assert r.status in (201, 204), "直传 PUT %s" % r.status
+    conn.close()
+    conn = http.client.HTTPConnection("127.0.0.1", PORTS["map"], timeout=6)
+    conn.request("GET", "/j4.txt")
+    r = conn.getresponse()
+    body = r.read()
+    conn.close()
+    assert r.status == 200 and body == b"direct-hello", "直传 GET %s %r" % (r.status, body)
+    p.send_signal(signal.SIGTERM)
+    time.sleep(0.3)
+    logf.flush()
+    cli_out = open(os.path.join(BASE, "cli.log")).read()
+    assert "直传" in cli_out, "CLI 未走直传路径:\n%s" % cli_out[-300:]
+    assert "node:webdav" in cli_out, "服务表未见 node:webdav:\n%s" % cli_out[-300:]
+
+
 # ---------------------------------------------------------------- 主流程
 
 def main():
@@ -341,6 +391,7 @@ def main():
         run_journey("J1 消息(发/ACK/补拉)", journey_message)
         run_journey("J2 云盘(分片/对账/下载)", journey_files)
         run_journey("J3 服务(隧道/WebDAV 穿云)", journey_service)
+        run_journey("J4 直传短路(LAN 直连不进云)", journey_service_direct)
     finally:
         for p in PROCS:
             try:

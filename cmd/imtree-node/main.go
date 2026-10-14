@@ -63,7 +63,15 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("解析服务映射失败: %w", err)
 	}
-	n.LANAddr = envOr("", "IMTREE_NODE_LAN", "") // 局域网通告(direct_hint 铺垫)
+	n.LANAddr = envOr("", "IMTREE_NODE_LAN", "") // [兼容保留]不再进通告
+	// 直传短路 opt-in(按服务,§6.2):IMTREE_SVC_LAN_MAP=node:webdav=192.168.1.50:8081,
+	// 逗号分隔;仅列明的服务通告 DirectHint=lan(其余恒 relay)。
+	// 安全边界:直传=LAN 信任取舍,见 docs/SECURITY-REVIEW.md。
+	lanMap, err := parseSvcMap(envOr("", "IMTREE_SVC_LAN_MAP", ""))
+	if err != nil {
+		return fmt.Errorf("解析 IMTREE_SVC_LAN_MAP 失败: %w", err)
+	}
+	n.SVCLan = lanMap
 	n.Services = svcs
 
 	// SIGINT/SIGTERM → cancel → Run 收敛退出(桥与会话在 defer 链里关闭)。

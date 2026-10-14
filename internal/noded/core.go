@@ -32,7 +32,8 @@ type NodeCore struct {
 	Username  string            // agent 账号用户名(v1 过渡,见包注)
 	Password  string            // agent 账号口令(v1 过渡,见包注)
 	Services  map[string]string // service_id(形如 "node:webdav")→ 本地 TCP 地址
-	LANAddr   string            // 节点局域网地址 IP:port(可空;非空则 SVC_REG 通告 lan 子键并 DirectHint=lan)
+	LANAddr   string            // 节点局域网地址 IP:port(兼容保留;svcReg 已改按 SVCLan 服务粒度通告,本字段不再进 Node.lan)
+	SVCLan    map[string]string // 直传 opt-in(§6.2):service_id → 局域网可达地址(缺失/空 = 该服务永远 relay)
 	Logger    *slog.Logger      // nil = slog.Default()
 
 	// 安全红线三:节点隧道 mTLS 客户端证书(本 CA 签的 EKU ClientAuth 叶)。

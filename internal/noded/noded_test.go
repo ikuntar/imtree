@@ -314,18 +314,26 @@ func TestReconnectAfterKick(t *testing.T) {
 	}
 }
 
-// TestSvcRegLANAnnouncement:SVC_REG 载荷的局域网通告断言——每条 SvcEntry 的
-// Node 子键 id=NodeID、online=true;LANAddr 非空时附带 lan 且 DirectHint=lan,
-// LANAddr 为空时不含 lan 键且 DirectHint=relay。走 net.Pipe 直调 svcReg。
+// TestSvcRegLANAnnouncement:SVC_REG 载荷的局域网通告按服务粒度断言——每服务
+// Node 子键 id=NodeID、online=true 恒有;SVCLan[service_id] 非空 → 该条带 lan
+// 键且 DirectHint=lan(可每服务不同地址),否则不含 lan 键且 DirectHint=relay;
+// LANAddr 兼容字段置非空也不再进 Node.lan(服务粒度以 SVCLan 为唯一来源)。
+// 走 net.Pipe 直调 svcReg。
 func TestSvcRegLANAnnouncement(t *testing.T) {
 	cases := []struct {
-		name       string
-		lanAddr    string
-		wantHint   string
-		wantLanKey bool
+		name   string
+		svcLan map[string]string // 直传 opt-in 表(缺失服务=relay)
+		want   map[string]string // 每服务期望 lan 地址(""=应无 lan 键且 relay)
 	}{
-		{"有局域网地址", "192.168.1.5:8445", "lan", true},
-		{"空局域网地址", "", "relay", false},
+		{"按服务不同地址",
+			map[string]string{"node:a": "192.168.1.5:8445", "node:b": "192.168.1.5:8446"},
+			map[string]string{"node:a": "192.168.1.5:8445", "node:b": "192.168.1.5:8446"}},
+		{"仅部分服务 opt-in",
+			map[string]string{"node:a": "10.0.0.9:8445"},
+			map[string]string{"node:a": "10.0.0.9:8445", "node:b": ""}},
+		{"SVCLan 缺失全 relay",
+			nil,
+			map[string]string{"node:a": "", "node:b": ""}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -333,7 +341,8 @@ func TestSvcRegLANAnnouncement(t *testing.T) {
 				NodeID:   "n-test",
 				Username: "svc-node", Password: "pw",
 				Services: map[string]string{"node:a": "127.0.0.1:1", "node:b": "127.0.0.1:2"},
-				LANAddr:  tc.lanAddr,
+				SVCLan:   tc.svcLan,
+				LANAddr:  "192.168.9.9:9999", // 兼容字段:不应再直接进 Node.lan
 				Logger:   discardLogger(),
 			}
 			ctrl, peer := net.Pipe()
@@ -382,8 +391,17 @@ func TestSvcRegLANAnnouncement(t *testing.T) {
 				t.Fatalf("应注册 2 条服务,实际 %d", len(res.p.Services))
 			}
 			for _, e := range res.p.Services {
-				if e.DirectHint != tc.wantHint {
-					t.Errorf("%s DirectHint 应为 %q,实际 %q", e.ID, tc.wantHint, e.DirectHint)
+				wantLan, known := tc.want[e.ID]
+				if !known {
+					t.Errorf("出现意外服务 %s", e.ID)
+					continue
+				}
+				wantHint := "relay"
+				if wantLan != "" {
+					wantHint = "lan"
+				}
+				if e.DirectHint != wantHint {
+					t.Errorf("%s DirectHint 应为 %q,实际 %q", e.ID, wantHint, e.DirectHint)
 				}
 				if e.Node == nil {
 					t.Fatalf("%s Node 子键缺失", e.ID)
@@ -395,13 +413,18 @@ func TestSvcRegLANAnnouncement(t *testing.T) {
 					t.Errorf("%s Node.online 应为 true,实际 %v", e.ID, e.Node["online"])
 				}
 				lan, hasLan := e.Node["lan"]
-				if hasLan != tc.wantLanKey {
-					t.Errorf("%s lan 键存在性应为 %v,实际 %v", e.ID, tc.wantLanKey, hasLan)
-				}
-				if tc.wantLanKey && tc.lanAddr != "" {
-					if l, _ := lan.(string); l != tc.lanAddr {
-						t.Errorf("%s Node.lan 应为 %q,实际 %q", e.ID, tc.lanAddr, l)
+				if wantLan == "" {
+					if hasLan {
+						t.Errorf("%s opt-out 不应含 lan 键,实际 %v", e.ID, lan)
 					}
+					continue
+				}
+				if !hasLan {
+					t.Errorf("%s 应含 lan 键", e.ID)
+					continue
+				}
+				if l, _ := lan.(string); l != wantLan {
+					t.Errorf("%s Node.lan 应为 %q,实际 %q", e.ID, wantLan, l)
 				}
 			}
 		})

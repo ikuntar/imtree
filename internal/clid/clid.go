@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"sync"
 	"time"
 )
 
@@ -48,6 +49,11 @@ type Client struct {
 	priv     ed25519.PrivateKey
 	testDial func(ctx context.Context) (net.Conn, error) // 仅供包内测试(假云端裸 TCP)
 	stdout   io.Writer                                   // 人读输出,默认 os.Stdout
+
+	// 直传候选表(§6.2):service_id → 局域网可达地址;svcList 按 SVC_LIST 整表刷新,
+	// 仅 DirectHint=lan 且 lan 非空入表。directMu 保护(serveMappings 各连接 goroutine 并发读写)。
+	directMu  sync.Mutex
+	directLAN map[string]string
 }
 
 // logger 返回配置日志器,nil 兜底 slog.Default。
