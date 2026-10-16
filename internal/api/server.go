@@ -72,6 +72,11 @@ func (srv *Server) ServeConn(conn Conn) *Session {
 	go sess.writeLoop()
 
 	for {
+		// 每帧前设读 deadline(3×heartbeat_interval,slowloris/半开防护);连接
+		// 不带截止期能力(测试假连接)则跳过,不影响既有行为。
+		if dc, ok := conn.(deadlineConn); ok {
+			_ = dc.SetReadDeadline(time.Now().Add(readTimeout()))
+		}
 		f, err := frame.ReadFrame(conn)
 		if err != nil {
 			if err != io.EOF {
@@ -79,6 +84,7 @@ func (srv *Server) ServeConn(conn Conn) *Session {
 			}
 			return sess // 帧边界干净 EOF=正常关闭
 		}
+		sess.noteInbound() // 入站活动打点(心跳失联判定,见 heartbeat.go)
 		// 单帧分发隔离(三层修复之 c):任一 handler panic 不得杀进程,
 		// 返回 false=该帧触发 panic(panic 分支已调度 ERR_INTERNAL+断开)。
 		if !srv.dispatchSafe(sess, f) {

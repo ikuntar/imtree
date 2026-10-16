@@ -13,6 +13,7 @@ package api
 
 import (
 	"io"
+	"time"
 
 	"imtree/internal/frame"
 )
@@ -69,6 +70,21 @@ type Store interface {
 	// 返回被墓碑化的原 seq;目标行/会话不存在返回 ErrConvNotFound。
 	RevokeTarget(convID string, targetSeq uint64, now int64) (seq uint64, err error)
 
+	// EditMessage 原地更新编辑(§4.3):仅原 sender 可编辑,不产生新 seq、不改
+	// client_msg_id;head JSON 与列同步 edited_at(epoch 毫秒)/edit_count。
+	// found=false=目标消息不存在;found=true 且 author=false=非作者被拒;
+	// editCount 为更新后的编辑计数(仅 author=true 时有意义)。
+	EditMessage(convID, senderID string, targetSeq uint64, body, head string,
+		editedAt int64) (found, author bool, editCount int64, err error)
+
+	// AdvanceReadSeq 推进用户已读水位(§2.3):仅当 seq > 当前值才更新(单调
+	// 不回退);非成员/回退值一律静默 no-op。
+	AdvanceReadSeq(convID, userID string, seq uint64) error
+
+	// LastReadSeq 读用户在某会话的已读水位(未读计数/对端已读,§4.4);
+	// 无成员行返回 0。
+	LastReadSeq(convID, userID string) (uint64, error)
+
 	// ConvExists 会话存在性(ERR_CONV_NOT_FOUND 判定)。
 	ConvExists(convID string) (bool, error)
 
@@ -103,6 +119,15 @@ func (e *sentinelError) Error() string { return e.s }
 // 测试用 net.Pipe 的半端直接满足(只需 Read/Write/Close)。
 type Conn interface {
 	io.ReadWriteCloser
+}
+
+// deadlineConn 可选连接能力:读写截止期限(半开连接防护)。裸 TCP/TLS
+// (net.Conn)天然实现;internal/transport 的 WS 包装(wsConn)补委托实现。
+// 会话层经类型断言使用:假连接不带此能力时读写超时降级为「不设」,不影响
+// 既有行为与既有测试。
+type deadlineConn interface {
+	SetWriteDeadline(t time.Time) error
+	SetReadDeadline(t time.Time) error
 }
 
 // __APPEND_DOC__

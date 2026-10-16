@@ -39,16 +39,18 @@ func openStream(t *testing.T, cli, prov *side, sid, svc string, cliRID uint32) u
 	return f.RID // = 网关分配的 prid
 }
 
-// TestMultiStreamInterleave 同一客户端并发 8 条流(8 个不同 RID/stream_id),
+// TestMultiStreamInterleave 同一客户端并发多条流(不同 RID/stream_id),
 // 每流用自己 RID 发带标签 "S<n>:<seq>" 的 DATA,提供方按收到的 prid 原样
 // RID 回显:断言每条流回显只出现自己的标签、字节序保持(无串流/失真)。
+// 并发闸(PARAMS/E-2A):每用户 in-flight bulk ≤3,超限入 FIFO 队列并延迟 ACK,
+// 故并发数取上限 3(原 TV-05 的 8 条从第 4 条起会被排队、收不到 ACK)。
 func TestMultiStreamInterleave(t *testing.T) {
 	srv := newStreamServer()
 	prov := login(t, srv, 1, "dp")
 	cli := login(t, srv, 2, "dc")
 	svcReg(t, prov, 10, "n1", "node:echo")
 
-	const n = 8 // §9 TV-05:8 流并发
+	const n = 3 // 每用户 in-flight ≤3(PARAMS 并发闸)
 	cliRID := func(i int) uint32 { return 100 + uint32(i) }
 	sid := func(i int) string { return fmt.Sprintf("s%d", i) }
 

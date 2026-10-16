@@ -38,15 +38,17 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 
 // Config 全量配置树;Load() 给出与 PARAMS.md 一致的默认值。
 type Config struct {
-	ListenAddr string   `json:"listen_addr"` // HTTP/WS 监听占位(DESIGN 端口未裁决,P1 默认 :8443)
-	DataDir    string   `json:"data_dir"`    // 数据根目录:imtree.db、blobs/、pki/、thumbs/ 均在其下
-	SchemaDir  string   `json:"schema_dir"`  // DDL 目录(db/schema.sql+schema_fts5.sql)
-	Disk       Disk     `json:"disk"`        // PARAMS Q14 水位
-	Files      Files    `json:"files"`       // PARAMS Q4/Q13/DESIGN §4
-	Tokens     Tokens   `json:"tokens"`      // PARAMS「凭证与 PKI 节」/PROTOCOL §3
-	Messages   Messages `json:"messages"`    // PARAMS Q12
-	PKI        PKI      `json:"pki"`         // PARAMS「凭证与 PKI 节」
-	DB         DB       `json:"db"`          // PARAMS Q8
+	ListenAddr string   `json:"listen_addr"`  // HTTP/WS 监听占位(DESIGN 端口未裁决,P1 默认 :8443)
+	MaxConns   int      `json:"max_conns"`    // 并发连接上限(0=不限;新增 config 字段,需同步 PARAMS.md)
+	PerIPConns int      `json:"per_ip_conns"` // 每远端 IP 连接上限(0=不限;需同步 PARAMS.md)
+	DataDir    string   `json:"data_dir"`     // 数据根目录:imtree.db、blobs/、pki/、thumbs/ 均在其下
+	SchemaDir  string   `json:"schema_dir"`   // DDL 目录(db/schema.sql+schema_fts5.sql)
+	Disk       Disk     `json:"disk"`         // PARAMS Q14 水位
+	Files      Files    `json:"files"`        // PARAMS Q4/Q13/DESIGN §4
+	Tokens     Tokens   `json:"tokens"`       // PARAMS「凭证与 PKI 节」/PROTOCOL §3
+	Messages   Messages `json:"messages"`     // PARAMS Q12
+	PKI        PKI      `json:"pki"`          // PARAMS「凭证与 PKI 节」
+	DB         DB       `json:"db"`           // PARAMS Q8
 	Shutdown   Duration `json:"shutdown_timeout"`
 }
 

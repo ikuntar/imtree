@@ -23,6 +23,7 @@ const (
 	ErrMsgTooLarge         = "ERR_MSG_TOO_LARGE"
 	ErrConvNotFound        = "ERR_CONV_NOT_FOUND"
 	ErrNotMember           = "ERR_NOT_MEMBER"
+	ErrMsgNotFound         = "ERR_MSG_NOT_FOUND"
 	ErrSeqGap              = "ERR_SEQ_GAP"
 	ErrRateLimitedCode     = "ERR_RATE_LIMITED"
 	ErrInternalCode        = "ERR_INTERNAL"
@@ -31,6 +32,11 @@ const (
 	ErrSvcNotFoundCode = "ERR_SVC_NOT_FOUND"
 	ErrSvcConflictCode = "ERR_SVC_CONFLICT"
 	ErrNodeOfflineCode = "ERR_NODE_OFFLINE"
+	// ERR_STREAM_TIMEOUT 心跳失联时对绑定流回 CLOSE(近似 HTTP 408;retryable=false)。
+	ErrStreamTimeoutCode = "ERR_STREAM_TIMEOUT"
+	// ERR_QUEUE_FULL 并发闸拒绝(§7;429,retryable=true):每用户 in-flight bulk
+	// 流 >3 且等待队列满(≥20)、或排队 10min 超时。载荷带 queue_pos(见 ErrPayload)。
+	ErrQueueFullCode = "ERR_QUEUE_FULL"
 )
 
 // 消息体上限(§4.3:body ≤4000 rune、整条 ≤64KB,超限拒收不拆分)。
@@ -45,12 +51,22 @@ const (
 // ERR_NODE_OFFLINE/ERR_HASH_MISMATCH/ERR_FILE_NOT_READY(一次)/ERR_INTERNAL(≤3次)
 // 允许退避重试;限速类与节点离线给 true,其余 false(未列码一律 false)。
 func retryableFor(code string) bool {
-	return code == ErrRateLimitedCode || code == ErrNodeOfflineCode
+	return code == ErrRateLimitedCode || code == ErrNodeOfflineCode || code == ErrQueueFullCode
 }
 
 // errFromCode 统一构造 ERR 帧:rid 回填请求帧 rid;retryable 查码表。
 func errFromCode(code, message string, rid uint32) *frame.Frame {
 	return frame.NewErrFrame(code, message, rid, retryableFor(code), afterMsFor(code))
+}
+
+// errFromCodeQueue 语义同 errFromCode,额外带 queue_pos(ERR_QUEUE_FULL 专用:
+// 回填该用户当前 in-flight 流数/排队位置;字段只增,其余码不设此字段)。
+func errFromCodeQueue(code, message string, rid uint32, queuePos int) *frame.Frame {
+	p := frame.ErrPayload{
+		Code: &code, Message: message, RIDRef: int64(rid),
+		Retryable: retryableFor(code), QueuePos: queuePos,
+	}
+	return frame.MustJSONFrame(frame.TypeErr, rid, p)
 }
 
 // errFromCodeAfter 允许调用方指定退避提示(after_ms,ERR_RATE_LIMITED 用)。

@@ -11,7 +11,10 @@
 package api
 
 import (
+	"errors"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"imtree/internal/frame"
 )
@@ -82,6 +85,23 @@ func (r *Registry) attachDevice(deviceID string, s *Session) *Session {
 	return old
 }
 
+// PARAMS 拍板:发送队列上限——每个 Session 最多 256 帧或 8MiB(先到者),
+// 防单个不读数据的客户端令发送队列无界增长至 OOM;超限=真断连(PROTOCOL
+// 语义「队列满=断连」),客户端据 ERR_QUEUE_FULL 重连补拉。
+const (
+	maxPendingFrames = 256
+	maxPendingBytes  = 8 << 20 // 8MiB
+)
+
+// writeTimeout PARAMS 拍板:每次写帧前的写 deadline(半开连接不再永久阻塞 writer)。
+const writeTimeout = 30 * time.Second
+
+// 队列内部哨兵错误。
+var (
+	errQueueFull     = errors.New("api: 发送队列超限")
+	errSessionClosed = errors.New("api: 会话已关闭")
+)
+
 // ------------------------------------------------------------------ Session
 
 // Session 一条已建立的帧连接:读循环(本包 Serve) + 独立 writer goroutine。
@@ -100,9 +120,15 @@ type Session struct {
 	unknownFrames int
 
 	// 发送队列:pending + wake 自信号;writer goroutine 独占 conn.Write。
-	wmu     sync.Mutex
-	pending []*frame.Frame
-	wake    chan struct{}
+	// pendingBytes/queueFull 支撑发送队列上限(见 maxPendingFrames/maxPendingBytes)。
+	wmu          sync.Mutex
+	pending      []*frame.Frame
+	pendingBytes int
+	queueFull    bool
+	wake         chan struct{}
+
+	// lastInbound 最近一次入站帧时刻(纳秒;心跳失联判定,见 heartbeat.go)。
+	lastInbound atomic.Int64
 
 	closeOnce sync.Once
 	closed    chan struct{}
@@ -126,8 +152,10 @@ func (s *Session) UnknownFrameCount() int { s.mu.RLock(); defer s.mu.RUnlock(); 
 
 func (s *Session) markAuthed(userID, deviceID string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.userID, s.deviceID, s.authed = userID, deviceID, true
+	s.mu.Unlock()
+	s.noteInbound()    // 鉴权帧即入站活动
+	s.startHeartbeat() // 服务端主动心跳(鉴权成功才起,见 heartbeat.go)
 }
 
 func (s *Session) countUnknown() {
@@ -142,22 +170,69 @@ var closeMarker = &frame.Frame{}
 
 // Enqueue 把帧压入会话发送队列(非阻塞;会话已关闭则静默丢弃)。
 // 广播/ACK/ERR 全部走此入口,保证帧边界由 writer goroutine 单点序列化。
+// 队列达上限(256 帧或 8MiB,PARAMS 拍板)即触发超限收尾(见 queueOverflow)。
 func (s *Session) Enqueue(f *frame.Frame) {
-	select {
-	case <-s.closed:
-		return
-	default:
-	}
-	s.wmu.Lock()
-	s.pending = append(s.pending, f)
-	s.wmu.Unlock()
-	select {
-	case s.wake <- struct{}{}:
-	default:
+	if s.tryEnqueue(f) == errQueueFull {
+		s.queueOverflow()
 	}
 }
 
-// writeLoop 消费队列写线上;写失败=对端已断,关会话。
+// tryEnqueue 单次入队尝试:errQueueFull=本次入队将越限(调用方走超限收尾);
+// errSessionClosed=已关闭或超限后,静默丢弃。
+func (s *Session) tryEnqueue(f *frame.Frame) error {
+	select {
+	case <-s.closed:
+		return errSessionClosed
+	default:
+	}
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if s.queueFull {
+		return errSessionClosed
+	}
+	if len(s.pending) >= maxPendingFrames || s.pendingBytes+frameWireSize(f) > maxPendingBytes {
+		s.queueFull = true // 后续 Enqueue 一律静默丢弃,防重复触发收尾
+		return errQueueFull
+	}
+	s.pending = append(s.pending, f)
+	s.pendingBytes += frameWireSize(f)
+	s.wakeUp()
+	return nil
+}
+
+// enqueueForce 绕过 queueFull 闸直接排入(仅超限收尾的 ERR 帧用);放不下回 false。
+func (s *Session) enqueueForce(f *frame.Frame) bool {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if len(s.pending) >= maxPendingFrames || s.pendingBytes+frameWireSize(f) > maxPendingBytes {
+		return false
+	}
+	s.pending = append(s.pending, f)
+	s.pendingBytes += frameWireSize(f)
+	return true
+}
+
+// queueOverflow 队列超限收尾:尽力回一帧 ERR_QUEUE_FULL(rid=0,retryable=true),
+// writer 写出后即断连(PROTOCOL:队列满=断连);若队列已满到放不下该帧,
+// Close 前不再发帧直接关。
+func (s *Session) queueOverflow() {
+	fr := frame.NewErrFrame(ErrQueueFullCode, "发送队列超限(256 帧或 8MiB),连接关闭(§7)", 0, true, 0)
+	if !s.enqueueForce(fr) {
+		s.Close()
+		return
+	}
+	s.wakeUp()
+}
+
+// frameWireSize 帧线上字节估算(4B 长度前缀 + 8B 帧头 + 载荷),队列字节计量用。
+func frameWireSize(f *frame.Frame) int {
+	if f == nil {
+		return 0
+	}
+	return 4 + frame.HeaderSize + len(f.Payload)
+}
+
+// writeLoop 消费队列写线上;写失败/写超时=对端已断,关会话。
 func (s *Session) writeLoop() {
 	for {
 		select {
@@ -171,9 +246,17 @@ func (s *Session) writeLoop() {
 			var f *frame.Frame
 			if len(s.pending) > 0 {
 				f, s.pending = s.pending[0], s.pending[1:]
+				if s.pendingBytes -= frameWireSize(f); s.pendingBytes < 0 {
+					s.pendingBytes = 0
+				}
 			}
+			full := s.queueFull
 			s.wmu.Unlock()
 			if f == nil {
+				if full {
+					s.Close() // 队列超限且已排空(ERR 已写出)→ 真断连
+					return
+				}
 				break
 			}
 			if f == closeMarker {
@@ -185,6 +268,11 @@ func (s *Session) writeLoop() {
 				s.drain()
 				return
 			default:
+			}
+			// 每次写帧前设写 deadline(now+30s,PARAMS 拍板):半开连接不再
+			// 永久阻塞 writer;写超时/失败即 Close。连接不支持截止期则跳过。
+			if dc, ok := s.conn.(deadlineConn); ok {
+				_ = dc.SetWriteDeadline(time.Now().Add(writeTimeout))
 			}
 			if err := frame.WriteFrame(s.conn, f); err != nil {
 				s.Close()
@@ -198,6 +286,7 @@ func (s *Session) writeLoop() {
 func (s *Session) drain() {
 	s.wmu.Lock()
 	s.pending = nil
+	s.pendingBytes = 0
 	s.wmu.Unlock()
 }
 

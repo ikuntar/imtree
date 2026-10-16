@@ -144,11 +144,24 @@ type stubStore struct {
 	seq     map[string]uint64
 	byCmid  map[string]uint64
 	rows    []MsgRow // PullMessages 可配数据
+
+	// 编辑/已读水位桩(§4.3/§2.3 新接口):edits 按 seq 预置目标消息,
+	// readSeq 记 last_read_seq(key=convID+"/"+userID)。
+	edits   map[uint64]*editRec
+	readSeq map[string]uint64
+}
+
+// editRec 编辑目标消息桩:原作者与内容(测试预置)。
+type editRec struct {
+	sender     string
+	body, head string
+	editCount  int64
 }
 
 func newStubStore() *stubStore {
 	return &stubStore{members: map[string][]string{"c1": {"u1", "u2"}},
-		seq: map[string]uint64{}, byCmid: map[string]uint64{}}
+		seq: map[string]uint64{}, byCmid: map[string]uint64{},
+		edits: map[uint64]*editRec{}, readSeq: map[string]uint64{}}
 }
 
 func (s *stubStore) InsertMessage(convID, senderID, clientMsgID, kind, body, attachments, head string, createdAt int64) (uint64, bool, error) {
@@ -165,6 +178,40 @@ func (s *stubStore) InsertMessage(convID, senderID, clientMsgID, kind, body, att
 
 func (s *stubStore) RevokeTarget(convID string, targetSeq uint64, now int64) (uint64, error) {
 	return targetSeq, nil
+}
+
+// EditMessage 编辑桩(§4.3 语义:found/author 区分,原地改 editRec)。
+func (s *stubStore) EditMessage(convID, senderID string, targetSeq uint64, body, head string, editedAt int64) (bool, bool, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.edits[targetSeq]
+	if !ok {
+		return false, false, 0, nil
+	}
+	if r.sender != senderID {
+		return true, false, 0, nil
+	}
+	r.body, r.head = body, head
+	r.editCount++
+	return true, true, r.editCount, nil
+}
+
+// AdvanceReadSeq 水位推进桩(单调不回退,§2.3)。
+func (s *stubStore) AdvanceReadSeq(convID, userID string, seq uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := convID + "/" + userID
+	if seq > s.readSeq[k] {
+		s.readSeq[k] = seq
+	}
+	return nil
+}
+
+// LastReadSeq 水位读取桩(无成员行/无记录返回 0)。
+func (s *stubStore) LastReadSeq(convID, userID string) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readSeq[convID+"/"+userID], nil
 }
 
 func (s *stubStore) ConvExists(convID string) (bool, error) {

@@ -88,6 +88,28 @@ func (a *StoreAdapter) RevokeTarget(convID string, targetSeq uint64, now int64) 
 	return targetSeq, nil
 }
 
+// EditMessage 编辑=原地更新(store.EditMessage,§4.3);senderID 剥前缀进库
+// (messages.sender_id 存裸 id),found/author/editCount 原样透传。
+func (a *StoreAdapter) EditMessage(convID, senderID string, targetSeq uint64,
+	body, head string, editedAt int64) (bool, bool, int64, error) {
+	return a.DB.EditMessage(context.Background(), convID, stripPrincipal(senderID),
+		int64(targetSeq), body, head, editedAt)
+}
+
+// AdvanceReadSeq 已读水位推进(store.AdvanceReadSeq,§2.3);userID 剥前缀。
+func (a *StoreAdapter) AdvanceReadSeq(convID, userID string, seq uint64) error {
+	return a.DB.AdvanceReadSeq(context.Background(), convID, stripPrincipal(userID), int64(seq))
+}
+
+// LastReadSeq 读已读水位(store.LastReadSeq,§4.4);userID 剥前缀,无成员行=0。
+func (a *StoreAdapter) LastReadSeq(convID, userID string) (uint64, error) {
+	seq, err := a.DB.LastReadSeq(context.Background(), convID, stripPrincipal(userID))
+	if err != nil {
+		return 0, err
+	}
+	return uint64(seq), nil
+}
+
 // ConvExists conversations 表存在性判定(ERR_CONV_NOT_FOUND)。
 func (a *StoreAdapter) ConvExists(convID string) (bool, error) {
 	var one int

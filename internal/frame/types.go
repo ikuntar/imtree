@@ -108,6 +108,9 @@ type ErrPayload struct {
 	RIDRef    int64   `json:"rid_ref,omitempty"` // 回填出错请求的 rid
 	Retryable bool    `json:"retryable"`         // 未列码一律 false(§7)
 	AfterMs   int64   `json:"after_ms,omitempty"`
+	// QueuePos 并发闸排队位置(字段只增;仅 ERR_QUEUE_FULL 有意义)=当前排队
+	// 位置或该用户 in-flight 流数(PARAMS 并发闸:队列满即拒并回队列位置)。
+	QueuePos int `json:"queue_pos,omitempty"`
 }
 
 // Validate ERR 帧必填校验(§2.3:code 标 * 必填;retryable 未列码默认 false)。
@@ -128,12 +131,12 @@ func NewErrFrame(code, message string, rid uint32, retryable bool, afterMs int64
 // 投递方向服务端补 seq/sender_id。
 type MsgPayload struct {
 	ConvID      *string        `json:"conv_id"`       // *
-	ClientMsgID *string        `json:"client_msg_id"` // * UUID 幂等键(§4.2)
+	ClientMsgID *string        `json:"client_msg_id"` // * UUID 幂等键(§4.2);kind=edit 时可省略
 	Kind        *string        `json:"kind"`          // * text|image|file|audio|video|edit|revoke
 	Body        string         `json:"body,omitempty"`
 	Head        map[string]any `json:"head,omitempty"` // attachments/reply/mentions 预留键
 	TsClient    int64          `json:"ts_client,omitempty"`
-	Seq         *uint64        `json:"seq,omitempty"`       // 仅 S→C;客户端发送必须省略
+	Seq         *uint64        `json:"seq,omitempty"`       // 仅 S→C;客户端发送必须省略(kind=edit 例外=编辑目标 seq)
 	SenderID    string         `json:"sender_id,omitempty"` // 仅 S→C 投递
 	// PULL_RESP 墓碑形态专用(§4.3):{"kind":"revoke","seq":N,"tombstone":true}
 	Tombstone bool `json:"tombstone,omitempty"`
@@ -145,18 +148,24 @@ var msgKinds = map[string]bool{
 	"video": true, "edit": true, "revoke": true,
 }
 
-// Validate 发送方向必填校验(conv_id/client_msg_id/kind);seq 由服务端分配,
-// 解码客户端帧时忽略携带的 seq(防御:不信任客户端序号)。
-// 三层修复之(a):补全标 * 必填指针字段非 nil 且非空,缺 client_msg_id 的
-// 帧此前可绕过校验直达 handler,解引用 *p.ClientMsgID 直接 nil panic。
+// Validate 发送方向必填校验(§2.3/§4.3):
+//   - 通用:conv_id/kind 必填且 kind 在词表内;
+//   - kind=="edit"(原地 update):client_msg_id 可省略、seq 必填(=编辑目标消息 seq);
+//   - 其他 kind:client_msg_id 必填、seq 必须省略(服务端分配,不信任客户端序号)。
+//
+// 三层修复之(a):标 * 必填指针须非 nil 且非空,缺 client_msg_id 的帧此前可绕过
+// 校验直达 handler,解引用 *p.ClientMsgID 直接 nil panic。
 func (p *MsgPayload) Validate() error {
 	if err := requireField("MSG", "conv_id", p.ConvID != nil && *p.ConvID != ""); err != nil {
 		return err
 	}
-	if err := requireField("MSG", "client_msg_id", p.ClientMsgID != nil && *p.ClientMsgID != ""); err != nil {
+	if err := requireField("MSG", "kind", p.Kind != nil && msgKinds[*p.Kind]); err != nil {
 		return err
 	}
-	if err := requireField("MSG", "kind", p.Kind != nil && msgKinds[*p.Kind]); err != nil {
+	if *p.Kind == "edit" {
+		return requireField("MSG", "seq", p.Seq != nil)
+	}
+	if err := requireField("MSG", "client_msg_id", p.ClientMsgID != nil && *p.ClientMsgID != ""); err != nil {
 		return err
 	}
 	if p.Seq != nil {
@@ -173,7 +182,7 @@ type MsgAckPayload struct {
 	Seq         *uint64 `json:"seq"`           // *
 	ConvID      *string `json:"conv_id"`       // *
 	Status      *string `json:"status"`        // * ok|duplicate
-	MsgTs       *int64  `json:"msg_ts"`        // * 服务端落库时间(unix 秒)
+	MsgTs       *int64  `json:"msg_ts"`        // * 服务端落库/编辑时刻(epoch 毫秒)
 }
 
 // Validate MSG_ACK 全字段必填校验(§2.3 五个字段均标 *;client_msg_id 为
@@ -212,12 +221,14 @@ func (p *PullPayload) Validate() error {
 }
 
 // PullRespPayload S→C 补拉区间(§4.4;messages 按 seq 升序,含墓碑形态)。
+// LastReadSeq 为当前用户在该会话的已读水位(§2.3/§4.4,只增不删,兼容旧客户端)。
 type PullRespPayload struct {
-	ConvID   *string      `json:"conv_id"`
-	SinceSeq *uint64      `json:"since_seq"`
-	Messages []MsgPayload `json:"messages"`
-	MaxSeq   *uint64      `json:"max_seq"`
-	HasMore  *bool        `json:"has_more"`
+	ConvID      *string      `json:"conv_id"`
+	SinceSeq    *uint64      `json:"since_seq"`
+	Messages    []MsgPayload `json:"messages"`
+	MaxSeq      *uint64      `json:"max_seq"`
+	HasMore     *bool        `json:"has_more"`
+	LastReadSeq *uint64      `json:"last_read_seq,omitempty"`
 }
 
 // ------------------------------------------------------------------ NOTE(0x20)

@@ -27,6 +27,9 @@ type WSServer struct {
 	// 横切接线(接线③,nil=不启用):/ws 入口 Allow(KindConn, 远端 IP)。
 	limiter *ratelimit.Limiter
 
+	// csl 并发连接上限(MaxConns/PerIPConns;nil=不限)。
+	csl *connLimiter
+
 	mu     sync.Mutex
 	conns  map[*websocket.Conn]struct{}
 	wg     sync.WaitGroup
@@ -35,6 +38,10 @@ type WSServer struct {
 
 // SetLimiter 注入连接限速器(nil=不启用)。仅启动装配期调用。
 func (w *WSServer) SetLimiter(l *ratelimit.Limiter) { w.limiter = l }
+
+// SetConnLimits 设置并发连接上限(全局 max / 每远端 IP perIP;0=不限)。
+// 仅启动装配期调用(值来自 config.MaxConns/PerIPConns)。
+func (w *WSServer) SetConnLimits(max, perIP int) { w.csl = newConnLimiter(max, perIP) }
 
 // NewWSServer 建 WS 绑定;P1 开发态 CheckOrigin 全放(浏览器调试友好),
 // TODO(P2):按部署形态收紧 Origin 白名单,防跨站 WS 劫持。
@@ -57,18 +64,24 @@ func (w *WSServer) Handler() http.HandlerFunc {
 			http.Error(rw, "shutting down", http.StatusServiceUnavailable)
 			return
 		}
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
 		// 限速闸(接线③):升级前 Allow(KindConn, 远端 IP);拒绝=不发帧直接拒,
 		// 回 429(尚未 hijack,HTTP 层拒绝最接近 TCP 侧"关连接不发帧"语义)。
 		if w.limiter != nil {
-			host, _, err := net.SplitHostPort(r.RemoteAddr)
-			if err != nil {
-				host = r.RemoteAddr
-			}
 			if ok, _ := w.limiter.Allow(ratelimit.KindConn, host); !ok {
 				http.Error(rw, "too many connections", http.StatusTooManyRequests)
 				return
 			}
 		}
+		// 并发连接上限(MaxConns/PerIPConns):超限拒绝升级。
+		if !w.csl.acquire(host) {
+			http.Error(rw, "too many connections", http.StatusServiceUnavailable)
+			return
+		}
+		defer w.csl.release(host)
 		ws, err := w.upgrader.Upgrade(rw, r, nil)
 		if err != nil {
 			return // Upgrade 已写错误响应

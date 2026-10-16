@@ -19,11 +19,33 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"time"
 
 	"imtree/internal/bwlimit"
 	"imtree/internal/frame"
 	"imtree/internal/services"
 )
+
+// PARAMS 并发闸拍板值(流经平面):每用户 in-flight bulk 流上限、每用户等待
+// 队列上限、排队超时。超上限入 FIFO 队列(延迟 ACK),队列满即刻回
+// ERR_QUEUE_FULL(带 queue_pos);排队超时出队回 ERR_QUEUE_FULL(retryable)。
+const (
+	MaxUserInflightStreams = 3                // 每用户 in-flight bulk 流 ≤3
+	MaxUserStreamQueue     = 20               // 每用户等待队列 ≤20
+	streamQueueTimeout     = 10 * time.Minute // 排队超时(超时出队回 ERR_QUEUE_FULL)
+)
+
+// queuedOpen 一条因并发闸满而排队的 STREAM_OPEN(延迟 ACK:入队时**不回**任何帧,
+// 客户端等 ACK 后才发 DATA)。granted 置位即已授槽(超时回调据此放行,幂等);
+// resume 由授槽方调用(绑定+转发提供方+回 ACK),timeout 由排队超时调用(回 ERR)。
+type queuedOpen struct {
+	userID  string
+	client  *Session
+	resume  func()
+	timeout func()
+	timer   *time.Timer
+	granted bool
+}
 
 // SetServices 注入服务注册表(装配期;nil=STREAM/SVC 帧回 ERR_INTERNAL)。
 func (s *Server) SetServices(r *services.Registry) { s.services = r }
@@ -82,6 +104,11 @@ type streamRouter struct {
 	// registered 记录每会话成功注册过的 nodeID(断连清理时据以 Unregister;
 	// 惰性初始化,兼容直接构造 streamRouter{} 的路径)。
 	registered map[*Session][]string
+	// 并发闸(PARAMS 拍板):每用户 in-flight bulk 流计数 + FIFO 等待队列。
+	// 独立 capMu(与 r.mu 分开,避免与绑定路径锁序交叉);惰性初始化。
+	capMu    sync.Mutex
+	inflight map[string]int
+	queues   map[string][]*queuedOpen
 }
 
 // NewStreamRouter 建空路由表(导出:装配在 cmd 层)。
@@ -93,6 +120,8 @@ func NewStreamRouter() *streamRouter {
 		byProvRID:  map[ridKey]*streamBinding{},
 		pridSeq:    map[*Session]uint32{},
 		registered: map[*Session][]string{},
+		inflight:   map[string]int{},
+		queues:     map[string][]*queuedOpen{},
 	}
 }
 
@@ -137,6 +166,124 @@ func (r *streamRouter) nextProvRID(ps *Session) uint32 {
 	return r.pridSeq[ps]
 }
 
+// ---------------------------------------------------------------- 并发闸
+
+// acquireOrEnqueue 每用户并发闸决策:in-flight < MaxUserInflightStreams → 立即
+// 授槽(ok=true,计数 +1,调用方随后跑 resume);否则入 FIFO 队列(ok=false,
+// pos>0 为队位 1-based);队列已满(≥MaxUserStreamQueue)返回 ok=false,pos=0
+// (调用方立即回 ERR_QUEUE_FULL)。resume/timeout 在 capMu 之外执行,绝不嵌套。
+func (r *streamRouter) acquireOrEnqueue(userID string, client *Session, resume, timeout func()) (ok bool, pos int) {
+	r.capMu.Lock()
+	defer r.capMu.Unlock()
+	if r.inflight == nil {
+		r.inflight = map[string]int{}
+	}
+	if r.queues == nil {
+		r.queues = map[string][]*queuedOpen{}
+	}
+	if r.inflight[userID] < MaxUserInflightStreams {
+		r.inflight[userID]++
+		return true, 0
+	}
+	if len(r.queues[userID]) >= MaxUserStreamQueue {
+		return false, 0 // 队列满:由调用方回 ERR_QUEUE_FULL(queue_pos=在飞数)
+	}
+	qo := &queuedOpen{userID: userID, client: client, resume: resume, timeout: timeout}
+	qo.timer = time.AfterFunc(streamQueueTimeout, func() { r.expireQueued(qo) })
+	r.queues[userID] = append(r.queues[userID], qo)
+	return false, len(r.queues[userID]) // 队位(1-based)
+}
+
+// releaseSlot 释放一个 in-flight 槽位:计数递减后,若该用户有排队者则弹出队首
+// 授予槽位(计数不变,先递减再递增)并在 capMu 外跑其 resume(绑定+转发+ACK)。
+// 由解绑(handleStreamClose)与会话拆除(UnbindSession)路径调用;幂等(下限 0)。
+func (r *streamRouter) releaseSlot(userID string) {
+	if userID == "" {
+		return
+	}
+	r.capMu.Lock()
+	if r.inflight[userID] > 0 {
+		r.inflight[userID]--
+	}
+	var next *queuedOpen
+	if q := r.queues[userID]; len(q) > 0 {
+		next, r.queues[userID] = q[0], q[1:]
+		if len(r.queues[userID]) == 0 {
+			delete(r.queues, userID)
+		}
+		next.granted = true
+		if next.timer != nil {
+			next.timer.Stop()
+		}
+		r.inflight[userID]++ // 队首占回刚释放的槽
+	}
+	r.capMu.Unlock()
+	if next != nil && next.resume != nil {
+		next.resume()
+	}
+}
+
+// expireQueued 排队超时回调:仍未被授予槽位 → 出队并回 ERR_QUEUE_FULL(retryable);
+// 已授槽(granted)则忽略(竞态下 releaseSlot 已接管)。
+func (r *streamRouter) expireQueued(qo *queuedOpen) {
+	r.capMu.Lock()
+	if qo.granted {
+		r.capMu.Unlock()
+		return
+	}
+	q := r.queues[qo.userID]
+	for i, x := range q {
+		if x == qo {
+			q = append(q[:i], q[i+1:]...)
+			break
+		}
+	}
+	if len(q) == 0 {
+		delete(r.queues, qo.userID)
+	} else {
+		r.queues[qo.userID] = q
+	}
+	r.capMu.Unlock()
+	if qo.timeout != nil {
+		qo.timeout()
+	}
+}
+
+// dropQueuedForSession 会话拆除:移除该会话的全部排队 STREAM_OPEN(停其超时定时器;
+// 排队者未持 in-flight 槽,故不动计数)。须在 UnbindSession 释放槽之前调用,避免把
+// 队首授予已死会话。
+func (r *streamRouter) dropQueuedForSession(sess *Session) {
+	if sess == nil {
+		return
+	}
+	r.capMu.Lock()
+	defer r.capMu.Unlock()
+	for uid, q := range r.queues {
+		kept := q[:0]
+		for _, x := range q {
+			if x.client == sess {
+				if x.timer != nil {
+					x.timer.Stop()
+				}
+				continue
+			}
+			kept = append(kept, x)
+		}
+		if len(kept) == 0 {
+			delete(r.queues, uid)
+		} else {
+			r.queues[uid] = kept
+		}
+	}
+}
+
+// inflightOf 某用户当前 in-flight 流数(观测:ERR_QUEUE_FULL 载荷 queue_pos 用)。
+func (r *streamRouter) inflightOf(userID string) int {
+	r.capMu.Lock()
+	defer r.capMu.Unlock()
+	return r.inflight[userID]
+}
+
 func (r *streamRouter) bind(b *streamBinding) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -152,10 +299,22 @@ func (r *streamRouter) bind(b *streamBinding) {
 	}
 }
 
+// unbind 摘除单条绑定并释放其占用的每用户并发槽(顺带把槽授予队首排队者)。
+// 槽释放须在 r.mu 之外执行(授予路径会回调 bind 重新取 r.mu)。
 func (r *streamRouter) unbind(streamID string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.unbindLocked(streamID)
+	b, ok := r.byStream[streamID]
+	var uid string
+	if ok {
+		if b.client != nil {
+			uid = b.client.UserID()
+		}
+		r.unbindLocked(streamID)
+	}
+	r.mu.Unlock()
+	if ok {
+		r.releaseSlot(uid)
+	}
 }
 
 // unbindLocked 摘除单条绑定(调用方须持 r.mu)。仅在映射仍指向本绑定时清理,
@@ -222,7 +381,7 @@ func (r *streamRouter) UnbindSession(sess *Session) {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	var released []string // 本会话摘除的发起端流的 userID(槽释放须在 r.mu 外)
 	for id, b := range r.byStream {
 		if !r.owns(b, sess) {
 			continue
@@ -234,6 +393,9 @@ func (r *streamRouter) UnbindSession(sess *Session) {
 			}
 		} else if b.client != nil {
 			b.client.Enqueue(offlineCloseFrame(id)) // 本会话是提供方 → 通知发起端
+		}
+		if b.client != nil {
+			released = append(released, b.client.UserID())
 		}
 		r.unbindLocked(id)
 	}
@@ -252,6 +414,11 @@ func (r *streamRouter) UnbindSession(sess *Session) {
 		delete(r.bySess, sess)
 	}
 	delete(r.pridSeq, sess)
+	r.mu.Unlock()
+	// 槽释放(及其触发的队首授槽 resume)在 r.mu 外执行,避免锁序交叉/重入。
+	for _, uid := range released {
+		r.releaseSlot(uid)
+	}
 }
 
 // noteRegistered 登记某会话成功注册过的 nodeID(断连清理时据以 Unregister)。
@@ -423,6 +590,36 @@ func (srv *Server) handleStreamOpen(sess *Session, f *frame.Frame) {
 		}
 		srv.streams.unbind(*p.StreamID) // 同会话幂等:拆旧绑定后重绑
 	}
+	// 并发闸(PARAMS 拍板):每用户 in-flight bulk 流 ≤3;满则 FIFO 排队(≤20,
+	// **延迟 ACK**——入队时一律不回帧,客户端等 ACK 后才发 DATA;轮到号时由解绑
+	// 路径授予槽并触发 resume);队列满(≥20)立即回 ERR_QUEUE_FULL(queue_pos=在飞数)。
+	uid := sess.UserID()
+	resume := func() { srv.bindStreamOpen(sess, f, p, ent) }
+	timeoutFn := func() {
+		sess.Enqueue(errFromCodeQueue(ErrQueueFullCode,
+			"排队超时(10min)服务端并发已满,请稍后重试", f.RID, srv.streams.inflightOf(uid)))
+	}
+	if granted, pos := srv.streams.acquireOrEnqueue(uid, sess, resume, timeoutFn); granted {
+		resume() // 立即授槽:绑定 + 转发提供方 + ACK
+	} else if pos == 0 {
+		// 队列满:立即拒绝(载荷带 queue_pos=当前在飞数,retryable=true)
+		sess.Enqueue(errFromCodeQueue(ErrQueueFullCode,
+			"服务端并发已满(每用户 in-flight≤3 / 队列≤20),请稍后重试",
+			f.RID, srv.streams.inflightOf(uid)))
+	}
+	// pos>0:已入队等待——延迟 ACK,此处不回任何帧。
+}
+
+// bindStreamOpen 实际绑定一条已获并发槽的 STREAM_OPEN:分配 prid、登记绑定、
+// 把 STREAM_OPEN 转发给提供方(帧头 RID 改写为 prid,载荷不动),最后回 ACK
+// (rid 回填客户端原 RID)。立即授槽与排队授槽共用此路径——排队者的 ACK 因此
+// 被延迟到轮到号时。授槽后提供方若已离线:释放槽并回 ERR_NODE_OFFLINE。
+func (srv *Server) bindStreamOpen(sess *Session, f *frame.Frame, p frame.StreamOpenPayload, ent *services.Entry) {
+	if !ent.Provider.Alive() {
+		sess.Enqueue(errFromCode(ErrNodeOfflineCode, "提供方离线,退避重连(§7)", f.RID))
+		srv.streams.releaseSlot(sess.UserID())
+		return
+	}
 	// 流标签:客户端腿 = STREAM_OPEN 帧头 RID(f.RID);提供方腿 = 网关分配
 	// 的唯一 prid(每提供方会话单调递增,防不同客户端 RID 撞号)。
 	ps, _ := ent.Provider.Ref.(*Session)
@@ -482,6 +679,9 @@ func (srv *Server) cleanupSession(sess *Session) {
 	if sess == nil || srv.streams == nil {
 		return
 	}
+	// 先摘本会话的排队 STREAM_OPEN(否则释放槽时会把队首授予已死会话),
+	// 再解绑其绑定流(顺带释放并发槽并把槽授予其余存活会话的队首)。
+	srv.streams.dropQueuedForSession(sess)
 	srv.streams.UnbindSession(sess)
 	for _, nodeID := range srv.streams.takeRegistered(sess) {
 		if srv.services != nil {

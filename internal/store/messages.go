@@ -5,6 +5,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -214,6 +215,103 @@ func (d *DB) RevokeMessage(ctx context.Context, convID string, targetSeq int64, 
 		}
 		return nil
 	})
+}
+
+// EditMessage 编辑 = 原地 UPDATE(§4.3,Q12「单真相,不用 Matrix 追加式」):
+// 不产生新 seq、不改 client_msg_id;仅原 sender 可编辑。单写队列内先探测目标行
+// (存在性/作者/当前 head/edit_count),再条件 UPDATE(WHERE conv_id+seq+sender_id);
+// RowsAffected==0 由前置探测区分「不存在(found=false)」/「非作者(author=false)」。
+// head JSON 同步 edited_at(epoch 毫秒)/edit_count,editedAt 同写列(§4.3)。
+func (d *DB) EditMessage(ctx context.Context, convID, senderID string, targetSeq int64,
+	body, head string, editedAt int64) (found, author bool, editCount int64, err error) {
+
+	err = d.InTx(ctx, func(tx *sql.Tx) error {
+		var curSender sql.NullString
+		var curCount int64
+		var curHead sql.NullString
+		e := tx.QueryRow(`SELECT sender_id, edit_count, head FROM messages WHERE conv_id=? AND seq=?`,
+			convID, targetSeq).Scan(&curSender, &curCount, &curHead)
+		if errors.Is(e, sql.ErrNoRows) {
+			return nil // found=false:目标行不存在 → 上层回 ERR_MSG_NOT_FOUND
+		}
+		if e != nil {
+			return fmt.Errorf("store: 编辑探测(seq=%d): %w", targetSeq, e)
+		}
+		found = true
+		if !curSender.Valid || curSender.String != senderID {
+			return nil // author=false:非作者(含系统消息 sender_id IS NULL)→ ERR_SCOPE_DENIED
+		}
+		editCount = curCount + 1
+		base := head
+		if base == "" {
+			base = curHead.String // 客户端未改 head:保留原值,仅叠加编辑元数据
+		}
+		merged := mergeHeadEditMeta(base, editedAt, editCount)
+		res, e := tx.Exec(
+			`UPDATE messages SET body=?, head=?, edited_at=?, edit_count=?
+			 WHERE conv_id=? AND seq=? AND sender_id=?`,
+			nullStr(body), nullStr(merged), editedAt, editCount, convID, targetSeq, senderID)
+		if e != nil {
+			return fmt.Errorf("store: 消息编辑(seq=%d): %w", targetSeq, e)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			found, author = true, false // 防御:条件不匹配则降级为非作者
+		}
+		return nil
+	})
+	if err != nil {
+		return false, false, 0, err
+	}
+	return found, author, editCount, nil
+}
+
+// mergeHeadEditMeta 把编辑元数据(edited_at epoch 毫秒 / edit_count)并入 head JSON;
+// base 非法 JSON 时退化为仅含元数据的对象(存储层不因客户端脏 head 报错)。
+func mergeHeadEditMeta(base string, editedAt, editCount int64) string {
+	m := map[string]any{}
+	if base != "" {
+		_ = json.Unmarshal([]byte(base), &m) // 残缺 head 容错:解析失败则丢弃,只留元数据
+	}
+	if m == nil {
+		m = map[string]any{}
+	}
+	m["edited_at"] = editedAt
+	m["edit_count"] = editCount
+	b, err := json.Marshal(m)
+	if err != nil {
+		return base
+	}
+	return string(b)
+}
+
+// AdvanceReadSeq 推进已读水位(§2.3):条件 UPDATE 仅在新值 > 旧值(WHERE
+// last_read_seq < ?)时生效,单调不回退;非成员/回退值 → affected=0 → 静默 no-op。
+func (d *DB) AdvanceReadSeq(ctx context.Context, convID, userID string, seq int64) error {
+	return d.InTx(ctx, func(tx *sql.Tx) error {
+		if _, e := tx.Exec(
+			`UPDATE conversation_members SET last_read_seq=?
+			 WHERE conv_id=? AND user_id=? AND last_read_seq < ?`,
+			seq, convID, userID, seq); e != nil {
+			return fmt.Errorf("store: 已读水位推进: %w", e)
+		}
+		return nil // affected=0 亦合法:回退/非成员均静默拒绝(单调不回退)
+	})
+}
+
+// LastReadSeq 读用户在某会话的已读水位(未读计数/对端已读,§4.4);
+// 无成员行返回 0(非成员视作未读)。
+func (d *DB) LastReadSeq(ctx context.Context, convID, userID string) (int64, error) {
+	var seq int64
+	e := d.QueryRow(ctx,
+		`SELECT last_read_seq FROM conversation_members WHERE conv_id=? AND user_id=?`,
+		convID, userID).Scan(&seq)
+	if errors.Is(e, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if e != nil {
+		return 0, fmt.Errorf("store: 读已读水位: %w", e)
+	}
+	return seq, nil
 }
 
 // fileIDsFromJSON 从 attachments JSON 数组提取 file_id 列表。

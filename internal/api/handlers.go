@@ -29,10 +29,11 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 		return
 	}
 	// 防御式判空(三层修复之 b):解引用不依赖 Validate 的隐含前置校验;
-	// 任一必填指针为 nil 一律按非法帧断连,杜绝 *p.XXX nil panic。
-	if p.ConvID == nil || p.ClientMsgID == nil || p.Kind == nil {
+	// kind=edit 时 client_msg_id 允许省略(§4.3 编辑不改原 client_msg_id),
+	// 其余 kind 仍必须非 nil,杜绝 *p.XXX nil panic。
+	if p.ConvID == nil || p.Kind == nil || (p.ClientMsgID == nil && *p.Kind != "edit") {
 		sess.closeAfter(errFromCode(ErrBadFrameCode,
-			"MSG 缺必填指针字段(conv_id/client_msg_id/kind)", f.RID))
+			"MSG 缺必填指针字段(conv_id/kind;非 edit 需 client_msg_id)", f.RID))
 		return
 	}
 	if utf8.RuneCountInString(p.Body) > MaxBodyRunes || len(f.Payload) > MaxMsgBytes {
@@ -41,6 +42,11 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 		return
 	}
 	conv, uid := *p.ConvID, sess.UserID()
+	// kind=edit:原地 update 专路径(不产生新 seq,§4.3)
+	if *p.Kind == "edit" {
+		srv.handleEdit(sess, f, &p, conv, uid)
+		return
+	}
 	cmid := *p.ClientMsgID
 	if *p.Kind == "revoke" {
 		srv.handleRevoke(sess, f, &p, conv, uid)
@@ -80,6 +86,63 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 		Head: p.Head, Seq: &seq, SenderID: sender,
 	})
 	srv.deliver(conv, msg, sess)
+}
+
+// handleEdit 编辑 = 原地 update(§4.3):不产生新 seq、不改原消息 client_msg_id;
+// 仅原 sender 可编辑;列与 head JSON 同步 edited_at(epoch 毫秒)/edit_count;
+// 成功后回 MSG_ACK(seq=目标 seq),并向会话其他在线成员重投 kind=edit 的 MSG。
+func (srv *Server) handleEdit(sess *Session, f *frame.Frame, p *frame.MsgPayload, conv, uid string) {
+	// 防御式判空:p.Seq=编辑目标(Validate 已保证 edit 帧 seq 必填)。
+	if p.Seq == nil {
+		sess.Enqueue(errFromCode(ErrBadFrameCode, "编辑帧缺 seq(目标消息)", f.RID))
+		return
+	}
+	if !srv.requireMember(sess, f, conv, uid) {
+		return
+	}
+	now := time.Now().UnixMilli() // edited_at/msg_ts = epoch 毫秒(§4.3)
+	headJSON, _ := splitHead(p.Head)
+	found, author, editCount, err := srv.store.EditMessage(conv, uid, *p.Seq, p.Body, headJSON, now)
+	if err != nil {
+		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		return
+	}
+	if !found {
+		sess.Enqueue(errFromCode(ErrMsgNotFound, "编辑目标消息不存在(§7)", f.RID))
+		return
+	}
+	if !author {
+		sess.Enqueue(errFromCode(ErrScopeDenied, "仅原发送者可编辑该消息(§4.3)", f.RID))
+		return
+	}
+	// MSG_ACK 回发送方(§2.3;client_msg_id 帧内无则空串,seq=目标 seq,msg_ts=毫秒)
+	cmid := ""
+	if p.ClientMsgID != nil {
+		cmid = *p.ClientMsgID
+	}
+	status := "ok"
+	convID, seq := conv, *p.Seq
+	sess.Enqueue(frame.MustJSONFrame(frame.TypeMsgAck, f.RID, frame.MsgAckPayload{
+		ClientMsgID: &cmid, Seq: &seq, ConvID: &convID, Status: &status, MsgTs: &now,
+	}))
+	// 重投 MSG(kind=edit,带 seq/新 body/新 head)给会话其他在线成员(§4.3/§4.5)
+	kind := "edit"
+	srv.deliver(conv, frame.MustJSONFrame(frame.TypeMsg, f.RID, frame.MsgPayload{
+		ConvID: &convID, Kind: &kind, Body: p.Body,
+		Head: headWithEditMeta(p.Head, now, editCount), Seq: &seq, SenderID: uid,
+	}), sess)
+}
+
+// headWithEditMeta 复制 head 并叠加编辑元数据(edited_at epoch 毫秒/edit_count),
+// 供编辑重投使用(与 store.mergeHeadEditMeta 落库值一致;不改客户端传入的 map)。
+func headWithEditMeta(head map[string]any, editedAt, editCount int64) map[string]any {
+	out := make(map[string]any, len(head)+2)
+	for k, v := range head {
+		out[k] = v
+	}
+	out["edited_at"] = editedAt
+	out["edit_count"] = editCount
+	return out
 }
 
 // handleRevoke 撤回:MSG(kind=revoke, head.reply=原 seq)→ 原行改写墓碑、
@@ -166,15 +229,24 @@ func (srv *Server) handlePull(sess *Session, f *frame.Frame) {
 		})
 	}
 	hasMore := len(rows) >= limit && len(rows) > 0 && rows[len(rows)-1].Seq < maxSeq
+	// last_read_seq:当前用户在该会话的已读水位(§4.4;字段只增不删,兼容旧客户端)
+	lastRead, err := srv.store.LastReadSeq(conv, uid)
+	if err != nil {
+		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		return
+	}
 	sess.Enqueue(frame.MustJSONFrame(frame.TypePullResp, f.RID, frame.PullRespPayload{
-		ConvID: &conv, SinceSeq: p.SinceSeq, Messages: msgs, MaxSeq: &maxSeq, HasMore: &hasMore,
+		ConvID: &conv, SinceSeq: p.SinceSeq, Messages: msgs, MaxSeq: &maxSeq,
+		HasMore: &hasMore, LastReadSeq: &lastRead,
 	}))
 }
 
 // -------------------------------------------------------------- NOTE(0x20)
 
-// handleNote read/kp 转发给会话其他在线连接(§4.5 尽力而为不持久化)。
-// TODO(store): last_read_seq 用户级游标持久化待 store 适配层补(§4.4)。
+// handleNote 即时通知(§2.3/§4.5):
+//   - type=read:①成员校验 ②推进 last_read_seq(单调不回退,§4.4)③回 ACK
+//     ④向会话其他在线成员转发该 NOTE(S→C,user_id=当前用户;投递失败静默);
+//   - type=kp|typing(二期)与未知 type:仅回 ACK,不报错不转发。
 func (srv *Server) handleNote(sess *Session, f *frame.Frame) {
 	var p frame.NotePayload
 	if err := f.DecodeJSON(&p); err != nil {
@@ -195,7 +267,20 @@ func (srv *Server) handleNote(sess *Session, f *frame.Frame) {
 		return
 	}
 	p.UserID = uid // S→C 转发时必填(§2.3)
-	srv.deliver(conv, frame.MustJSONFrame(frame.TypeNote, f.RID, p), sess)
+	isRead := p.Type != nil && *p.Type == "read"
+	// 已读水位写路径:READ 推进 last_read_seq(§2.3/§4.4);单调不回退由 store 保证
+	if isRead {
+		if err := srv.store.AdvanceReadSeq(conv, uid, p.Seq); err != nil {
+			sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+			return
+		}
+	}
+	// ACK(rid 回填;现成 ackFrame 路径,§2.3)
+	sess.Enqueue(ackFrame(f.RID, nil))
+	// read 转发给会话其他在线成员(§4.5 尽力而为;deliver 静默忽略投递失败)
+	if isRead {
+		srv.deliver(conv, frame.MustJSONFrame(frame.TypeNote, f.RID, p), sess)
+	}
 }
 
 // ------------------------------------------------------------- PING(0xF0)

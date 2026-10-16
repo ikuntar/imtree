@@ -6,6 +6,7 @@ package transport
 
 import (
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -54,3 +55,8 @@ func (c *wsConn) Write(p []byte) (int, error) {
 
 // Close 幂等关闭底层连接(解锁阻塞读)。
 func (c *wsConn) Close() error { return c.ws.Close() }
+
+// SetReadDeadline/SetWriteDeadline 委托底层 gorilla 连接(deadlineConn 能力;
+// api 会话层的读/写超时经此生效,与裸 TCP 同语义)。
+func (c *wsConn) SetReadDeadline(t time.Time) error  { return c.ws.SetReadDeadline(t) }
+func (c *wsConn) SetWriteDeadline(t time.Time) error { return c.ws.SetWriteDeadline(t) }

@@ -25,7 +25,11 @@ const bridgeChunk = 32 * 1024
 const (
 	errSvcNotFound = "ERR_SVC_NOT_FOUND"
 	errInternal    = "ERR_INTERNAL"
+	errQueueFull   = "ERR_QUEUE_FULL" // 每节点中继桥超上限(PARAMS:≤8)
 )
+
+// maxNodeBridges 每节点中继桥上限(PARAMS 拍板:每节点中继流 ≤8)。超限拒绝新桥。
+const maxNodeBridges = 8
 
 // bridge 一条活跃服务流:流标签(prid)+ 本地 TCP 连接 + 停止钩子。
 type bridge struct {
@@ -69,10 +73,15 @@ func (s *session) sendFrame(f *frame.Frame) error {
 }
 
 // addBridge 登记新桥(以 f.RID 即 prid 为流标签;**不覆盖**同会话既有桥),
-// 并更新 stream_id 反查表与『最近打开』指针。
-func (s *session) addBridge(b *bridge) {
+// 并更新 stream_id 反查表与『最近打开』指针。超出每节点中继桥上限(≤8)时
+// 拒绝登记并返回 false(由调用方回 ERR_QUEUE_FULL;桥关闭时由 removeBridge
+// 自动递减,计数即 len(s.bridges))。
+func (s *session) addBridge(b *bridge) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.bridges) >= maxNodeBridges {
+		return false
+	}
 	if s.bridges == nil {
 		s.bridges = make(map[uint32]*bridge)
 	}
@@ -82,6 +91,7 @@ func (s *session) addBridge(b *bridge) {
 	s.bridges[b.prid] = b
 	s.byStream[b.streamID] = b
 	s.last = b
+	return true
 }
 
 // removeBridge 从两张表摘桥,返回它此前是否登记在案(幂等:已摘/被顶替 → false)。
@@ -193,7 +203,12 @@ func (n *NodeCore) handleStreamOpen(s *session, f *frame.Frame) error {
 	}
 	b := &bridge{prid: f.RID, streamID: *p.StreamID, local: local, stop: make(chan struct{})}
 	// 并发多流:以 STREAM_OPEN 帧头 RID 为流标签登记,不覆盖任何既有桥。
-	s.addBridge(b)
+	// 每节点中继桥 ≤8(PARAMS):超限拒新桥,关本地连接并回 ERR_QUEUE_FULL。
+	if !s.addBridge(b) {
+		_ = local.Close()
+		n.sendErr(s, f.RID, errQueueFull, "节点并发中继桥已达上限(8)")
+		return nil
+	}
 	// 本地→云泵:本地读到数据即造 DATA 帧回云(哑管道,不解析)。
 	go n.pumpLocalToCloud(s, b)
 	n.logger().Info("noded: 服务流已桥接", "prid", b.prid, "stream", b.streamID,

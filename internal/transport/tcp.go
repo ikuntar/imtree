@@ -25,6 +25,9 @@ type TCPServer struct {
 	// 横切接线(接线③,nil=不启用):accept 时 Allow(KindConn, 远端 IP)。
 	limiter *ratelimit.Limiter
 
+	// csl 并发连接上限(MaxConns/PerIPConns;nil=不限)。
+	csl *connLimiter
+
 	mu      sync.Mutex
 	ln      net.Listener          // 已 Hold 的监听器(tlsCfg 非 nil 时是 tls.NewListener 包装)
 	conns   map[net.Conn]struct{} // 在活连接集(Shutdown 时逐个 Close 解锁读循环)
@@ -34,6 +37,10 @@ type TCPServer struct {
 
 // SetLimiter 注入连接限速器(nil=不启用)。仅启动装配期调用。
 func (t *TCPServer) SetLimiter(l *ratelimit.Limiter) { t.limiter = l }
+
+// SetConnLimits 设置并发连接上限(全局 max / 每远端 IP perIP;0=不限)。
+// 仅启动装配期调用(值来自 config.MaxConns/PerIPConns)。
+func (t *TCPServer) SetConnLimits(max, perIP int) { t.csl = newConnLimiter(max, perIP) }
 
 // remoteIP 取远端地址的 IP 部分(net.SplitHostPort 容错裸 IPv6)。
 func remoteIP(a net.Addr) string {
@@ -102,14 +109,21 @@ func (t *TCPServer) Serve() error {
 			_ = conn.Close()
 			return nil
 		}
+		ip := remoteIP(conn.RemoteAddr())
 		// 限速闸(接线③):accept 时 Allow(KindConn, 远端 IP);拒绝=立即关连接,
 		// 不发帧(此刻尚未进入协商,任何字节都可能被误当 0x49 流)。
 		if t.limiter != nil {
-			if ok, _ := t.limiter.Allow(ratelimit.KindConn, remoteIP(conn.RemoteAddr())); !ok {
+			if ok, _ := t.limiter.Allow(ratelimit.KindConn, ip); !ok {
 				t.mu.Unlock()
 				_ = conn.Close()
 				continue
 			}
+		}
+		// 并发连接上限(MaxConns/PerIPConns):超限立即关连接,不进会话循环。
+		if !t.csl.acquire(ip) {
+			t.mu.Unlock()
+			_ = conn.Close()
+			continue
 		}
 		t.conns[conn] = struct{}{}
 		t.mu.Unlock()
@@ -117,6 +131,7 @@ func (t *TCPServer) Serve() error {
 		t.accepts.Add(1)
 		go func() {
 			defer t.accepts.Done()
+			defer t.csl.release(ip)
 			t.apiSrv.ServeConn(conn) // ServeConn 保证返回前 Close(conn)
 			t.mu.Lock()
 			delete(t.conns, conn)

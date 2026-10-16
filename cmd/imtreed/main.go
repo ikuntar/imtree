@@ -236,6 +236,7 @@ func run() error {
 	filesH.Register(mux)                   // 云盘数据面(/files,PROTOCOL §5)
 	wsSrv := transport.NewWSServer(apiSrv) // WS 帧通道(/ws,PROTOCOL §2.1)
 	wsSrv.SetLimiter(lim)
+	wsSrv.SetConnLimits(cfg.MaxConns, cfg.PerIPConns) // 并发连接上限(config 拍板)
 	mux.Handle("/ws", wsSrv.Handler())
 	mux.Handle("/v1/", adminapi.NewHandler(authSvc, db)) // 管理/口令 REST(L1/建号/邀请,§8)
 
@@ -260,7 +261,8 @@ func run() error {
 		frameAddr = ":8444"
 	}
 	tcpSrv := transport.NewTCPServer(apiSrv)
-	tcpSrv.SetLimiter(lim) // 连接限速(KindConn,远端 IP)
+	tcpSrv.SetLimiter(lim)                             // 连接限速(KindConn,远端 IP)
+	tcpSrv.SetConnLimits(cfg.MaxConns, cfg.PerIPConns) // 并发连接上限(config 拍板)
 	if err := tcpSrv.Listen(frameAddr, tlsCfg); err != nil {
 		return err
 	}
