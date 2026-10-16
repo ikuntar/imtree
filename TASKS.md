@@ -57,5 +57,6 @@
 - [x] 阶段1 批次1:#1-#7+分片上界+备份0600+config 下界+SVC_LIST 过滤(dcf28bf;2026-10-16 PoC 5 项+全量 21 包测试验证绿)
 - [x] 阶段2 批次2:#8 WebDAV 去 Class 2(OPTIONS 外层作答,LOCK/UNLOCK 403);#9 编辑原地 update;#10 msg_ts 毫秒统一;#11 NOTE(read) 水位写路径;发送队列上限+写超时(ERR_QUEUE_FULL 真断连);心跳/读超时/并发连接上限;并发闸(bulk≤3/队列≤20/中继桥≤8)——2026-10-16 全量测试+4 包 -race 绿,新增 10 回归测试
 - [x] 阶段3 📄断言复现+工程加固:store 关停竞争(sendMu+closed 标志,InTx 提交后回事务结果)、关停 WaitGroup 屏障、GC×complete 竞争(ClaimGCFile 条件抢占)、分片水位门、sha256 回写、sharewebdav 原子写+symlink 拦截+非回环拒(opt-in)、mergeMain 孤儿 tmp+sweep、bwlimit burst 64KB、adminapi 存在性校验、adapters limit clamp、JWT nbf/iss、用户枚举假 argon2、clid EKU 拆分+叶断言+根 pin、根 CA 同机文档化(DESIGN)、deploy 加固、config 未知字段拒——2026-10-16 全量+8 包 -race 绿,16 新回归测试
-- [ ] 阶段4 批次4:D2 top15 测试+PoC 转正式回归+PROTOCOL 对齐(码段/RID/retryable 列/心跳统一/版本协商/未知 enum/并发背压小节)+TV-09 假覆盖修正
+- [x] 阶段4 批次4:D2 top15 测试全落地(auth proof/argon2/并发双花/refresh 重用、files hold/分片边界、store GC 判据矩阵/Checkpoint/IntegrityCheck、api 非成员闸/STREAM_OPEN 授权/队列契约、audit SQL 链篡改检出、pki KeyRing 轮换、frame Validate 全覆盖+Fuzz)+PoC 转正式回归+PROTOCOL 对齐(码段/rid 生命周期/帧边界/重放声明/并发背压/版本协商/未知 enum/心跳唯一化/重连语义/§7 retryable+断连清单/ERR_PROTOCOL_STATE 拆码)——2026-10-16 全量 21 包+8 包 -race 绿
 - [ ] 阶段5 批次3 设计缺口(默认方案见 PLAN.md):群组成员管理、设备撤销/改密、agent_token、服务 grant 客户端接口、缩略图两档、水位 75/85/96 监控、审计轮转接线、WAL checkpoint、UDP 伪连接、大文件分流、节点掉线 CLOSE、附件挂接、下载鉴权=会话成员、邀请核销入口、Q7 绑定默认改回环
+- [ ] 遗留小项(从阶段3顺延):魔法数字收敛进 config(holdDays/uploadGraceS/readyGraceS/gcTickS/备份周期等)并同步 PARAMS;MustJSONFrame 序列化失败 recover 兜底

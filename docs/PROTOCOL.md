@@ -6,7 +6,7 @@
 原则:文档先行,先于实现冻结;一个传输、一个解析器、一次鉴权;网关哑管道(只鉴权+限速+透传,禁止解析内层协议)。
 
 版本化:
-- 每个帧头携带 `ver`(主版本号,当前 =1)。握手(AUTH)携带 `proto_version`;兼容窗口一个版本:服务端同时接受 v1 与下一 minor,破坏性变更升主版本。
+- 每个帧头携带 `ver`(**主**版本号,当前 =1;仅不兼容变更才 +1)。minor 无独立线上表达,经 AUTH.proto_version 单值协商,服务端按主版本分流;兼容窗口 = 本 minor 与下一 minor。**协商失败路径(勘误 2026-10-16)**:主版本不支持→直接关闭连接(不发 ERR——对端可能无法解析本端组帧);transport 首字节 ≠`0x49`→直接关闭连接(关闭即不支持,无错误码);其他协商失败→回 `ERR_VERSION_MISMATCH`(以对端可解析的版本组帧)。
 - 未知**帧类型**→忽略并计数(向前兼容);未知**必填 JSON 字段**→拒帧回 ERR(向后兼容靠字段只增不删不改语义)。
 - `svc_schema`(见 §6)独立于 proto_version,兼容窗单独协商。
 
@@ -43,9 +43,13 @@ offset  size  field     说明
                         应答帧必须回填请求的 rid(应答匹配唯一依据)
 ```
 
-- 载荷二分:
-  - **JSON 帧**(type 0x01-0x3F):载荷 = UTF-8 JSON object,无 BOM,不允许 NaN/Infinity;字段表见各类型小节。字段名 snake_case。
-  - **二进制帧**(type 0x80-0x9F):载荷 = 裸字节流(DATA),网关只转发、不解析(哑管道)。
+- 帧边界由长度前缀唯一确定:解析器必须支持半包/粘包,不得依赖「一次读到即整帧」;`total < 8`(小于帧头)→ `ERR_BAD_FRAME` 断连。WS 消息边界与帧边界**不必**对齐,长度前缀是唯一权威。
+- rid 生命周期:同一会话内 rid 在收到对应应答前必须唯一(禁止复用在途 rid);服务端**不得**用 rid 去重(幂等仅靠 client_msg_id);`rid=0` 保留给「无请求关联」的服务端主动帧(心跳/超时收尾/广播投递)。服务端内部流标签 prid 恒 ≠0,回绕按 2^32 后从 1 重开(实际不可达)。
+- 帧层不提供重放/请求签名保护(明示声明):防重放由 §3(jti 黑名单/一次性核销/设备绑定)、§4.2(client_msg_id 幂等)、§4.3(seq 墓碑)分别承担;四层透传流自带端到端加密与防重放。
+- 并发与背压(v1 现状声明):同一连接内帧按读取顺序串行分发;DATA 路径的限速等待会阻塞同连接后续帧(v1 已知队头阻塞;缓解=bulk 与交互分属不同连接/隧道,消息面本就不走隧道;二期 DATA 迁 yamux 数据流按流分离)。**帧共享不变量(强制)**:同一帧投递多条连接时实现不得原地改写帧头(须复制后改 RID),防跨连接串扰。
+- 载荷二分(按帧类型定;勘误 2026-10-16,消除码段自相矛盾):
+  - **JSON 帧**(0x01-0x3F,以及 0x90/0x91 SVC_* 与 0xF0/0xF1):载荷 = UTF-8 JSON object,无 BOM,不允许 NaN/Infinity;字段表见各类型小节。字段名 snake_case。
+  - **二进制帧**(仅 0x80 DATA;0x81-0x8F 预留二进制):载荷 = 裸字节流,网关只转发、不解析(哑管道)。
 - 时间戳一律:JSON 层用 RFC 3339 UTC 字符串;`seq` 类一律 u64。**例外(拍板 2026-10-16):`msg_ts`/`edited_at` 等数值型时间字段统一为 u64 UTC epoch 毫秒**(int,非字符串),与服务端实现一致。ID 类:conv_id/file_id/service_id/stream_id 为字符串(UUID 或雪花,≤64 字符),rid 是唯一例外(帧头内 u32)。
 
 ### 2.2 帧类型枚举
@@ -70,6 +74,8 @@ offset  size  field     说明
 | 0xF1 | PONG | 双向 | JSON | 心跳应答(回填 PING 的 rid) |
 
 未列 type 值:接收方必须忽略(不报错、不断连),供二期帧(typing/kp_recv/编辑回执)占用低段 0x21-0x2F、0x92-0x9F、0xF2-0xFF。
+
+未知值三档规则(勘误 2026-10-16,对齐实现现状):①未知**帧型**→忽略且不回、计数、不断连(上条);②未知 **enum 值**——MSG.kind 严格白名单,未知即 `ERR_BAD_FRAME` 断连;NOTE.type 未知值→忽略该帧并 ACK(不断连)。二者不一致为 v1 现状,v1.1 统一为「忽略该帧+回 ERR_UNSUPPORTED_VALUE,不断连」;③结构性非法(缺必填字段/类型不符)→拒帧回 ERR,MSG/REVOKE 类报文路径断连。
 
 ### 2.3 各帧字段表
 
@@ -116,7 +122,7 @@ offset  size  field     说明
 **MSG_ACK**(S→C):`{client_msg_id*: string, seq*: u64, conv_id*: string, status*: "ok"|"duplicate", msg_ts*: int}`(重复投递返回原 seq,status=duplicate;`msg_ts` = u64 UTC epoch **毫秒**,拍板 2026-10-16 统一毫秒)。
 
 **PULL**(C→S):`{conv_id*: string, since_seq*: u64, limit: int(默认 200,上限 500)}`。
-**PULL_RESP**(S→C):`{conv_id*: string, since_seq*: u64, messages*: [MSG 载荷数组,按 seq 升序], max_seq*: u64, has_more*: bool}`。
+**PULL_RESP**(S→C):`{conv_id*: string, since_seq*: u64, messages*: [MSG 载荷数组,按 seq 升序], max_seq*: u64, has_more*: bool, last_read_seq: u64(当前用户在该会话的已读水位,§4.4;字段只增,旧客户端可忽略)}`。
 
 **NOTE**(C→S;S→C 为转发):`{conv_id*: string, type*: "read"|"kp"|"typing"(后两二期), seq: u64, user_id: string(S→C 转发时必填)}`。
 
@@ -134,7 +140,7 @@ offset  size  field     说明
 
 **SVC_LIST**(S→C,可由 PULL 型控制帧或 HTTP 拉取;信封冻结):`{svc_schema*: int(=1), services*: [...]}`——完整字段见 §6.3。
 
-**PING**(双向):`{nonce: string(可选)}`;**PONG**:`{nonce: string(回填)}`。连续 3 个 heartbeat_interval 无 PONG 即拆流。
+**PING**(双向):`{nonce: string(可选)}`;**PONG**:`{nonce: string(回填)}`。存活语义唯一化(勘误 2026-10-16,三套合一):**服务端**每 `heartbeat_interval` 主动 PING,客户端必须 PONG(客户端也可 PING,服务端必须 PONG);失联判定 = 连续 3 个周期无 PONG **且**无任何入站帧(`idle = 3 × heartbeat_interval`,以服务端计时);超时动作 = 先对该会话绑定的流逐个回 `CLOSE(ERR_STREAM_TIMEOUT)` 再断连接。PING/PONG 直接入队,不受 bulk 限速与背压影响。yamux 隧道的 KeepAlive/流 deadline 为传输层自保活,与本节语义互不替代。
 
 ## 3. 会话与鉴权(一次鉴权,全连接复用)
 
@@ -162,7 +168,8 @@ offset  size  field     说明
 ### 3.4 会话生命周期
 - 一连接一会话:AUTH 成功后连接进入 authenticated 态;会话断线重连必须重新 AUTH(凭证有效则免密)。
 - 同一 device_id 重复 AUTH:顶号——旧会话收到 `ERR_SESSION_SUPERSEDED` 后被服务端关闭。**顶号仅限同一 device_id;不同 device_id 各持一条活跃连接并同时收投递(DESIGN §3「含发送者自己的其他设备」),多设备读同步各凭 §4.4 的自维护 since_seq**。
-- 空闲超时:authenticated 但持续无帧且 PING 无应答 3 个周期 → 服务端拆连接。
+- 空闲超时:语义并入 §2.3 PING/PONG 唯一公式(3×heartbeat_interval 无入站+无 PONG → 先 CLOSE(ERR_STREAM_TIMEOUT) 后拆连接),本行不再单独定义。
+- 连接断开即该会话的**所有流绑定与服务注册立即失效**:服务端必须释放绑定/注册并向对端补发 `CLOSE(ERR_NODE_OFFLINE/ERR_STREAM_TIMEOUT)`;`node.online` 由隧道存活驱动,离线节点不得 ACK 新流(实现缺口跟踪:节点掉线回 CLOSE 在 TASKS 阶段5)。
 
 ## 4. 消息语义(写死,不给实现留二义;依据 PARAMS Q12)
 
@@ -264,7 +271,7 @@ initiate ──▶ uploading ──(complete+sha256 校验通过)──▶ ready
 
 ## 7. 错误码表(统一 `ERR_*` 命名)
 
-约定:控制面错误以 **ERR 帧**表达(载荷见 §2.3);HTTP 数据面(云盘/WebDAV/控制页)以 HTTP 状态码 + 同结构 JSON body 表达,映射列给出对应关系。`retryable=true` 的码客户端可退避自动重试;**未列 retryable 的码一律默认 false(自动重试=禁止)**。
+约定:控制面错误以 **ERR 帧**表达(载荷见 §2.3);HTTP 数据面(云盘/WebDAV/控制页)以 HTTP 状态码 + 同结构 JSON body 表达,映射列给出对应关系。两列语义(勘误 2026-10-16,与实现 errors.go `retryableFor` 一一对齐):「**retryable(默认)**」=该码的天然可重试性(码表列);ERR 载荷的 `retryable` 字段=服务端对**本次应答**的判定,默认取码表值。「**断连**」=触发后服务端断开本连接(帧边界失同步或状态机不允许续用)。`retryable=true` 的码客户端可退避自动重试;**未列 retryable 的码一律默认 false(自动重试=禁止)**。
 
 | 码 | HTTP 映射 | 触发条件 | 客户端处理 |
 |---|---|---|---|
@@ -274,6 +281,7 @@ initiate ──▶ uploading ──(complete+sha256 校验通过)──▶ ready
 | ERR_DEVICE_MISMATCH | 403 | 绑定凭证在第二台设备提交(cnf 公钥不符) | 提示"凭证已绑定其他设备",回网页重签;**禁止重试** |
 | ERR_SCOPE_DENIED | 403 | 请求动作不在 scope 白名单/词表未知 | 提示权限不足;不重试 |
 | ERR_SESSION_SUPERSEDED | 409 | 同 device_id 顶号 | 关闭旧会话;新会话接管,不自动回抢 |
+| **ERR_PROTOCOL_STATE** | 409 | 状态机冲突(如已认证连接重复 AUTH) | 状态错误,不可重试;调用方纠正协议用法(与 ERR_INTERNAL 区分,勘误 2026-10-16 拆码) |
 | ERR_VERSION_MISMATCH | 426 | proto_version 超出兼容窗 | 提示升级客户端;不重连 |
 | ERR_FRAME_TOO_LARGE | 413 | 帧长 > max_frame_bytes 或 > 16MiB | 拆分为多帧/多请求;消息类过大→拒发并提示(不自动拆分 body) |
 | ERR_BAD_FRAME | 400 | 长度前缀/帧头/JSON 语法非法 | **必须断连接重连**(帧边界已失同步,不可续读) |
@@ -297,6 +305,8 @@ initiate ──▶ uploading ──(complete+sha256 校验通过)──▶ ready
 | ERR_INTERNAL | 500 | 服务端未分类异常 | 退避重试 ≤3 次后上报;不无限重试 |
 
 未列码:客户端必须按 retryable=false 处理并透传 message(向前兼容:未知 ERR_* 不 crash)。
+
+retryable=true(默认)码清单:`ERR_RATE_LIMITED`、`ERR_QUEUE_FULL`、`ERR_NODE_OFFLINE`、`ERR_HASH_MISMATCH`、`ERR_FILE_NOT_READY`(仅一次)、`ERR_INTERNAL`(≤3 次);其余一律 false。断连清单:`ERR_BAD_FRAME`、`ERR_FRAME_TOO_LARGE`、`ERR_VERSION_MISMATCH`、`ERR_QUEUE_FULL`(发送队列超限收尾)、`ERR_STREAM_TIMEOUT`(随 CLOSE 后拆连接)、`ERR_SESSION_SUPERSEDED`(旧会话)。
 
 ## 8. 测试向量(协议一致性;实现期 CI 必跑,全过为验收标准 #1)
 

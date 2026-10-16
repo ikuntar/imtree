@@ -201,14 +201,14 @@ func (srv *Server) dispatchSafe(sess *Session, f *frame.Frame) (ok bool) {
 
 // handleAuth 委托 Authenticator(doc.go:凭证/设备绑定校验在 internal/auth);
 // 本函数只管连接生命周期语义:
-//  1. 重复 AUTH(已鉴权再来一次)→ ERR §7 未列码归 ERR_INTERNAL,不重签会话;
+//  1. 重复 AUTH(已鉴权再来一次)→ ERR_PROTOCOL_STATE(§7 拆码),不重签会话;
 //  2. proto_version/必填缺失 → frame.Validate 的哨兵经 authErrToCode 归码
 //     (ErrVersionMismatch 串含 "proto_version" → ERR_VERSION_MISMATCH);
 //  3. 成功 → markAuthed + Registry.Add + attachDevice 顶号(§3.4:旧会话收
 //     ERR_SESSION_SUPERSEDED 后关闭)→ 回 AUTH_OK(rid 回填)。
 func (srv *Server) handleAuth(sess *Session, f *frame.Frame) {
 	if sess.IsAuthenticated() {
-		sess.Enqueue(errFromCode(ErrInternalCode, "连接已鉴权,禁止重复 AUTH", f.RID))
+		sess.Enqueue(errFromCode(ErrProtocolStateCode, "连接已鉴权,禁止重复 AUTH", f.RID))
 		return
 	}
 	if srv.auth == nil {

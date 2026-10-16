@@ -34,6 +34,8 @@ const (
 	ErrNodeOfflineCode = "ERR_NODE_OFFLINE"
 	// ERR_STREAM_TIMEOUT 心跳失联时对绑定流回 CLOSE(近似 HTTP 408;retryable=false)。
 	ErrStreamTimeoutCode = "ERR_STREAM_TIMEOUT"
+	// ERR_PROTOCOL_STATE 状态机冲突(如重复 AUTH;§7 拆码,与 ERR_INTERNAL 区分)。
+	ErrProtocolStateCode = "ERR_PROTOCOL_STATE"
 	// ERR_QUEUE_FULL 并发闸拒绝(§7;429,retryable=true):每用户 in-flight bulk
 	// 流 >3 且等待队列满(≥20)、或排队 10min 超时。载荷带 queue_pos(见 ErrPayload)。
 	ErrQueueFullCode = "ERR_QUEUE_FULL"
@@ -47,11 +49,15 @@ const (
 	MaxPullLimit     = 500 // §2.3 PULL limit 上限
 )
 
-// retryableFor 码表 retryable 判定:§7 仅 ERR_RATE_LIMITED/ERR_QUEUE_FULL/
-// ERR_NODE_OFFLINE/ERR_HASH_MISMATCH/ERR_FILE_NOT_READY(一次)/ERR_INTERNAL(≤3次)
-// 允许退避重试;限速类与节点离线给 true,其余 false(未列码一律 false)。
+// retryableFor 码表 retryable 判定:与 PROTOCOL §7「retryable=true 码清单」
+// 一一对齐(勘误 2026-10-16):ERR_RATE_LIMITED/ERR_QUEUE_FULL/ERR_NODE_OFFLINE/
+// ERR_INTERNAL(≤3 次,由客户端限次)给 true;其余一律 false(未列码默认 false)。
 func retryableFor(code string) bool {
-	return code == ErrRateLimitedCode || code == ErrNodeOfflineCode || code == ErrQueueFullCode
+	switch code {
+	case ErrRateLimitedCode, ErrNodeOfflineCode, ErrQueueFullCode, ErrInternalCode:
+		return true
+	}
+	return false
 }
 
 // errFromCode 统一构造 ERR 帧:rid 回填请求帧 rid;retryable 查码表。

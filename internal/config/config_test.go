@@ -197,3 +197,64 @@ func TestLoad_PartialOverrideStillWorks(t *testing.T) {
 		t.Errorf("未覆盖字段应保留默认:emergency=%d,期望 96", c.Disk.EmergencyPct)
 	}
 }
+
+// TestConfigValidateLowerBoundsMatrix 审计 D2 #13/#14 表驱动逐条钉死下界:
+// 每个用例只改一个字段(其余取 Default 合法值),Validate 必须拒绝;再把该字段还原
+// 为合法值后必须通过——证明「恰好这一条约束」被触发(下界确实存在,而非旁路误伤)。
+// 覆盖:ListenAddr/DataDir 空、水位非单调、MaxFileSize>HardCap、L1MinTTL>L1MaxTTL、
+// AgentMaxTTL>24h、LeafValidityDays=0 与 >397、BusyTimeoutMs<=0、ReadPoolSize<1、
+// ChunkSizeBytes=0 与负数、UserQuotaBytes=0。
+func TestConfigValidateLowerBoundsMatrix(t *testing.T) {
+	type tc struct {
+		name    string
+		bad     func(*Config) // 只违反一条约束
+		restore func(*Config) // 该字段的合法值(跳过这条约束)
+	}
+	cases := []tc{
+		{"ListenAddr 空", func(c *Config) { c.ListenAddr = "" },
+			func(c *Config) { c.ListenAddr = ":8443" }},
+		{"DataDir 空", func(c *Config) { c.DataDir = "" },
+			func(c *Config) { c.DataDir = "/var/lib/imtree" }},
+		{"水位非严格单调", func(c *Config) { c.Disk.PredictAlertPct = c.Disk.WarnPercent },
+			func(c *Config) { c.Disk.PredictAlertPct = 85 }},
+		{"MaxFileSize>HardCap", func(c *Config) { c.Files.MaxFileSizeBytes = c.Files.HardCapBytes + 1 },
+			func(c *Config) { c.Files.MaxFileSizeBytes = 100 * MiB }},
+		{"L1MinTTL>L1MaxTTL", func(c *Config) { c.Tokens.L1MinTTL = Duration{3 * time.Hour} },
+			func(c *Config) { c.Tokens.L1MinTTL = Duration{15 * time.Minute} }},
+		{"AgentMaxTTL>24h", func(c *Config) { c.Tokens.AgentMaxTTL = Duration{25 * time.Hour} },
+			func(c *Config) { c.Tokens.AgentMaxTTL = Duration{1 * time.Hour} }},
+		{"LeafValidityDays=0", func(c *Config) { c.PKI.LeafValidityDays = 0 },
+			func(c *Config) { c.PKI.LeafValidityDays = 397 }},
+		{"LeafValidityDays>397", func(c *Config) { c.PKI.LeafValidityDays = 398 },
+			func(c *Config) { c.PKI.LeafValidityDays = 397 }},
+		{"BusyTimeoutMs=0", func(c *Config) { c.DB.BusyTimeoutMs = 0 },
+			func(c *Config) { c.DB.BusyTimeoutMs = 5000 }},
+		{"BusyTimeoutMs<0", func(c *Config) { c.DB.BusyTimeoutMs = -1 },
+			func(c *Config) { c.DB.BusyTimeoutMs = 5000 }},
+		{"ReadPoolSize<1", func(c *Config) { c.DB.ReadPoolSize = 0 },
+			func(c *Config) { c.DB.ReadPoolSize = 8 }},
+		{"ReadPoolSize 负数", func(c *Config) { c.DB.ReadPoolSize = -1 },
+			func(c *Config) { c.DB.ReadPoolSize = 8 }},
+		{"ChunkSizeBytes=0", func(c *Config) { c.Files.ChunkSizeBytes = 0 },
+			func(c *Config) { c.Files.ChunkSizeBytes = 8 * MiB }},
+		{"ChunkSizeBytes 负数", func(c *Config) { c.Files.ChunkSizeBytes = -1 },
+			func(c *Config) { c.Files.ChunkSizeBytes = 8 * MiB }},
+		{"UserQuotaBytes=0", func(c *Config) { c.Files.UserQuotaBytes = 0 },
+			func(c *Config) { c.Files.UserQuotaBytes = 2 * GiB }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := Default()
+			tc.bad(bad)
+			if err := bad.Validate(); err == nil {
+				t.Fatalf("%s: 期望 Validate 拒绝(下界缺失),实际通过", tc.name)
+			}
+			ok := Default()
+			tc.bad(ok)
+			tc.restore(ok)
+			if err := ok.Validate(); err != nil {
+				t.Fatalf("%s: 还原该字段后应通过(证明仅此一条约束),实际 %v", tc.name, err)
+			}
+		})
+	}
+}
