@@ -306,3 +306,76 @@ func TestDownloadStateGuards(t *testing.T) {
 		t.Fatalf("deleted 下载:期望 410+ERR_FILE_RECYCLED,实际 %d %s", code, body)
 	}
 }
+
+// TestHoldReleaseRoundTrip ③hold 端点 reason 修复:initiate+上传+complete 得
+// ready 文件后 POST hold 应 200 且 hold_until>now;POST release 应 200 清空。
+// (原实现传 reason="outbox" 不在 store.HoldFile 枚举 manual|expect_message,
+//
+//	HoldFile 恒返错 → hold 端点恒 500。)
+func TestHoldReleaseRoundTrip(t *testing.T) {
+	h, _ := newHandler(t, nil)
+	now := clockOf(t, h)
+	data := []byte("hold me")
+	id := mustInitiate(t, h, "u1", map[string]any{
+		"name": "h.bin", "size": len(data), "sha256": shaHex(data), "chunk_size": 1 << 20,
+	})
+	if code, body := do(t, h, http.MethodPut, "/files/"+id+"/chunks/0", "u1", bytes.NewReader(data)); code != http.StatusOK {
+		t.Fatalf("分片: %d %s", code, body)
+	}
+	if code, body := doJSON(t, h, http.MethodPost, "/files/"+id+"/complete", "u1", nil); code != http.StatusOK {
+		t.Fatalf("complete: %d %s", code, body)
+	}
+	code, body := doJSON(t, h, http.MethodPost, "/files/"+id+"/hold", "u1", nil)
+	if code != http.StatusOK {
+		t.Fatalf("hold 应 200,实际 %d %s", code, body)
+	}
+	hu, ok := decodeJSON(t, body)["hold_until"].(float64)
+	if !ok || int64(hu) <= now.Unix() {
+		t.Fatalf("hold_until 应 > now,实际 %v: %s", decodeJSON(t, body)["hold_until"], body)
+	}
+	if code, body := doJSON(t, h, http.MethodPost, "/files/"+id+"/release", "u1", nil); code != http.StatusOK {
+		t.Fatalf("release 应 200,实际 %d %s", code, body)
+	}
+}
+
+// TestChunkIndexOutOfRange ④分片 idx 上界:chunk_total 由声明 size 与 chunk_size
+// (默认 8MiB)算出,idx>=chunk_total 一律拒(400),不接受任意稀疏 idx。
+func TestChunkIndexOutOfRange(t *testing.T) {
+	h, _ := newHandler(t, nil)
+	size := h.cfg.Files.ChunkSizeBytes + 1 // 2 片,合法 idx∈{0,1}
+	id := mustInitiate(t, h, "u1", map[string]any{
+		"name": "big.bin", "size": size, "sha256": strings.Repeat("a", 64),
+	})
+	for _, suffix := range []string{"/chunks/2", "/chunks/999"} {
+		code, body := do(t, h, http.MethodPut, "/files/"+id+suffix, "u1", bytes.NewReader([]byte("x")))
+		if code != http.StatusBadRequest || errCode(t, body) != ErrBadRequest {
+			t.Fatalf("idx 越界 %s 应 400+ERR_BAD_REQUEST,实际 %d %s", suffix, code, body)
+		}
+	}
+}
+
+// TestChunkOversizeRejected ④分片字节数对账:末片实收字节 > 声明剩余即拒(413),
+// 且超限分片不落盘(file_chunks 无记录),随后合法分片可正常接收。
+func TestChunkOversizeRejected(t *testing.T) {
+	h, db := newHandler(t, nil)
+	data := []byte("tiny") // size=4,单片,声明上界=4
+	id := mustInitiate(t, h, "u1", map[string]any{
+		"name": "small.bin", "size": len(data), "sha256": shaHex(data), "chunk_size": 1 << 20,
+	})
+	oversize := bytes.Repeat([]byte("z"), len(data)+1)
+	code, body := do(t, h, http.MethodPut, "/files/"+id+"/chunks/0", "u1", bytes.NewReader(oversize))
+	if code != http.StatusRequestEntityTooLarge || errCode(t, body) != ErrFileTooLarge {
+		t.Fatalf("超声明分片应 413+ERR_FILE_TOO_LARGE,实际 %d %s", code, body)
+	}
+	var n int
+	if err := db.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM file_chunks WHERE file_id=?`, id).Scan(&n); err != nil {
+		t.Fatalf("查 file_chunks: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("超限分片不应落盘/记账,实际 file_chunks=%d 行", n)
+	}
+	if code, body := do(t, h, http.MethodPut, "/files/"+id+"/chunks/0", "u1", bytes.NewReader(data)); code != http.StatusOK {
+		t.Fatalf("合法分片应 200,实际 %d %s", code, body)
+	}
+}

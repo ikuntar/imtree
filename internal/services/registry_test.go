@@ -54,6 +54,50 @@ func TestConflict(t *testing.T) {
 	}
 }
 
+// TestRegisterHijackRejected 劫持防护:不同 owner 传同一 nodeID(顶替整节点)
+// 或同一服务项(顶替单条)都必须被拒,且原条目仍可 Lookup(旧状态不动)。
+func TestRegisterHijackRejected(t *testing.T) {
+	r := NewRegistry()
+	if err := r.Register("n1", "user:u1", []frame.SvcEntry{ent("node:a")}, Provider{Ref: "p1"}); err != nil {
+		t.Fatal(err)
+	}
+	// ① 异主传同一 nodeID → 拒(否则可整体顶替 alice 的节点服务)
+	if err := r.Register("n1", "user:u2", []frame.SvcEntry{ent("node:a")}, Provider{Ref: "p2"}); err != ErrSvcConflict {
+		t.Fatalf("异主同 nodeID 应 ErrSvcConflict,得到 %v", err)
+	}
+	// ② 异主换 nodeID 但抢同一条目名 → 拒
+	if err := r.Register("n2", "user:u2", []frame.SvcEntry{ent("node:a")}, Provider{Ref: "p2"}); err != ErrSvcConflict {
+		t.Fatalf("异主抢同条目应 ErrSvcConflict,得到 %v", err)
+	}
+	// 原条目未被改动、属主/节点仍为原注册者
+	if e, ok := r.Lookup("node:a"); !ok || e.Owner != "user:u1" || e.NodeID != "n1" {
+		t.Fatalf("劫持后原条目应保留: %+v ok=%v", e, ok)
+	}
+	// 属主自身重登记(同节点同 owner)仍允许覆盖
+	if err := r.Register("n1", "user:u1", []frame.SvcEntry{ent("node:a")}, Provider{Ref: "p1"}); err != nil {
+		t.Fatalf("属主自身重登记不应冲突: %v", err)
+	}
+}
+
+// TestListForFilters 服务发现鉴权:ListFor 只回 canConnect 允许的条目。
+func TestListForFilters(t *testing.T) {
+	r := NewRegistry()
+	_ = r.Register("n1", "user:u1", []frame.SvcEntry{ent("node:a"), ent("node:b")}, Provider{})
+	_ = r.Register("n2", "user:u2", []frame.SvcEntry{ent("node:c")}, Provider{})
+	only := func(wantOwner string) func(*Entry) bool {
+		return func(e *Entry) bool { return e.Owner == wantOwner }
+	}
+	if got := len(r.ListFor(only("user:u1"))); got != 2 {
+		t.Fatalf("u1 应见 2 条,得到 %d", got)
+	}
+	if got := len(r.ListFor(only("user:u2"))); got != 1 {
+		t.Fatalf("u2 应见 1 条,得到 %d", got)
+	}
+	if got := len(r.ListFor(nil)); got != 3 { // nil=不过滤(等价 List)
+		t.Fatalf("nil 判定应见全量 3 条,得到 %d", got)
+	}
+}
+
 func TestConcurrentRegister(t *testing.T) {
 	r := NewRegistry()
 	var wg sync.WaitGroup

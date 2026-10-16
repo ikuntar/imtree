@@ -71,12 +71,19 @@ func kindOf(s string) string {
 func (r *Registry) Register(nodeID, owner string, svcs []frame.SvcEntry, prov Provider) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// 劫持防护①(节点级):该 nodeID 已被注册且属主不同 → 拒绝(否则他人只要
+	// 传同一 node_id 即可整体顶替该节点全部服务)。同属主重注册仍允许覆盖。
+	if existing := r.byNode[nodeID]; len(existing) > 0 && existing[0].Owner != owner {
+		return ErrSvcConflict
+	}
 	for i := range svcs {
-		if old, ok := r.byKey[svcs[i].ID]; ok && old.NodeID != nodeID {
+		// 劫持防护②(条目级):同 id/name 已被**其他节点或属主**持有即拒;
+		// 仅本节点且属主相同才允许覆盖(收紧:nodeID 与 owner 都须一致)。
+		if old, ok := r.byKey[svcs[i].ID]; ok && (old.NodeID != nodeID || old.Owner != owner) {
 			return ErrSvcConflict
 		}
 		if svcs[i].Name != "" {
-			if old, ok := r.byKey[svcs[i].Name]; ok && old.NodeID != nodeID {
+			if old, ok := r.byKey[svcs[i].Name]; ok && (old.NodeID != nodeID || old.Owner != owner) {
 				return ErrSvcConflict
 			}
 		}
@@ -122,32 +129,69 @@ func (r *Registry) Lookup(key string) (*Entry, bool) {
 	return e, ok
 }
 
-// List 返回 SVC_LIST 摘要(§6.3 信封内 services 数组形态,name 升序稳定)。
-// online 为提供方会话实时位(§6.1:节点断线条目保留、online=false)。
-func (r *Registry) List() []frame.SvcEntry {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make([]frame.SvcEntry, 0, len(r.byNode))
+// snapshotLocked 调用方持锁:汇总全部登记条目(仅收集指针,不拷贝载荷)。
+func (r *Registry) snapshotLocked() []*Entry {
+	out := make([]*Entry, 0, len(r.byNode))
 	for _, list := range r.byNode {
-		for _, e := range list {
-			cp := e.SvcEntry
-			online := false
-			if e.Provider.Alive != nil {
-				online = e.Provider.Alive()
-			}
-			node := map[string]any{}
-			for k, v := range e.Node {
-				node[k] = v // 拷贝防别名
-			}
-			node["id"] = e.NodeID
-			node["online"] = online
-			cp.Node = node
-			out = append(out, cp)
-		}
+		out = append(out, list...)
 	}
+	return out
+}
+
+// toSvcEntry 把登记条目转成 SVC_LIST 摘要行(补 node.id/online;node 拷贝防别名)。
+func toSvcEntry(e *Entry) frame.SvcEntry {
+	cp := e.SvcEntry
+	online := false
+	if e.Provider.Alive != nil {
+		online = e.Provider.Alive()
+	}
+	node := map[string]any{}
+	for k, v := range e.Node {
+		node[k] = v // 拷贝防别名
+	}
+	node["id"] = e.NodeID
+	node["online"] = online
+	cp.Node = node
+	return cp
+}
+
+// sortSvcEntries 按 name(缺省 id)升序稳定排序(§6.3)。
+func sortSvcEntries(out []frame.SvcEntry) {
 	sort.Slice(out, func(i, j int) bool {
 		return firstNonEmpty(out[i].Name, out[i].ID) < firstNonEmpty(out[j].Name, out[j].ID)
 	})
+}
+
+// List 返回 SVC_LIST 摘要(§6.3 信封内 services 数组形态,name 升序稳定)。
+// online 为提供方会话实时位(§6.1:节点断线条目保留、online=false)。
+// 注意:此为**全量**列表(不过滤);鉴权过滤请用 ListFor。
+func (r *Registry) List() []frame.SvcEntry {
+	r.mu.RLock()
+	ents := r.snapshotLocked()
+	r.mu.RUnlock()
+	out := make([]frame.SvcEntry, 0, len(ents))
+	for _, e := range ents {
+		out = append(out, toSvcEntry(e))
+	}
+	sortSvcEntries(out)
+	return out
+}
+
+// ListFor 返回经 canConnect 过滤后的 SVC_LIST 摘要(服务发现鉴权:只暴露调用
+// 者可连接的服务,防全量泄露他人服务名/据点)。canConnect 在注册表锁**外**
+// 逐条调用,避免用户判定回调重入本注册表造成死锁;canConnect=nil 等价 List。
+func (r *Registry) ListFor(canConnect func(*Entry) bool) []frame.SvcEntry {
+	r.mu.RLock()
+	ents := r.snapshotLocked()
+	r.mu.RUnlock()
+	out := make([]frame.SvcEntry, 0, len(ents))
+	for _, e := range ents {
+		if canConnect != nil && !canConnect(e) {
+			continue
+		}
+		out = append(out, toSvcEntry(e))
+	}
+	sortSvcEntries(out)
 	return out
 }
 

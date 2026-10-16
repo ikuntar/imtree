@@ -128,6 +128,13 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// 分片大小边界(P2 资源边界修复)。chunk_size_bytes=0 会让 files 分片数计算
+// (size+chunk-1)/chunk 整数除零 panic;上界防单片超 64MiB 撑爆内存/带宽。
+const (
+	MinChunkSizeBytes int64 = 1 * MiB
+	MaxChunkSizeBytes int64 = 64 * MiB
+)
+
 // Validate 拒绝偏离 PARAMS 拍板下界的非法值(水位单调、TTL 正数、L1 窗合法)。
 func (c *Config) Validate() error {
 	if c.ListenAddr == "" || c.DataDir == "" {
@@ -139,8 +146,22 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: 水位阈值必须满足 75<85<90<96 单调(Q14),实际 %d/%d/%d/%d",
 			c.Disk.WarnPercent, c.Disk.PredictAlertPct, c.Disk.WriteProtectPct, c.Disk.EmergencyPct)
 	}
+	// Files 数值下界(Q4/Q13/Q14;P2:chunk_size 越界/为零会引发分片除零或不可控行为)。
+	if c.Files.ChunkSizeBytes < MinChunkSizeBytes || c.Files.ChunkSizeBytes > MaxChunkSizeBytes {
+		return fmt.Errorf("config: chunk_size_bytes %d 越界(须 %d..%d,Q4/P2)",
+			c.Files.ChunkSizeBytes, MinChunkSizeBytes, MaxChunkSizeBytes)
+	}
+	if c.Files.MaxFileSizeBytes <= 0 || c.Files.HardCapBytes <= 0 || c.Files.UserQuotaBytes <= 0 {
+		return fmt.Errorf("config: 单文件上限/硬顶/用户配额须 >0(Q4/Q14),实际 %d/%d/%d",
+			c.Files.MaxFileSizeBytes, c.Files.HardCapBytes, c.Files.UserQuotaBytes)
+	}
 	if c.Files.MaxFileSizeBytes > c.Files.HardCapBytes {
 		return fmt.Errorf("config: 单文件上限 %d 超硬顶 4GB(Q4)", c.Files.MaxFileSizeBytes)
+	}
+	// GC/墓碑保留窗口须为正(Q13):0 会导致 ready∧引用0 立即可回收等失控语义。
+	if c.Files.GCReadyGrace.Duration <= 0 || c.Files.GCHoldDuration.Duration <= 0 ||
+		c.Files.TombstoneRetention.Duration <= 0 {
+		return fmt.Errorf("config: GC/墓碑保留窗口须 >0(Q13)")
 	}
 	if c.Tokens.L1MinTTL.Duration > c.Tokens.L1MaxTTL.Duration {
 		return fmt.Errorf("config: L1 TTL 窗口倒置(§3.2 应为 15min~2h)")

@@ -158,7 +158,11 @@ func (a *AuthAdapter) authL1(ctx context.Context, p *frame.AuthPayload, deviceID
 	if p.Token == "" || p.Proof == nil {
 		return nil, auth.ErrNotAuthenticated // L1 首用必须携带 proof(§3.2)
 	}
-	kid, err := auth.KidFingerprint(p.Proof.Pubkey)
+	// 真校验 proof 签名(§3.2):以「经验签公钥」的指纹 kid 首用绑定,证明提交者
+	// 实际持有该公钥私钥。原实现直接用未验签的 Pubkey 指纹当 kid → 填他人公钥即可
+	// 抢绑(P1 缺口);现失败即 ErrBadProof(ERR_DEVICE_MISMATCH),不再落入 BindL1。
+	kid, err := auth.VerifyProof(auth.HashCode(p.Token), deviceID,
+		&auth.Proof{PubkeyB64: p.Proof.Pubkey, SigB64: p.Proof.Sig})
 	if err != nil {
 		return nil, err
 	}

@@ -405,7 +405,7 @@ func TestTV10_兼容窗(t *testing.T) {
 	prov := h.dial() // 提供方会话(注册节点)
 	prov.auth("nodeuser", "pw")
 	cli := h.dial()
-	cli.auth("alice", "pw")
+	cli.auth("nodeuser", "pw") // 授权模型:服务属主连自己的服务(审计修复后非属主被拒)
 
 	// SVC_REG:正常 tcp 条目 + 含未知字段与未知 proto(quic)的条目(手拼 JSON)
 	reg := map[string]any{
@@ -469,7 +469,7 @@ func TestDumbPipe_字节原样(t *testing.T) {
 	prov := h.dial()
 	prov.auth("nodeuser", "pw")
 	cli := h.dial()
-	cli.auth("alice", "pw")
+	cli.auth("nodeuser", "pw") // 授权模型:服务属主连自己的服务(审计修复后非属主被拒)
 	prov.send(frame.TypeSvcReg, map[string]any{
 		"node_id":  "n1",
 		"services": []any{map[string]any{"id": "node:pipe", "proto": "tcp"}},

@@ -13,12 +13,14 @@
 package files
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -369,20 +371,37 @@ func (h *Handler) putChunk(w http.ResponseWriter, r *http.Request, id, idxStr st
 		writeErr(w, newErr(ErrBadRequest, "文件状态="+row.Status+",不收分片"))
 		return
 	}
-	// 片大小硬边界:声明 Content-Length 与实读均以 ChunkSizeBytes+1 封顶(多 1 字节用于识别超限)
-	lim := h.cfg.Files.ChunkSizeBytes + 1
-	if r.ContentLength > lim {
-		writeErr(w, newErr(ErrFileTooLarge, "单片超 8MiB 上限(Q4)"))
+	// 片数上界(修复):chunk_total = ceil(声明 size / chunk_size)。idx 越界即拒,
+	// 防「任意稀疏 idx」撑爆分片目录、绕过按声明 size 计的配额/总大小上界。
+	chunkSize := h.cfg.Files.ChunkSizeBytes
+	chunkTotal := int((row.Size + chunkSize - 1) / chunkSize)
+	if idx >= chunkTotal {
+		writeErr(w, newErr(ErrBadRequest,
+			fmt.Sprintf("chunk idx %d 越界(chunk_total=%d,由声明 size 与 chunk_size 算出)", idx, chunkTotal)))
+		return
+	}
+	// 本片声明上界:非末片=chunk_size,末片=size-(total-1)*chunk_size。先限长读入
+	// 内存(至多 chunk_size+1 字节以识别超限),超界即拒——超限分片绝不落盘
+	// (原实现先落盘再判 n>ChunkSizeBytes,已把坏片写进磁盘,且字节数未与声明对账)。
+	expect := chunkSize
+	if idx == chunkTotal-1 {
+		expect = row.Size - int64(chunkTotal-1)*chunkSize
+	}
+	buf, err := io.ReadAll(io.LimitReader(r.Body, chunkSize+1))
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "读分片: "+err.Error()))
+		return
+	}
+	if int64(len(buf)) > expect {
+		writeErr(w, newErr(ErrFileTooLarge,
+			fmt.Sprintf("分片 idx=%d 实收 %d 字节超声明上界 %d(不落盘)", idx, len(buf), expect)))
 		return
 	}
 	hasher := sha256.New()
-	n, err := h.blobs.writeChunk(id, idx, io.TeeReader(io.LimitReader(r.Body, lim), hasher))
+	hasher.Write(buf)
+	n, err := h.blobs.writeChunk(id, idx, bytes.NewReader(buf))
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "分片落盘: "+err.Error()))
-		return
-	}
-	if n > h.cfg.Files.ChunkSizeBytes {
-		writeErr(w, newErr(ErrFileTooLarge, "单片超 8MiB 上限(Q4)"))
 		return
 	}
 	if err := recordChunk(r.Context(), h.db, id, idx, n, hex.EncodeToString(hasher.Sum(nil)), h.clock()); err != nil {
@@ -539,7 +558,9 @@ func (h *Handler) hold(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	until := h.clock().Add(holdDays * 24 * time.Hour).Unix()
-	if err := h.db.HoldFile(r.Context(), id, until, "outbox"); err != nil {
+	// reason=manual(用户主动 hold):store.HoldFile 枚举只认 manual|expect_message,
+	// 原传 "outbox" 不在枚举内 → HoldFile 恒返错 → hold 端点 500(修复)。
+	if err := h.db.HoldFile(r.Context(), id, until, "manual"); err != nil {
 		writeErr(w, newErr(ErrInternal, "hold: "+err.Error()))
 		return
 	}

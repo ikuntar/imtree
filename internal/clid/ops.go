@@ -8,6 +8,8 @@ package clid
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"imtree/internal/auth"
 	"imtree/internal/frame"
 )
 
@@ -117,12 +120,19 @@ func (c *Client) auth(s *sess) error {
 	v := 1
 	d := s.deviceID
 	rid := s.nextRID()
+	proof := &frame.AuthProof{Pubkey: c.pubB64} // kid=指纹首用绑定(TV-12)
+	if method == "l1_token" {
+		// 私钥持有证明(审计修复):签 "imtree-proof-v1|<码哈希>|<device_id>",
+		// 服务端 VerifyProof 验签后才绑定该公钥,防抢绑他人 L1 码。
+		msg := "imtree-proof-v1|" + auth.HashCode(c.L1Code) + "|" + d
+		proof.Sig = base64.RawURLEncoding.EncodeToString(ed25519.Sign(c.priv, []byte(msg)))
+	}
 	if err := s.send(frame.MustJSONFrame(frame.TypeAuth, rid, frame.AuthPayload{
 		ProtoVersion: &v,
 		Method:       &method,
 		DeviceID:     &d,
 		Token:        token,
-		Proof:        &frame.AuthProof{Pubkey: c.pubB64}, // kid=指纹首用绑定(TV-12)
+		Proof:        proof,
 	})); err != nil {
 		return err
 	}

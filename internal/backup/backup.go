@@ -17,7 +17,8 @@ import (
 // exec 为执行面(生产=store.DB.ExecContext 的薄闭包;测试=真库同形);
 // 返回产物路径;时间取 now(测试拨表)。
 func Do(ctx context.Context, exec func(context.Context, string, ...any) error, destDir string, now time.Time) (string, error) {
-	if err := os.MkdirAll(destDir, 0o750); err != nil {
+	// 备份目录 0700:冷备含全库敏感数据(用户表/凭证哈希),仅属主可进入。
+	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		return "", fmt.Errorf("backup: 建目录: %w", err)
 	}
 	name := fmt.Sprintf("imtree-%s.db", now.Format("20060102-150405"))
@@ -25,6 +26,11 @@ func Do(ctx context.Context, exec func(context.Context, string, ...any) error, d
 	// VACUUM INTO 参数化路径(sqlite 支持 ? 占位)
 	if err := exec(ctx, "VACUUM INTO ?", path); err != nil {
 		return "", fmt.Errorf("backup: VACUUM INTO: %w", err)
+	}
+	// VACUUM INTO 产物权限受进程 umask 影响(默认可能 0644);冷备是全库明文,
+	// 显式收紧到 0600(仅属主可读写),杜绝同机其他用户读取快照。
+	if err := os.Chmod(path, 0o600); err != nil {
+		return path, fmt.Errorf("backup: 收紧备份权限 0600: %w", err)
 	}
 	return path, nil
 }

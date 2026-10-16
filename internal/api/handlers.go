@@ -28,6 +28,13 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 		sess.closeAfter(errFromCode(ErrBadFrameCode, err.Error(), f.RID))
 		return
 	}
+	// 防御式判空(三层修复之 b):解引用不依赖 Validate 的隐含前置校验;
+	// 任一必填指针为 nil 一律按非法帧断连,杜绝 *p.XXX nil panic。
+	if p.ConvID == nil || p.ClientMsgID == nil || p.Kind == nil {
+		sess.closeAfter(errFromCode(ErrBadFrameCode,
+			"MSG 缺必填指针字段(conv_id/client_msg_id/kind)", f.RID))
+		return
+	}
 	if utf8.RuneCountInString(p.Body) > MaxBodyRunes || len(f.Payload) > MaxMsgBytes {
 		sess.Enqueue(errFromCode(ErrMsgTooLarge,
 			"body>4000 rune 或整条>64KB,超限拒收不拆分(§4.3)", f.RID))
@@ -78,6 +85,11 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 // handleRevoke 撤回:MSG(kind=revoke, head.reply=原 seq)→ 原行改写墓碑、
 // 不占新 seq(§4.3/TV-08);随后向成员投递墓碑形态。
 func (srv *Server) handleRevoke(sess *Session, f *frame.Frame, p *frame.MsgPayload, conv, uid string) {
+	// 防御式判空(三层修复之 b):p.ClientMsgID 用于回 ACK,不依赖调用方前置校验。
+	if p == nil || p.ClientMsgID == nil {
+		sess.Enqueue(errFromCode(ErrBadFrameCode, "撤回帧缺 client_msg_id", f.RID))
+		return
+	}
 	if !srv.requireMember(sess, f, conv, uid) {
 		return
 	}
@@ -118,6 +130,12 @@ func (srv *Server) handlePull(sess *Session, f *frame.Frame) {
 	}
 	if err := p.Validate(); err != nil {
 		sess.closeAfter(errFromCode(ErrBadFrameCode, err.Error(), f.RID))
+		return
+	}
+	// 防御式判空(三层修复之 b):PULL 必填指针(since_seq 亦用于查库)。
+	if p.ConvID == nil || p.SinceSeq == nil {
+		sess.closeAfter(errFromCode(ErrBadFrameCode,
+			"PULL 缺必填指针字段(conv_id/since_seq)", f.RID))
 		return
 	}
 	conv, uid := *p.ConvID, sess.UserID()
@@ -165,6 +183,11 @@ func (srv *Server) handleNote(sess *Session, f *frame.Frame) {
 	}
 	if err := p.Validate(); err != nil {
 		sess.closeAfter(errFromCode(ErrBadFrameCode, err.Error(), f.RID))
+		return
+	}
+	// 防御式判空(三层修复之 b):NOTE 必填指针 conv_id。
+	if p.ConvID == nil {
+		sess.closeAfter(errFromCode(ErrBadFrameCode, "NOTE 缺必填指针字段(conv_id)", f.RID))
 		return
 	}
 	conv, uid := *p.ConvID, sess.UserID()

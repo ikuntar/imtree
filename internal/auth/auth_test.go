@@ -379,3 +379,55 @@ func TestAlgPinning(t *testing.T) {
 		}
 	}
 }
+
+// ----------------------------------------- P1 L1 首用绑定 proof 真校验(验签)
+
+// TestL1RedeemRejectsForgedProof —— P1:首用绑定必须真验 proof 签名。攻击者提交
+// 「他人公钥 + 自己私钥的伪造签名」不得通过(ErrBadProof=ERR_DEVICE_MISMATCH);
+// 只有持对应私钥的正当签名才放行,且返回的 kid 恰为该公钥指纹。
+func TestL1RedeemRejectsForgedProof(t *testing.T) {
+	code := "0123456789ABCDEFGHJKMNPQRS" // 26 字符合法 L1 码形态(Crockford 字母表内)
+	deviceID := "device-D1"
+	codeHash := HashCode(code)
+	msg := "imtree-proof-v1|" + codeHash + "|" + deviceID
+
+	victimPub, _, err := ed25519.GenerateKey(rand.Reader) // 他人(受害)公钥
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, attackerPriv, err := ed25519.GenerateKey(rand.Reader) // 攻击者私钥
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged := ed25519.Sign(attackerPriv, []byte(msg))
+	fp := &Proof{
+		PubkeyB64: base64.RawURLEncoding.EncodeToString(victimPub),
+		SigB64:    base64.RawURLEncoding.EncodeToString(forged),
+	}
+	if _, err := VerifyProof(codeHash, deviceID, fp); errCode(err) != ErrCodeDeviceMismatch {
+		t.Fatalf("伪造签名(他人公钥+己方私钥)应 ErrBadProof=ERR_DEVICE_MISMATCH,实际 %v [%s]",
+			err, errCode(err))
+	}
+	// 空签名同样须被拒(仅填公钥=旧缺口利用方式)
+	if _, err := VerifyProof(codeHash, deviceID, &Proof{
+		PubkeyB64: base64.RawURLEncoding.EncodeToString(victimPub)}); errCode(err) != ErrCodeDeviceMismatch {
+		t.Fatalf("空签名应 ErrBadProof,实际 %v", err)
+	}
+
+	goodPub, goodPriv, err := ed25519.GenerateKey(rand.Reader) // 正当方自持密钥对
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := &Proof{
+		PubkeyB64: base64.RawURLEncoding.EncodeToString(goodPub),
+		SigB64:    base64.RawURLEncoding.EncodeToString(ed25519.Sign(goodPriv, []byte(msg))),
+	}
+	kid, err := VerifyProof(codeHash, deviceID, good)
+	if err != nil {
+		t.Fatalf("持有私钥的正当签名应通过: %v", err)
+	}
+	want, _ := KidFingerprint(base64.RawURLEncoding.EncodeToString(goodPub))
+	if kid != want {
+		t.Fatalf("返回 kid=%q,期望公钥指纹 %q", kid, want)
+	}
+}

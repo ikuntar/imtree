@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"runtime/debug"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -78,7 +79,11 @@ func (srv *Server) ServeConn(conn Conn) *Session {
 			}
 			return sess // 帧边界干净 EOF=正常关闭
 		}
-		srv.dispatch(sess, f)
+		// 单帧分发隔离(三层修复之 c):任一 handler panic 不得杀进程,
+		// 返回 false=该帧触发 panic(panic 分支已调度 ERR_INTERNAL+断开)。
+		if !srv.dispatchSafe(sess, f) {
+			return sess
+		}
 	}
 }
 
@@ -166,6 +171,24 @@ func (srv *Server) dispatch(sess *Session, f *frame.Frame) {
 	default:
 		sess.countUnknown()
 	}
+}
+
+// dispatchSafe 单帧分发隔离(三层修复之 c):网络输入不可信,任一 handler 内
+// 的 panic 都不许杀进程。defer+recover 包在单帧 dispatch 之外:记日志(stderr)
+// → 以 ERR_INTERNAL 应答 → 断开该会话(会话状态已不可信,§7 帧边界语义)。
+// 返回 false 让 ServeConn 退出读循环,保证 panic 后一定断连而不会续读。
+func (srv *Server) dispatchSafe(sess *Session, f *frame.Frame) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("api: 帧 0x%02X(rid=%d)处理 panic,已应答 ERR_INTERNAL 并断开会话: %v\n%s",
+				f.Type, f.RID, r, debug.Stack())
+			sess.closeAfter(errFromCode(ErrInternalCode,
+				"服务端处理该帧时内部错误,连接关闭(§7)", f.RID))
+			ok = false
+		}
+	}()
+	srv.dispatch(sess, f)
+	return true
 }
 
 // ---------------------------------------------------------------- AUTH(0x01)

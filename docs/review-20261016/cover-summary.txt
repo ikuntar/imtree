@@ -1,0 +1,21 @@
+ok   imtree/internal/adminapi 0.199s coverage: 61.2% of statements
+ok   imtree/internal/api 0.317s coverage: 66.7% of statements
+ok   imtree/internal/audit 0.011s coverage: 59.0% of statements
+ok   imtree/internal/auth 0.033s coverage: 54.8% of statements
+ok   imtree/internal/backup 0.753s coverage: 76.2% of statements
+ok   imtree/internal/bwlimit 1.462s coverage: 86.8% of statements
+ok   imtree/internal/clid 1.006s coverage: 75.4% of statements
+ok   imtree/internal/config 0.010s coverage: 46.7% of statements
+ok   imtree/internal/conformance 1.757s coverage: [no statements]
+ok   imtree/internal/files 0.618s coverage: 56.3% of statements
+ok   imtree/internal/frame 0.009s coverage: 62.1% of statements
+ok   imtree/internal/noded 2.716s coverage: 70.1% of statements
+ok   imtree/internal/pki 0.236s coverage: 56.8% of statements
+ok   imtree/internal/ratelimit 0.012s coverage: 93.2% of statements
+ok   imtree/internal/regress 55.303s coverage: [no statements]
+ok   imtree/internal/services 0.011s coverage: 70.1% of statements
+ok   imtree/internal/sharewebdav 0.357s coverage: 78.2% of statements
+ok   imtree/internal/store 0.463s coverage: 43.0% of statements
+ok   imtree/internal/transport 0.280s coverage: 68.0% of statements
+ok   imtree/internal/tunnel 0.415s coverage: 78.2% of statements
+ok   imtree/internal/wgprofile 0.017s coverage: 83.7% of statements

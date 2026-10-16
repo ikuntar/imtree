@@ -147,3 +147,19 @@ func verifyProof(codeHash, deviceID string, p *Proof) (cnfX string, err error) {
 	}
 	return jwtB64.EncodeToString(pub), nil
 }
+
+// VerifyProof L1/agent 首用绑定 proof 真校验的对外入口(§3.2 DPoP 式自证)。
+// 签名主题与 verifyProof 一致:"imtree-proof-v1|" + codeHash + "|" + deviceID,
+// 其中 codeHash 与 BindL1/RedeemL1 同口径(=auth.HashCode(明文码)),
+// deviceID 同 AUTH 载荷;proof.sig 须由 proof.pubkey 对应私钥签出。
+// 校验通过返回「经验签公钥」的指纹 kid(供调用方以此 kid 继续 BindL1);
+// 缺 proof/公钥非法 → ERR_NOT_AUTHENTICATED;签名不符 → ErrBadProof。
+// 缺口修复:此前直接以未验签的 KidFingerprint(Proof.Pubkey) 当 kid 绑定,
+// 攻击者仅需填他人公钥即可抢绑(无持有证明)。
+func VerifyProof(codeHash, deviceID string, p *Proof) (kid string, err error) {
+	cnfX, err := verifyProof(codeHash, deviceID, p)
+	if err != nil {
+		return "", err
+	}
+	return KidFingerprint(cnfX)
+}

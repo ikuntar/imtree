@@ -266,7 +266,8 @@ def journey_files():
 
 def journey_service():
     c = FrameClient("j3-cli")
-    ok = c.auth("alice", "alicepw")
+    # 授权模型(审计修复):服务属主连自己的服务 → 以节点主人 nodeagent 登录
+    ok = c.auth("nodeagent", "nodepw")
     assert ok.get("user_id"), "AUTH_OK 缺 user_id"
     # 服务发现:应看到节点注册的 node:webdav
     c.send(0x91, {})
@@ -305,7 +306,7 @@ def journey_service():
 
     # 新连接 GET(服务端 Connection:close 后换流;单活跃流过渡态)
     c2 = FrameClient("j3-cli2")
-    c2.auth("alice", "alicepw")
+    c2.auth("nodeagent", "nodepw")
     c2.send(0x30, {"stream_id": "j3-2", "service_id": "node:webdav"})
     typ, _ = c2.recv()
     assert typ == 0x32
@@ -335,7 +336,7 @@ def journey_service():
 def journey_service_direct():
     """直传短路:CLI 经 SVC_LIST 拿 lan 提示 → 探测 → 直连本地 WebDAV
     (字节不进云);断言 CLI 输出含「直传」且读写正常。"""
-    st, out = rest("POST", "/v1/auth/l1", {"user_id": "u-admin", "ttl_secs": 3600})
+    st, out = rest("POST", "/v1/auth/l1", {"user_id": "u-node", "ttl_secs": 3600})
     assert st == 200 and isinstance(out, dict) and out.get("code"), "L1 签发失败 %s %s" % (st, out)
     l1 = out["code"]
 
@@ -385,7 +386,7 @@ def journey_multi_stream():
     并发 PUT 再并发 GET,内容逐一对账——证明 RID 流标签路由三段(clid/网关/节点)
     端到端无串流。映射 relay:此旅程用不带 LAN 提示的第二服务(node:webdav2)。"""
     import concurrent.futures as cf
-    st, out = rest("POST", "/v1/auth/l1", {"user_id": "u-admin", "ttl_secs": 3600})
+    st, out = rest("POST", "/v1/auth/l1", {"user_id": "u-node", "ttl_secs": 3600})
     assert st == 200 and out.get("code"), "L1 签发失败 %s %s" % (st, out)
     env = os.environ.copy()
     env.update({

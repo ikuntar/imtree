@@ -206,6 +206,9 @@ func (s *Session) drain() {
 func (s *Session) Close() {
 	s.closeOnce.Do(func() {
 		close(s.closed)
+		// 流经平面清理必须在摘注册表之前:解绑该会话参与的全部流、注销其登记的
+		// 服务、向对端回报 CLOSE(见 stream.go cleanupSession;不持 registry 锁)。
+		s.srv.cleanupSession(s)
 		s.srv.registry.Remove(s)
 		_ = s.conn.Close()
 		s.wakeUp()

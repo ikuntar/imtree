@@ -112,3 +112,49 @@ func TestLoad_NoFileFallsBackToDefaults(t *testing.T) {
 			c.Tokens.AccessTTL.Duration, c.Disk.EmergencyPct)
 	}
 }
+
+// TestConfigValidateLowerBounds 负向表驱动用例(P2 修复):每个用例只违反一条
+// 约束(其余取默认合法),Validate 必须拒绝。重点覆盖此前完全缺失的
+// chunk_size_bytes 下界(=0 会在 files 分片计算处整数除零 panic)与
+// 单文件上限/配额/GC 窗口的 >0 下界。
+func TestConfigValidateLowerBounds(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(c *Config)
+	}{
+		{"ListenAddr 空", func(c *Config) { c.ListenAddr = "" }},
+		{"DataDir 空", func(c *Config) { c.DataDir = "" }},
+		{"水位非严格单调", func(c *Config) { c.Disk.PredictAlertPct = c.Disk.WarnPercent }},
+		{"水位超 100", func(c *Config) { c.Disk.EmergencyPct = 101 }},
+		{"chunk_size=0(除零)", func(c *Config) { c.Files.ChunkSizeBytes = 0 }},
+		{"chunk_size 负数", func(c *Config) { c.Files.ChunkSizeBytes = -1 }},
+		{"chunk_size 低于 1MiB", func(c *Config) { c.Files.ChunkSizeBytes = MiB - 1 }},
+		{"chunk_size 超 64MiB", func(c *Config) { c.Files.ChunkSizeBytes = 64*MiB + 1 }},
+		{"单文件上限 0", func(c *Config) { c.Files.MaxFileSizeBytes = 0 }},
+		{"硬顶 0", func(c *Config) { c.Files.HardCapBytes = 0 }},
+		{"用户配额 0", func(c *Config) { c.Files.UserQuotaBytes = 0 }},
+		{"单文件上限超硬顶", func(c *Config) { c.Files.MaxFileSizeBytes = c.Files.HardCapBytes + 1 }},
+		{"GC 窗口 0", func(c *Config) { c.Files.GCReadyGrace = Duration{0} }},
+		{"hold 窗口 0", func(c *Config) { c.Files.GCHoldDuration = Duration{0} }},
+		{"墓碑窗口负", func(c *Config) { c.Files.TombstoneRetention = Duration{-time.Hour} }},
+		{"L1 窗倒置", func(c *Config) { c.Tokens.L1MinTTL = Duration{3 * time.Hour} }},
+		{"agent TTL 超 24h", func(c *Config) { c.Tokens.AgentMaxTTL = Duration{25 * time.Hour} }},
+		{"叶证书 0 天", func(c *Config) { c.PKI.LeafValidityDays = 0 }},
+		{"叶证书 398 天", func(c *Config) { c.PKI.LeafValidityDays = 398 }},
+		{"BusyTimeout 0", func(c *Config) { c.DB.BusyTimeoutMs = 0 }},
+		{"ReadPoolSize 0", func(c *Config) { c.DB.ReadPoolSize = 0 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Default()
+			tc.mutate(c)
+			if err := c.Validate(); err == nil {
+				t.Fatalf("%s: 期望 Validate 拒绝,实际通过(下界校验缺失)", tc.name)
+			}
+		})
+	}
+	// 正例:默认值天然合法(P2 改动的下界不得误伤合法配置)。
+	if err := Default().Validate(); err != nil {
+		t.Fatalf("默认配置应通过 Validate: %v", err)
+	}
+}

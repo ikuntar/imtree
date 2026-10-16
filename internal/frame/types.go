@@ -81,6 +81,24 @@ type AuthOKPayload struct {
 	HeartbeatInterval *int    `json:"heartbeat_interval"` // * PING 间隔秒(示意 25)
 }
 
+// Validate S→C 必填校验(§2.3 标 * 字段:session_id/user_id/expires_at/
+// max_frame_bytes/heartbeat_interval;补全此前完全缺失的校验入口)。
+func (p *AuthOKPayload) Validate() error {
+	if err := requireField("AUTH_OK", "session_id", p.SessionID != nil && *p.SessionID != ""); err != nil {
+		return err
+	}
+	if err := requireField("AUTH_OK", "user_id", p.UserID != nil && *p.UserID != ""); err != nil {
+		return err
+	}
+	if err := requireField("AUTH_OK", "expires_at", p.ExpiresAt != nil && *p.ExpiresAt != ""); err != nil {
+		return err
+	}
+	if err := requireField("AUTH_OK", "max_frame_bytes", p.MaxFrameBytes != nil); err != nil {
+		return err
+	}
+	return requireField("AUTH_OK", "heartbeat_interval", p.HeartbeatInterval != nil)
+}
+
 // ------------------------------------------------------------------ ERR(0x03)
 
 // ErrPayload 统一错误载荷(§2.3;码表与 retryable 见 §7)。
@@ -90,6 +108,11 @@ type ErrPayload struct {
 	RIDRef    int64   `json:"rid_ref,omitempty"` // 回填出错请求的 rid
 	Retryable bool    `json:"retryable"`         // 未列码一律 false(§7)
 	AfterMs   int64   `json:"after_ms,omitempty"`
+}
+
+// Validate ERR 帧必填校验(§2.3:code 标 * 必填;retryable 未列码默认 false)。
+func (p *ErrPayload) Validate() error {
+	return requireField("ERR", "code", p.Code != nil && *p.Code != "")
 }
 
 // NewErrFrame 构造 ERR 帧;rid 回填请求帧 rid(§2.1 应答匹配唯一依据)。
@@ -124,8 +147,13 @@ var msgKinds = map[string]bool{
 
 // Validate 发送方向必填校验(conv_id/client_msg_id/kind);seq 由服务端分配,
 // 解码客户端帧时忽略携带的 seq(防御:不信任客户端序号)。
+// 三层修复之(a):补全标 * 必填指针字段非 nil 且非空,缺 client_msg_id 的
+// 帧此前可绕过校验直达 handler,解引用 *p.ClientMsgID 直接 nil panic。
 func (p *MsgPayload) Validate() error {
 	if err := requireField("MSG", "conv_id", p.ConvID != nil && *p.ConvID != ""); err != nil {
+		return err
+	}
+	if err := requireField("MSG", "client_msg_id", p.ClientMsgID != nil && *p.ClientMsgID != ""); err != nil {
 		return err
 	}
 	if err := requireField("MSG", "kind", p.Kind != nil && msgKinds[*p.Kind]); err != nil {
@@ -146,6 +174,24 @@ type MsgAckPayload struct {
 	ConvID      *string `json:"conv_id"`       // *
 	Status      *string `json:"status"`        // * ok|duplicate
 	MsgTs       *int64  `json:"msg_ts"`        // * 服务端落库时间(unix 秒)
+}
+
+// Validate MSG_ACK 全字段必填校验(§2.3 五个字段均标 *;client_msg_id 为
+// 幂等键回填——三层修复之(a)点名的第二个 payload)。
+func (p *MsgAckPayload) Validate() error {
+	if err := requireField("MSG_ACK", "client_msg_id", p.ClientMsgID != nil && *p.ClientMsgID != ""); err != nil {
+		return err
+	}
+	if err := requireField("MSG_ACK", "seq", p.Seq != nil); err != nil {
+		return err
+	}
+	if err := requireField("MSG_ACK", "conv_id", p.ConvID != nil && *p.ConvID != ""); err != nil {
+		return err
+	}
+	if err := requireField("MSG_ACK", "status", p.Status != nil && (*p.Status == "ok" || *p.Status == "duplicate")); err != nil {
+		return err
+	}
+	return requireField("MSG_ACK", "msg_ts", p.MsgTs != nil)
 }
 
 // ------------------------------------------------------ PULL(0x12)/PULL_RESP(0x13)
@@ -229,6 +275,11 @@ type AckPayload struct {
 	RIDRef *uint64        `json:"rid_ref"` // *
 	OK     *bool          `json:"ok"`
 	Detail map[string]any `json:"detail,omitempty"`
+}
+
+// Validate ACK 必填校验(§2.3:rid_ref 标 * 必填)。
+func (p *AckPayload) Validate() error {
+	return requireField("ACK", "rid_ref", p.RIDRef != nil)
 }
 
 // ------------------------------------ SVC_REG(0x90)/SVC_LIST(0x91)(§6.3 信封)

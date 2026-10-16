@@ -85,3 +85,32 @@ func TestPruneKeepsLatest(t *testing.T) {
 		t.Fatalf("保留错误: %v", left)
 	}
 }
+
+// TestBackupFilePerm ⑤备份文件/目录权限:快照含全库敏感数据,产物须 0600、
+// 备份目录须 0700(仅属主可读写,杜绝同机其他用户读取)。
+func TestBackupFilePerm(t *testing.T) {
+	db, dir := newDB(t)
+	dest := filepath.Join(dir, "backups")
+	exec := func(ctx context.Context, q string, args ...any) error {
+		_, err := db.ExecContext(ctx, q, args...)
+		return err
+	}
+	path, err := Do(context.Background(), exec, dest, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("备份文件权限应仅属主可读写(0600),实际 %v", fi.Mode().Perm())
+	}
+	di, err := os.Stat(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if di.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("备份目录权限应 0700,实际 %v", di.Mode().Perm())
+	}
+}
