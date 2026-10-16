@@ -46,7 +46,7 @@ offset  size  field     说明
 - 载荷二分:
   - **JSON 帧**(type 0x01-0x3F):载荷 = UTF-8 JSON object,无 BOM,不允许 NaN/Infinity;字段表见各类型小节。字段名 snake_case。
   - **二进制帧**(type 0x80-0x9F):载荷 = 裸字节流(DATA),网关只转发、不解析(哑管道)。
-- 时间戳一律:JSON 层用 RFC 3339 UTC 字符串;`seq` 类一律 u64。ID 类:conv_id/file_id/service_id/stream_id 为字符串(UUID 或雪花,≤64 字符),rid 是唯一例外(帧头内 u32)。
+- 时间戳一律:JSON 层用 RFC 3339 UTC 字符串;`seq` 类一律 u64。**例外(拍板 2026-10-16):`msg_ts`/`edited_at` 等数值型时间字段统一为 u64 UTC epoch 毫秒**(int,非字符串),与服务端实现一致。ID 类:conv_id/file_id/service_id/stream_id 为字符串(UUID 或雪花,≤64 字符),rid 是唯一例外(帧头内 u32)。
 
 ### 2.2 帧类型枚举
 
@@ -113,7 +113,7 @@ offset  size  field     说明
 | seq | u64 | 仅 S→C 投递时携带;客户端发送时必须省略 |
 | sender_id | string | 仅 S→C 投递时携带 |
 
-**MSG_ACK**(S→C):`{client_msg_id*: string, seq*: u64, conv_id*: string, status*: "ok"|"duplicate", msg_ts*: int}`(重复投递返回原 seq,status=duplicate)。
+**MSG_ACK**(S→C):`{client_msg_id*: string, seq*: u64, conv_id*: string, status*: "ok"|"duplicate", msg_ts*: int}`(重复投递返回原 seq,status=duplicate;`msg_ts` = u64 UTC epoch **毫秒**,拍板 2026-10-16 统一毫秒)。
 
 **PULL**(C→S):`{conv_id*: string, since_seq*: u64, limit: int(默认 200,上限 500)}`。
 **PULL_RESP**(S→C):`{conv_id*: string, since_seq*: u64, messages*: [MSG 载荷数组,按 seq 升序], max_seq*: u64, has_more*: bool}`。
