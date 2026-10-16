@@ -34,12 +34,15 @@ func (d *DB) InitiateFile(ctx context.Context, id, ownerID, name, sha256, path, 
 }
 
 // CompleteFile sha256 实测校验通过后 uploading→ready(completed_at 起算,
-// ready∧引用0 超 48h 归 GC,A 判据;Q13)。status 不符即拒(幂等重传可安全忽略
-// 「已 ready」回包,由上层处理)。
-func (d *DB) CompleteFile(ctx context.Context, id string, now int64) error {
+// ready∧引用0 超 48h 归 GC,A 判据;Q13),并把 files.sha256 覆盖为服务端对已落盘
+// 字节重算的值(C3:请求体 sha256 可覆盖 initiate 声明,若不回写则 files.sha256
+// 永远停在声明值,任何以它做去重/完整性判定的下游拿到错值;拍板=服务端重算值为准,
+// 客户端提交值仅作校验)。status 不符即拒(幂等重传可安全忽略「已 ready」回包,
+// 由上层处理)。
+func (d *DB) CompleteFile(ctx context.Context, id, sha256 string, now int64) error {
 	return d.InTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.Exec(`UPDATE files SET status='ready', completed_at=?
-			WHERE id=? AND status='uploading'`, now, id)
+		res, err := tx.Exec(`UPDATE files SET status='ready', completed_at=?, sha256=?
+			WHERE id=? AND status='uploading'`, now, sha256, id)
 		if err != nil {
 			return err
 		}
@@ -95,6 +98,37 @@ func (d *DB) ListGCCandidates(ctx context.Context, now int64, readyGrace, upload
 		ids = append(ids, id)
 	}
 	return ids, errors.Join(rows.Err())
+}
+
+// ClaimGCFile GC 物理删除前的原子抢占(C3 竞态修复)。把仍满足 GC 判据的行——
+// (uploading ∧ initiated_at 超 24h) ∨ (ready ∧ ref_count=0 ∧ completed_at 超 48h),
+// 且 hold 未到期——条件置为 deleted。单写连接串行化保证该 UPDATE 与 complete 的
+// uploading→ready 迁移(CompleteFile)互斥:抢占成功(返回 true)才允许后续物理删除;
+// 返回 false 表示状态已被 complete/hold 等改变,调用方必须跳过、绝不删盘——否则
+// 会出现「主对象已从盘上删除、DB 行仍 ready」→ 下载 500、用户内容永久丢失。
+// 顺序裁决:采用「先翻 DB 状态、后物理删」;崩溃/失败最坏留下可回收的孤儿磁盘
+// 文件(安全方向),而不是 ready 行指向已删数据(数据丢失方向)。
+func (d *DB) ClaimGCFile(ctx context.Context, id string, now, readyGrace, uploadGrace int64) (bool, error) {
+	claimed := false
+	err := d.InTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(
+			`UPDATE files SET status='deleted', deleted_at=?
+			   WHERE id=? AND (status='uploading' OR status='ready')
+			     AND (hold_until IS NULL OR hold_until < ?)
+			     AND ((status='uploading' AND initiated_at < ?)
+			       OR (status='ready' AND ref_count=0 AND completed_at IS NOT NULL AND completed_at < ?))`,
+			now, id, now, now-uploadGrace, now-readyGrace)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		claimed = n == 1
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return claimed, nil
 }
 
 // nullInt64 0 → NULL(可选时间列:initiated/hold_until 等;schema 头约定 1:

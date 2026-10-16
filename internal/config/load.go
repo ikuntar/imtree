@@ -3,6 +3,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -81,6 +82,11 @@ func Default() *Config {
 		ReadPoolSize:       8,                        // 读连接池(写侧恒 1,Q8 单 writer 串行化)
 		CheckpointInterval: Duration{24 * time.Hour}, // wal_checkpoint(TRUNCATE) 每日凌晨(Q8)
 	}
+
+	// ---- Q15 三层字节限速:L3 节点档出口速率(= 出口标称 × 80%,默认 100Mbps 示例)----
+	c.BWLimit = BWLimit{
+		NodeBulkBps: 10 * MiB, // 10MB/s 占位 = 100Mbps 出口 × 80% 示例;须按实际出口重算并同步 PARAMS.md
+	}
 	return c
 }
 
@@ -112,7 +118,10 @@ func Load(path string) (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("读配置文件 %s: %w", file, err)
 		}
-		if err := json.Unmarshal(raw, cfg); err != nil { // 直接合并进默认值,文件只写需要覆盖的字段
+		// E-6B:禁未知字段——拼错的字段名必须报错而非静默丢弃默认值。
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(cfg); err != nil { // 直接合并进默认值,文件只写需要覆盖的字段
 			return nil, fmt.Errorf("解析配置文件 %s: %w", file, err)
 		}
 	} else if path != "" {
@@ -176,6 +185,11 @@ func (c *Config) Validate() error {
 	}
 	if c.DB.BusyTimeoutMs <= 0 || c.DB.ReadPoolSize < 1 {
 		return fmt.Errorf("config: DB 参数非法(Q8)")
+	}
+	// Q15 节点档出口速率:0=不限速;负值非法(装配处 bwlimit.New 视 <=0 为不限,
+	// 负值语义含混,直接拒)。
+	if c.BWLimit.NodeBulkBps < 0 {
+		return fmt.Errorf("config: node_bulk_bps %d 非法(Q15 须 ≥0,0=不限)", c.BWLimit.NodeBulkBps)
 	}
 	return nil
 }

@@ -165,6 +165,12 @@ func (a *StoreAdapter) MemberIDs(convID string) ([]string, error) {
 // 顺带取会话当前 seq(不存在 → ErrConvMissing)。NULL 列经 IFNULL 归一空串,
 // Tombstone = kind='revoke'(schema messages 表头,§4.3)。
 func (a *StoreAdapter) PullMessages(convID string, sinceSeq uint64, limit int) ([]api.MsgRow, uint64, error) {
+	// PARAMS:分页协议上限 500(sync_batch_size,Q16 全量档)/ 1024 防御界:
+	// 调用方 limit 越界时归一化——limit<=0 会命中 SQLite `LIMIT 0`(空结果)
+	// 或 `LIMIT -1`(无上限拉全表),>1024 则单次响应过大。
+	if limit <= 0 || limit > 1024 {
+		limit = 1024
+	}
 	var maxSeq int64
 	err := a.DB.QueryRow(context.Background(),
 		`SELECT seq FROM conversations WHERE id=?`, convID).Scan(&maxSeq)

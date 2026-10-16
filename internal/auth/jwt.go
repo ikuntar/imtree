@@ -14,6 +14,10 @@ import (
 // jwtB64 URL-safe 无填充(§JWS 紧凑序)。
 var jwtB64 = base64.RawURLEncoding
 
+// Issuer 本服务 JWT 签发者标识(§3.1 iss 声明)。签发侧统一写入、验签侧强断言
+// 相等——防跨服务/跨环境 token 混用(审计 C2)。签发侧若显式设置 iss,须用本值。
+const Issuer = "imtree"
+
 // Claims L2/L1/agent 通用声明集(字段命名对齐 §3/Q11:
 // sub=user:<id>|agent 主体、aud=access|refresh、jti、cnf、scope、agent_id)。
 type Claims struct {
@@ -22,6 +26,7 @@ type Claims struct {
 	Aud      string   `json:"aud"`               // "access" | "refresh"
 	Exp      int64    `json:"exp"`               // unix 秒
 	Iat      int64    `json:"iat"`               // unix 秒
+	Nbf      int64    `json:"nbf,omitempty"`     // 生效时刻(unix 秒);0=未设,存在且 now<nbf 则拒(C2)
 	Jti      string   `json:"jti"`               // 凭证唯一 id(黑名单键,Q11)
 	CnfKty   string   `json:"cnf_kty,omitempty"` // "OKP"|"ed25519"(首用绑定,§3.2 DPoP 式)
 	CnfX     string   `json:"cnf_x,omitempty"`   // 绑定公钥 base64url 裸 32 字节
@@ -40,6 +45,13 @@ type jwtHeader struct {
 // SignToken 用 KeyRing 当前密钥(pki.KeyRing 的接口化抽象=signFn)签 JWS。
 // kid 由调用方注入(签名函数返回),alg 恒 "EdDSA"。
 func SignToken(sign func(payload []byte) (kid string, sig []byte, err error), claims *Claims) (string, error) {
+	// 统一注入 iss:调用方未显式设置时补本服务签发者标识(§3.1;验签侧强断言)。
+	// 复制后写入,不改动调用方持有的 claims。
+	if claims.Iss == "" {
+		cp := *claims
+		cp.Iss = Issuer
+		claims = &cp
+	}
 	hb, err := json.Marshal(jwtHeader{Alg: "EdDSA", Typ: "JWT", Kid: ""})
 	if err != nil {
 		return "", err
@@ -114,6 +126,14 @@ func ParseToken(token string, verify verifyFn, now int64) (*Claims, error) {
 	}
 	if c.Jti == "" || c.Sub == "" || c.Aud == "" || c.Exp <= 0 {
 		return nil, ErrBadToken
+	}
+	// iss 必须恰为本服务签发常量(§3.1;审计 C2:跨服务/跨环境 token 一律拒)
+	if c.Iss != Issuer {
+		return nil, newErr(ErrCodeNotAuthenticated, "token iss=%q 非本服务签发者 %q,拒收", c.Iss, Issuer)
+	}
+	// nbf:存在(>0)且 now < nbf → 尚未生效,拒(审计 C2)
+	if c.Nbf > 0 && now < c.Nbf {
+		return nil, newErr(ErrCodeNotAuthenticated, "token 尚未生效(nbf=%d > now=%d),拒收", c.Nbf, now)
 	}
 	if c.Exp <= now {
 		return nil, ErrTokenExpired // TV-06:过期归 ERR_TOKEN_EXPIRED(401)

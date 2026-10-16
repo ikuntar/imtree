@@ -37,13 +37,17 @@ var errListDone = errors.New("clid: --list 模式,服务表已列出")
 
 // Client 小客户端核心:一条到云端的自愈会话 + 本地回环端口映射。
 type Client struct {
-	CloudAddr string            // 云端地址 host:port
-	CAPath    string            // 根 CA PEM 路径(客户端 pin 根 CA,DESIGN 加密裁决)
-	L1Code    string            // 管理员签发的一次性 L1 码(首用;换 refresh 后可续)
-	DeviceID  string            // 稳定设备号(留空默认 "clid")
-	Mappings  map[string]string // service_id(形如 "node:webdav")→ 本地端口
-	ListOnly  bool              // true=只打印服务表,不起映射(--list)
-	Logger    *slog.Logger      // nil = slog.Default()
+	CloudAddr string // 云端地址 host:port
+	CAPath    string // 根 CA PEM 路径(客户端 pin 根 CA,DESIGN 加密裁决)
+	// RootSPKIPin 可选:根 CA 的 SPKI SHA-256 十六进制 pin(§3.3)。非空时,加载
+	// 的根证书与实连链根都必须命中该指纹——除「只信自家 CA 文件」外的第二道 pin
+	// (审计 C2-F8)。留空=仅按 CAPath 文件信任根(向后兼容)。
+	RootSPKIPin string
+	L1Code      string            // 管理员签发的一次性 L1 码(首用;换 refresh 后可续)
+	DeviceID    string            // 稳定设备号(留空默认 "clid")
+	Mappings    map[string]string // service_id(形如 "node:webdav")→ 本地端口
+	ListOnly    bool              // true=只打印服务表,不起映射(--list)
+	Logger      *slog.Logger      // nil = slog.Default()
 
 	refresh  string // L1 换取后保留 refresh_token,断线重连再认证用(§3.1)
 	pubB64   string // Ed25519 裸公钥 base64url(kid 首用绑定,跨会话恒定)

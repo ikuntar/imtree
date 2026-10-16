@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 
 	_ "github.com/mattn/go-sqlite3" // cgo 驱动,技术裁决(AGENTS.md:性能优先)
 
@@ -21,8 +23,15 @@ type DB struct {
 	writer *sql.DB       // MaxOpenConns=1,承载全部写事务
 	reader *sql.DB       // 读连接池(PARAMS Q8)
 	tasks  chan *task    // 写队列(带缓冲,满则提交侧阻塞=天然背压)
-	done   chan struct{} // Close 时等待 writer goroutine 退出
+	done   chan struct{} // writeLoop 退出时关闭(Close 以此作同步屏障等待排空)
 	cfg    *config.Config
+
+	// 关停竞争保护:sendMu 让「入队(RLock)」与「关闭(Lock)」互斥,
+	// 保证 close(tasks) 与任何发送在时间上不重叠——消除 send-on-closed panic。
+	sendMu    sync.RWMutex
+	closed    atomic.Bool // 关闭标志:InTx 快路径 + 锁内复核
+	closeOnce sync.Once   // Close 幂等(重复调用不重复关连接/checkpoint)
+	closeErr  error       // 首次 Close 的结果,供重复调用复读
 }
 
 // Open 按 PARAMS Q8 建立连接、应用 PRAGMA、执行 DDL 建库,并启动单 writer goroutine。
@@ -70,17 +79,32 @@ func Open(ctx context.Context, cfg *config.Config) (*DB, error) {
 	return d, nil
 }
 
-// Close 停写队列(排空在途任务)→ 收尾 checkpoint(TRUNCATE,Q8 凌晨策略的退出等效)→ 关连接。
+// Close 优雅停写:置关闭标志 → 排空在途任务并停 writer goroutine → 收尾
+// checkpoint(TRUNCATE,Q8 凌晨策略的退出等效)→ 关连接。
+//
+// 竞态治理:Close 持 sendMu 独占锁执行 close(tasks),所有 InTx 均持 RLock 入队,
+// 二者互斥 ⇒ 不存在「阻塞在队满背压时被 close」从而向已关闭通道发送的 panic 窗口。
+// 幂等:sync.Once 保证重复调用只关一次,并复读首次结果。
 func (d *DB) Close() error {
-	close(d.tasks) // 不再接受新任务
-	<-d.done       // 等 writer goroutine 退出
-	if _, err := d.writer.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
-		return fmt.Errorf("store: 退出 checkpoint: %w", err)
-	}
-	if err := d.reader.Close(); err != nil {
-		return err
-	}
-	return d.writer.Close()
+	d.closeOnce.Do(func() {
+		// 独占锁:等待所有正在入队的 InTx 完成发送(它们持 RLock);此后新 InTx
+		// 见 closed 标志即拒。此刻 close(tasks) 无发送者可竞争。
+		d.sendMu.Lock()
+		d.closed.Store(true) // 先置标志:拒绝后续入队
+		close(d.tasks)       // 不再接受新任务;writeLoop range 排空后退出
+		d.sendMu.Unlock()
+
+		<-d.done // 同步屏障:等 writer goroutine 排空在途任务并退出
+
+		if _, err := d.writer.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+			d.closeErr = fmt.Errorf("store: 退出 checkpoint: %w", err)
+		} else if err := d.reader.Close(); err != nil {
+			d.closeErr = err
+		} else {
+			d.closeErr = d.writer.Close()
+		}
+	})
+	return d.closeErr
 }
 
 // Checkpoint 暴露 wal_checkpoint(TRUNCATE) 给外部定时器(每日凌晨,Q8);

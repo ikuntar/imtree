@@ -14,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"time"
 )
 
 // blobStore 物理层句柄,baseDir=<DataDir>/blobs。
@@ -98,7 +100,12 @@ func (b *blobStore) chunkCount(fileID string) int {
 // 返回合并总字节。前置:调用方已确认缺口/哈希(在 DB 层校验 idx 连续性)。
 func (b *blobStore) mergeMain(fileID string, chunkTotal int) (int64, error) {
 	dir := filepath.Join(b.baseDir, fileID)
-	tmp, err := os.CreateTemp(b.baseDir, ".tmp_main_*")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return 0, err
+	}
+	// tmp 落在 <id>/ 目录内(与 writeChunk 同处一目录):崩溃残留的 .tmp_main_*
+	// 随 dropChunks 一并回收,不再落到 blobs/ 根成为永不回收的孤儿(C3)。
+	tmp, err := os.CreateTemp(dir, ".tmp_main_*")
 	if err != nil {
 		return 0, err
 	}
@@ -173,4 +180,59 @@ func (b *blobStore) writeState(fileID string, perChunkHashes []string) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(b.baseDir, fileID, "state.json"), data, 0o640)
+}
+
+// orphanTmpGraceS 崩溃残留 .tmp_* 的保留宽限(超此龄才清,避免误删进行中的 rename)。
+const orphanTmpGraceS = 24 * 3600
+
+// sweepOrphanTmp 清理崩溃残留的临时文件(C3):blobs/ 根(旧版 mergeMain 落点)与
+// 各 <id>/ 目录内超 24h 的 .tmp_*(writeChunk/mergeMain 的 tmp+rename 中间态,崩溃时
+// 未 rename 即孤儿);dropChunks 只清 <id>/ 内条目,覆盖不到 blobs/ 根的残留。由 GC
+// tick 调用。返回清理数。
+func (b *blobStore) sweepOrphanTmp(now time.Time) int {
+	cutoff := now.Add(-orphanTmpGraceS * time.Second)
+	entries, err := os.ReadDir(b.baseDir)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range entries {
+		full := filepath.Join(b.baseDir, e.Name())
+		if e.IsDir() {
+			n += sweepDirTmp(full, cutoff)
+			continue
+		}
+		if isOldTmp(e.Name(), full, cutoff) && os.Remove(full) == nil {
+			n++
+		}
+	}
+	return n
+}
+
+// sweepDirTmp 清 <id>/ 内超龄 .tmp_*(不动 chunk_/main/state.json)。
+func sweepDirTmp(dir string, cutoff time.Time) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		full := filepath.Join(dir, e.Name())
+		if isOldTmp(e.Name(), full, cutoff) && os.Remove(full) == nil {
+			n++
+		}
+	}
+	return n
+}
+
+// isOldTmp 名以 .tmp_ 开头且 modtime 早于 cutoff(ReadDir 的 DirEntry 不含 mtime,补 stat)。
+func isOldTmp(name, full string, cutoff time.Time) bool {
+	if !strings.HasPrefix(name, ".tmp_") {
+		return false
+	}
+	fi, err := os.Stat(full)
+	return err == nil && fi.ModTime().Before(cutoff)
 }

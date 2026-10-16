@@ -4,9 +4,14 @@ package clid
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"strconv"
 	"strings"
@@ -15,6 +20,7 @@ import (
 	"time"
 
 	"imtree/internal/frame"
+	"imtree/internal/pki"
 )
 
 // lockedBuf 并发安全输出缓冲:客户端多连接 goroutine 并发写 stdout,测试侧只读。
@@ -480,5 +486,63 @@ func TestMultiStreamConcurrent(t *testing.T) {
 	// 就绪探测连接本身也会开一条流(随即关闭),故为 n+1;下限 n 才是并发证据
 	if opened < n {
 		t.Fatalf("应并行开至少 %d 条流,实际 %d", n, opened)
+	}
+}
+
+// --------------------------------------- C2-F8 服务端叶 EKU / 根 SPKI pin 断言
+
+// mkLeaf 自签一张叶证书(仅用于 EKU 断言单测;不涉链校验)。
+func mkLeaf(t *testing.T, eku []x509.ExtKeyUsage) *x509.Certificate {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "imtree-test-server"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  eku,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// TestVerifyServerChainEKU —— 审计 C2-F8:服务端叶必须 ServerAuth-only(纯
+// ClientAuth 或 ServerAuth+ClientAuth 双用均拒);配置根 pin 时链根 SPKI 须命中。
+func TestVerifyServerChainEKU(t *testing.T) {
+	srv := mkLeaf(t, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+	dual := mkLeaf(t, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth})
+	cli := mkLeaf(t, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+
+	if err := verifyServerChain([][]*x509.Certificate{{srv}}, ""); err != nil {
+		t.Fatalf("纯 ServerAuth 叶应放行: %v", err)
+	}
+	if err := verifyServerChain([][]*x509.Certificate{{dual}}, ""); err == nil {
+		t.Fatal("双用叶应拒(纵深削弱)")
+	}
+	if err := verifyServerChain([][]*x509.Certificate{{cli}}, ""); err == nil {
+		t.Fatal("纯 ClientAuth 叶应拒(不能当服务端叶)")
+	}
+	if err := verifyServerChain(nil, ""); err == nil {
+		t.Fatal("空链应拒")
+	}
+
+	// 根 SPKI pin:命中放行,不符拒(单元素链根==叶,取叶指纹当 pin)
+	pin := pki.SpkiFingerprint(srv)
+	if err := verifyServerChain([][]*x509.Certificate{{srv}}, pin); err != nil {
+		t.Fatalf("根 pin 命中应放行: %v", err)
+	}
+	if err := verifyServerChain([][]*x509.Certificate{{srv}}, strings.Repeat("0", 64)); err == nil {
+		t.Fatal("根 pin 不符应拒")
 	}
 }

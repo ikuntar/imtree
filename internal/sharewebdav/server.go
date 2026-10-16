@@ -3,12 +3,14 @@
 // 安全边界说明:
 //   - 本服务只运行在节点本地,必须绑定回环地址(127.0.0.1 / ::1 / localhost);
 //     会话鉴权与 ACL 等真正的访问控制由云端流平面负责。
-//   - 路径逃逸由 webdav.Dir 内部净化,本包不得手工拼接文件路径。
+//   - 路径逃逸:加固文件系统(见 fs.go)在 webdav.Dir 之上追加符号链接
+//     越界校验与原子写;本包不得手工拼接文件路径。
 package sharewebdav
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -35,9 +37,13 @@ const gracefulShutdownTimeout = 5 * time.Second
 // Server 是最小本地 WebDAV 服务(Class 1:不支持锁)。
 type Server struct {
 	root     string       // 共享根目录绝对路径
-	addr     string       // 监听地址(只允许回环)
+	addr     string       // 监听地址(默认只允许回环)
 	readOnly bool         // 只读开关
 	logger   *slog.Logger // 结构化日志
+
+	// allowNonLoopback 非回环绑定显式 opt-in(默认 false:Run 直接拒绝)。
+	// 本服务零鉴权,非回环绑定等于未授权读写入口,故默认拒绝。
+	allowNonLoopback bool
 
 	mu      sync.Mutex   // 保护 httpSrv/bound(供并发 Shutdown/boundAddr 读取)
 	httpSrv *http.Server // Run 内部持有,供 Shutdown 使用
@@ -56,6 +62,13 @@ func New(root, addr string) Server {
 
 // SetReadOnly 打开/关闭只读模式(需在 Run 之前调用)。
 func (s *Server) SetReadOnly(v bool) { s.readOnly = v }
+
+// SetAllowNonLoopback 显式允许非回环监听(需在 Run 之前调用;默认 false)。
+//
+// 本服务自身零鉴权,访问控制在上层流平面;非回环绑定会把共享目录暴露为
+// 未授权读写入口,故 Run 默认对非回环地址直接返回 error。仅在明确知情时
+// 置 true 才放行(放行仍打 Warn 日志)。
+func (s *Server) SetAllowNonLoopback(v bool) { s.allowNonLoopback = v }
 
 // SetLogger 注入日志器(l 为 nil 时忽略)。
 func (s *Server) SetLogger(l *slog.Logger) {
@@ -77,10 +90,13 @@ func (s *Server) SetLogger(l *slog.Logger) {
 // 回收成 500。故保留 NewMemLS();锁在外层拒,库锁永不触发(不会创建锁状态)。
 //
 // 只读模式:白名单(readOnlyWhitelist)之外的方法一律 403。
-// 路径净化完全交给 webdav.Dir(其内部阻止逃逸出 root),本包不手拼路径。
+// 路径净化交由加固文件系统 newAtomicFS(见 fs.go):在 webdav.Dir 基础上
+// 追加符号链接越界校验与原子写;本包不做手工路径拼接。
 func (s *Server) Handler() http.Handler {
+	// 加固文件系统:阻断符号链接跨根逃逸 + 写走临时文件原子替换(C3-07)。
+	fs := newAtomicFS(s.root)
 	h := &webdav.Handler{
-		FileSystem: webdav.Dir(s.root),
+		FileSystem: fs,
 		LockSystem: webdav.NewMemLS(), // 见上:必须非 nil;锁在外层拒,库锁永不触发
 		Prefix:     "",
 	}
@@ -123,6 +139,16 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 
+		// 4) 越界路径哨兵:库会跟随共享树内指向根外的符号链接,这里先按
+		//    同一套校验解析请求路径,越界统一回 403(库对 os.ErrPermission
+		//    的 HTTP 映射随方法而异,此处给出确定语义)。
+		if _, err := fs.secureJoin(r.URL.Path); err != nil {
+			s.logger.Warn("sharewebdav: 拒绝越界路径",
+				"method", r.Method, "path", r.URL.Path, "err", err)
+			http.Error(w, "path escapes share root", http.StatusForbidden)
+			return
+		}
+
 		h.ServeHTTP(w, r)
 	})
 }
@@ -151,10 +177,16 @@ func (s *Server) Run(ctx context.Context) error {
 	if s.root == "" {
 		return errors.New("sharewebdav: root 不能为空")
 	}
-	// 建议绑定回环;非回环 addr 只告警不阻断(测试可能用 httptest 之外的场景)。
+	// 本服务自身零鉴权(访问控制在上层流平面),非回环绑定等于把共享目录
+	// 暴露为未授权读写入口,故默认直接拒绝;仅显式 SetAllowNonLoopback(true)
+	// 才放行(放行仍告警)。
 	host, _, err := net.SplitHostPort(s.addr)
 	if err == nil && !isLoopbackHost(host) {
-		s.logger.Warn("sharewebdav: 非回环监听地址,安全边界依赖上层", "addr", s.addr)
+		if !s.allowNonLoopback {
+			return fmt.Errorf("sharewebdav: 拒绝非回环监听地址 %q(服务零鉴权;"+
+				"确需请显式 SetAllowNonLoopback(true))", s.addr)
+		}
+		s.logger.Warn("sharewebdav: 非回环监听地址(已显式 opt-in),安全边界依赖上层", "addr", s.addr)
 	}
 
 	srv := &http.Server{

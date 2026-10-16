@@ -211,3 +211,54 @@ func TestMTLS_MutualHandshake(t *testing.T) {
 		t.Fatalf("裸连竟被服务端接受(应 RequireAndVerifyClientCert 拒绝)")
 	}
 }
+
+// TestIssueLeaf_ServerOnlyEKU —— 审计 C2-F8:ServerOnly 叶 EKU 只含 ServerAuth
+// (服务端叶不得再具 ClientAuth);ServerOnly 优先于 ClientOnly。
+func TestIssueLeaf_ServerOnlyEKU(t *testing.T) {
+	ca, _ := newTestCA(t)
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("生成密钥: %v", err)
+	}
+	srvPEM, _, err := ca.IssueLeaf(LeafRequest{
+		CommonName: "imtree-server-only", PublicKey: pub, ServerOnly: true})
+	if err != nil {
+		t.Fatalf("IssueLeaf 服务端专用: %v", err)
+	}
+	srv, err := ParseLeafPEM(srvPEM)
+	if err != nil {
+		t.Fatalf("ParseLeafPEM: %v", err)
+	}
+	hasClient, hasServer := false, false
+	for _, eku := range srv.ExtKeyUsage {
+		switch eku {
+		case x509.ExtKeyUsageClientAuth:
+			hasClient = true
+		case x509.ExtKeyUsageServerAuth:
+			hasServer = true
+		}
+	}
+	if !hasServer || hasClient {
+		t.Fatalf("ServerOnly 叶 EKU 应只含 ServerAuth: %v", srv.ExtKeyUsage)
+	}
+
+	// ServerOnly 与 ClientOnly 同时置位:ServerOnly 优先
+	pub2, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("生成密钥: %v", err)
+	}
+	bothPEM, _, err := ca.IssueLeaf(LeafRequest{
+		CommonName: "imtree-both-flags", PublicKey: pub2, ServerOnly: true, ClientOnly: true})
+	if err != nil {
+		t.Fatalf("IssueLeaf 双标志: %v", err)
+	}
+	both, err := ParseLeafPEM(bothPEM)
+	if err != nil {
+		t.Fatalf("ParseLeafPEM: %v", err)
+	}
+	for _, eku := range both.ExtKeyUsage {
+		if eku == x509.ExtKeyUsageClientAuth {
+			t.Fatalf("ServerOnly 应优先于 ClientOnly,不应含 ClientAuth: %v", both.ExtKeyUsage)
+		}
+	}
+}

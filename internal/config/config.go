@@ -49,6 +49,7 @@ type Config struct {
 	Messages   Messages `json:"messages"`     // PARAMS Q12
 	PKI        PKI      `json:"pki"`          // PARAMS「凭证与 PKI 节」
 	DB         DB       `json:"db"`           // PARAMS Q8
+	BWLimit    BWLimit  `json:"bw_limit"`     // PARAMS Q15 三层字节限速(节点档出口)
 	Shutdown   Duration `json:"shutdown_timeout"`
 }
 
@@ -110,6 +111,14 @@ type PKI struct {
 	LeafValidityDays int      `json:"leaf_validity_days"` // 397
 	RenewBefore      Duration `json:"renew_before"`       // 720h=30 天自动换发窗
 	TokenKeyOverlap  Duration `json:"token_key_overlap"`  // 双密钥重叠期:验签接受旧钥至旧过期
+}
+
+// BWLimit —— PARAMS Q15 三层字节限速的 L3 节点档参数(装配处传给 bwlimit.New)。
+// NodeBulkBps = 节点出口速率上限(字节/秒)。PARAMS 要求 = 出口标称带宽 × 80%;
+// 默认 10MB/s 仅为「100Mbps 出口」的示例值——上线前须按实际出口标称重算,
+// 并同步 PARAMS.md(文档先行:改默认值先改 PARAMS;0 表示该档不限速)。
+type BWLimit struct {
+	NodeBulkBps int64 `json:"node_bulk_bps"`
 }
 
 // DB —— PARAMS Q8 PRAGMA 与应用侧运维参数。

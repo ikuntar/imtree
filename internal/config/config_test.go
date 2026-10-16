@@ -3,6 +3,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -156,5 +158,42 @@ func TestConfigValidateLowerBounds(t *testing.T) {
 	// 正例:默认值天然合法(P2 改动的下界不得误伤合法配置)。
 	if err := Default().Validate(); err != nil {
 		t.Fatalf("默认配置应通过 Validate: %v", err)
+	}
+}
+
+// TestLoad_RejectsUnknownField E-6B:配置文件含拼错/未知字段名必须报错退出,
+// 而非静默忽略(旧 json.Unmarshal 会丢弃 → 默认值悄悄生效,极隐蔽)。
+func TestLoad_RejectsUnknownField(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("IMTREE_DATA_DIR", dir)
+	path := filepath.Join(dir, "config.json")
+	// tokens.access_ttll(拼错)→ 未知字段
+	if err := os.WriteFile(path, []byte(`{"tokens":{"access_ttll":"2h"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("未知字段应报错,实际静默通过(E-6B)")
+	}
+}
+
+// TestLoad_PartialOverrideStillWorks 防回归:合法部分覆盖仍须合并进默认值,
+// 未覆盖字段保留 Default()(确认 DisallowUnknownFields 未破坏合并语义)。
+func TestLoad_PartialOverrideStillWorks(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("IMTREE_DATA_DIR", dir)
+	t.Setenv("IMTREE_LISTEN_ADDR", "")
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"tokens":{"access_ttl":"3h"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("合法配置应加载成功: %v", err)
+	}
+	if c.Tokens.AccessTTL.Duration != 3*time.Hour {
+		t.Errorf("覆盖未生效:access_ttl=%v,期望 3h", c.Tokens.AccessTTL.Duration)
+	}
+	if c.Disk.EmergencyPct != 96 {
+		t.Errorf("未覆盖字段应保留默认:emergency=%d,期望 96", c.Disk.EmergencyPct)
 	}
 }

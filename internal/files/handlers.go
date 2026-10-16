@@ -387,6 +387,13 @@ func (h *Handler) putChunk(w http.ResponseWriter, r *http.Request, id, idxStr st
 	if idx == chunkTotal-1 {
 		expect = row.Size - int64(chunkTotal-1)*chunkSize
 	}
+	// 水位门(Q14 修复):putChunk 原无任何 storageCheck,长上传会话在 initiate 之后
+	// 水位继续上涨也无人拦,可逐片叠加绕过写满保护;此处按本片声明上界复检(与
+	// initiate 同语义 → 507 ERR_STORAGE_FULL)。超水位即拒,不落盘、不记账。
+	if e := h.storageCheck(expect); e != nil {
+		writeErr(w, e)
+		return
+	}
 	buf, err := io.ReadAll(io.LimitReader(r.Body, chunkSize+1))
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "读分片: "+err.Error()))
@@ -523,8 +530,10 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
 		writeErr(w, newErr(ErrInternal, "清分片: "+err.Error()))
 		return
 	}
-	// ⑥ DB uploading→ready(completed_at 起算 48h GC)
-	if err := h.db.CompleteFile(r.Context(), id, h.clock().Unix()); err != nil {
+	// ⑥ DB uploading→ready(completed_at 起算 48h GC);sha256 以服务端对已落盘字节
+	// 重算的 overall 为准回写(C3:客户端请求体 sha256 仅作校验,不得让它覆盖声明后
+	// 又不回写,否则 files.sha256 停在 initiate 声明值)。
+	if err := h.db.CompleteFile(r.Context(), id, overall, h.clock().Unix()); err != nil {
 		writeErr(w, newErr(ErrInternal, "置 ready: "+err.Error()))
 		return
 	}

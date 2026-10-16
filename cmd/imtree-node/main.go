@@ -92,6 +92,12 @@ func run() error {
 		dav := sharewebdav.New(root, davAddr)
 		ro := os.Getenv("IMTREE_WEBDAV_READONLY") == "1"
 		dav.SetReadOnly(ro)
+		// 非回环绑定默认拒绝(服务零鉴权=C3-08);须显式 opt-in 才放行。
+		if os.Getenv("IMTREE_WEBDAV_ALLOW_NONLOOPBACK") == "1" {
+			dav.SetAllowNonLoopback(true)
+			slog.Warn("WebDAV 允许非回环绑定(IMTREE_WEBDAV_ALLOW_NONLOOPBACK=1),安全边界依赖上层",
+				"addr", davAddr)
+		}
 		go func() {
 			if err := dav.Run(ctx); err != nil {
 				slog.Warn("WebDAV 服务退出", "err", err)

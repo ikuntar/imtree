@@ -35,7 +35,7 @@ func (s *Service) issueOneTx(ctx context.Context, tx *sql.Tx, userID, deviceID,
 	now := s.Now().Unix()
 	exp = now + int64(ttl/time.Second)
 	claims := &Claims{
-		Sub: serviceID(userID), Aud: aud, Exp: exp, Iat: now,
+		Sub: serviceID(userID), Aud: aud, Exp: exp, Iat: now, Nbf: now,
 		Jti: jti, DeviceID: deviceID,
 	}
 	if aud == "access" {

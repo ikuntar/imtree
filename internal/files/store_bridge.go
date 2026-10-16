@@ -1,7 +1,7 @@
 // 数据面所需的增量存储操作(分片记录/配额求和/状态读取/GC 落删)。
-// 决策:本包不改动 internal/store/(任务约束「只碰 internal/files/」),用
-// store.DB 已导出的 InTx/Query/QueryRow 承载同等 SQL;状态机迁移边
-// (initiate/complete/hold/GC 候选查询)直接复用 store/files.go 既有 API。
+// 决策:状态机迁移边(initiate/complete/hold/GC 候选查询/GC 抢占)复用
+// internal/store/files.go 的 API(含本任务新增的原子抢占 ClaimGCFile);本文件
+// 用 store.DB 已导出的 InTx/Query/QueryRow 承载 files 包自有的增量 SQL。
 package files
 
 import (
@@ -98,19 +98,17 @@ func chunkDigests(ctx context.Context, db *store.DB, fileID string) (
 // markDeleted GC 判定后的 DB 侧终态:status=deleted + deleted_at(tombstone 30 天
 // 起点,Q13;物理删行由后续 tombstone 扫描器做,本包只翻状态)。同事务先删
 // file_chunks 行——「分片(session)先删,主对象后删」(Q13)的 DB 侧顺序。
+// 注:status 已被 ClaimGCFile 抢占置 deleted,故此处对 0 行不再报错(抢占的
+// 原子性由条件 UPDATE 保证),本函数退化为幂等兜底 + file_chunks 清理。
 func markDeleted(ctx context.Context, db *store.DB, fileID string, now time.Time) error {
 	return db.InTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`DELETE FROM file_chunks WHERE file_id=?`, fileID); err != nil {
 			return err
 		}
-		res, err := tx.Exec(
-			`UPDATE files SET status='deleted', deleted_at=? WHERE id=? AND status!='deleted'`,
-			now.Unix(), fileID)
-		if err != nil {
+		if _, err := tx.Exec(
+			`UPDATE files SET status='deleted', deleted_at=COALESCE(deleted_at,?) WHERE id=?`,
+			now.Unix(), fileID); err != nil {
 			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return sql.ErrNoRows // 并发下已被回收:幂等,调用方忽略
 		}
 		return nil
 	})

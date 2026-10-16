@@ -87,6 +87,7 @@ grants(id,principal,resource,perm,exp,jti) · audit_log(id,ts,actor,action,targe
 | UDP 服务 | 支持转发;不支持组播/广播 |
 | 云盘单文件上限 | 默认 100MB、管理员可调、硬顶 4GB;>4GB 仅共享目录流式(Gokapi 磁盘炸弹教训 × Q1 WebClient 坑 合成裁决,v1.0 勘误) |
 | 加密 | TLS 1.3,证书由 imtree 自产 CA 签发(免购买/免域名/免权威 CA);自有客户端配对时钉公钥指纹(TOFU+口令带外验证),第三方客户端配对装根 CA;不做 E2EE;静态加密不做 |
+| 根 CA 私钥存放 | 与服务进程同机(自建单机取舍,2026-10-16 文档化):主机被入侵则 PKI 根失守(已在残余攻击面);缓解=私钥文件 0600+低权用户读、叶证书 397 天自动换发泄洪、根 10 年轮换;**不**做 HSM/离线根(超出熟人自建场景成本) |
 | 浏览器信任路径 | 主路径=装根 CA 藏进配对动作(注意 Firefox 单独信任库、iOS 手动启用完全信任、证书含 IP SAN/serverAuth);兜底=页面自建应用层加密(WebCrypto,自举边界明示);小客户端/agent 永远 pinning(rclone --ca、curl --cacert 等按客户端配置);"忽略证书警告"仅列最低档应急(只防被动窃听,防不了中间人) |
 | 并发写共享目录 | 后写覆盖(last-writer-wins),不锁——"不自动同步/不承诺一致"的既定代价 |
 | 具体参数 | Q4-Q16 调研拍板值见 docs/PARAMS.md(传输治理/UDP/平台/SQLite/水位备份/消息 schema/文件状态机/同步/审计/邀请/agent/SVC_LIST) |

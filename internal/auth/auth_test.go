@@ -431,3 +431,85 @@ func TestL1RedeemRejectsForgedProof(t *testing.T) {
 		t.Fatalf("返回 kid=%q,期望公钥指纹 %q", kid, want)
 	}
 }
+
+// ----------------------------------- C2 JWT:nbf / iss 校验(审计修复)
+
+// TestJWTRejectsFutureNbf —— 审计 C2:nbf 存在且 now<nbf → 拒;到点后可验。
+func TestJWTRejectsFutureNbf(t *testing.T) {
+	s, _, _ := newService(t)
+	now := s.Now().Unix()
+	claims := &Claims{Sub: "user:u1", Aud: "access", Exp: now + 3600,
+		Iat: now, Nbf: now + 600, Jti: "jti-nbf"}
+	tok, err := SignToken(s.Sign, claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseToken(tok, s.verify, now); err == nil ||
+		errCode(err) != ErrCodeNotAuthenticated {
+		t.Fatalf("nbf 未到应拒(ERR_NOT_AUTHENTICATED),实际 %v [%s]", err, errCode(err))
+	}
+	// 到点(now>=nbf)应可验
+	if _, err := ParseToken(tok, s.verify, now+600); err != nil {
+		t.Fatalf("nbf 到点后应可验,实际 %v", err)
+	}
+}
+
+// TestJWTRejectsWrongIssuer —— 审计 C2:iss 不符签发常量 → 拒;缺 iss 由签发侧
+// 统一补 "imtree",故缺省签发仍可验且 iss==Issuer。
+func TestJWTRejectsWrongIssuer(t *testing.T) {
+	s, _, _ := newService(t)
+	now := s.Now().Unix()
+	bad := &Claims{Iss: "evil", Sub: "user:u1", Aud: "access", Exp: now + 3600,
+		Iat: now, Jti: "jti-iss-bad"}
+	tok, err := SignToken(s.Sign, bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseToken(tok, s.verify, now); err == nil ||
+		errCode(err) != ErrCodeNotAuthenticated {
+		t.Fatalf("iss 不符应拒,实际 %v [%s]", err, errCode(err))
+	}
+	// 未显式设 iss:SignToken 补本服务签发者,应可验
+	okc := &Claims{Sub: "user:u1", Aud: "access", Exp: now + 3600,
+		Iat: now, Jti: "jti-iss-ok"}
+	tok2, err := SignToken(s.Sign, okc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := ParseToken(tok2, s.verify, now)
+	if err != nil || c.Iss != Issuer {
+		t.Fatalf("默认 iss 应=%q 且可验,实际 iss=%q err=%v", Issuer, c.Iss, err)
+	}
+}
+
+// TestDummyVerifyPasswordCost —— 审计 C2:假校验(DummyVerifyPassword)与真实
+// argon2id 校验同量级耗时(不存在的用户也付 KDF 成本,抹平时序侧信道),且两者
+// 对错误口令均返回 false。
+func TestDummyVerifyPasswordCost(t *testing.T) {
+	real, err := HashPassword("correct horse battery staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if VerifyPasswordHash(real, "wrong-pw") {
+		t.Fatal("错误口令不应通过")
+	}
+	if DummyVerifyPassword("wrong-pw") {
+		t.Fatal("假校验恒为 false")
+	}
+	elapsed := func(f func()) time.Duration {
+		start := time.Now()
+		f()
+		return time.Since(start)
+	}
+	t1 := elapsed(func() { VerifyPasswordHash(real, "wrong-pw") })
+	t2 := elapsed(func() { DummyVerifyPassword("wrong-pw") })
+	if t1 <= 0 {
+		t1 = time.Nanosecond
+	}
+	ratio := float64(t2) / float64(t1)
+	// 粗测:同量级即可(精确时序非测试目标)。若假校验根本没跑 KDF,t2 会快千百倍,
+	// ratio 远小于 0.1,测试即失败。
+	if ratio < 0.1 || ratio > 10 {
+		t.Fatalf("假校验耗时与真实校验不在同量级(ratio=%.3f,t1=%v,t2=%v)", ratio, t1, t2)
+	}
+}

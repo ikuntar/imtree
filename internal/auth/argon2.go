@@ -97,6 +97,25 @@ func VerifyPasswordHash(encoded, password string) bool {
 	return subtle.ConstantTimeCompare(want, got) == 1
 }
 
+// dummyEncoded 固定假口令哈希:登录路径对「不存在的用户」也跑一次等价成本的
+// argon2id 校验,抹平「用户存在性」的时序侧信道(审计 C2)。其明文口令在生成后
+// 即丢弃,真实口令不可能命中之——且命中与否均被忽略,只用其成本。
+var dummyEncoded = func() string {
+	if h, err := HashPassword("imtree-timing-equalizer"); err == nil {
+		return h
+	}
+	// 熵源异常极端情形退化为固定合法编码串(仍走完整 argon2id KDF 路径)。
+	return "argon2id$v=19$m=65536,t=3,p=2$MDEyMzQ1Njc4OWFiY2RlZg==$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU="
+}()
+
+// DummyVerifyPassword 供登录路径在「用户不存在」分支调用:执行一次与真实口令校验
+// 等价成本的 argon2id 派生(同参数、常量时间比对),再统一返回认证失败,使「存在 /
+// 不存在」两种情形的耗时可忽略不计(审计 C2 防用户枚举)。
+// 返回值恒作废——调用方只借其成本,不得据此放行。
+func DummyVerifyPassword(password string) bool {
+	return VerifyPasswordHash(dummyEncoded, password)
+}
+
 // parseParams 解 "m=65536,t=3,p=2" 成本参数段;键序固定 m,t,p,严格校验。
 func parseParams(s string) (m, t, p uint32, ok bool) {
 	fields := strings.Split(s, ",")

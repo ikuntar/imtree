@@ -7,10 +7,12 @@
 package adminapi
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"time"
@@ -42,6 +44,22 @@ func decode(r *http.Request, v any) *APIError {
 	return nil
 }
 
+// userExists 校验 users 表内确实存在该 id(C3-10:拒绝为不存在的用户签码/拉人,
+// 防产生悬空引用)。users 表仅有 role(admin|member)无禁用列,故只做存在性判定。
+// 返回 (存在?, 库面故障 err)。
+func (h *Handler) userExists(ctx context.Context, id string) (bool, error) {
+	var one int
+	err := h.users.QueryRow(ctx, `SELECT 1 FROM users WHERE id=?`, id).Scan(&one)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
 // createConv 管理员建会话(§4.1;v1 管理面直建,会话邀请语义后续里程碑)。
 // 请求字段:conv_id 可空(空则生成)、type 可空(缺省 grp,p2p|grp)、members 必填
 // (首成员=owner,须已存在的 user id)。响应字段:conv_id。
@@ -68,6 +86,18 @@ func (h *Handler) createConv(w http.ResponseWriter, r *http.Request, uid string)
 	if req.Type != "p2p" && req.Type != "grp" {
 		writeErr(w, newErr(CodeBadRequest, "type 必须为 p2p|grp"))
 		return
+	}
+	// C3-10:members 内每个 uid 必须真实存在,否则拒绝(防拉入不存在的用户)。
+	for _, m := range req.Members {
+		ok, err := h.userExists(r.Context(), m)
+		if err != nil {
+			writeErr(w, newErr(ErrInternal, "查成员 %q 存在性: %v", m, err))
+			return
+		}
+		if !ok {
+			writeErr(w, newErr(CodeBadRequest, "成员 %q 不存在", m))
+			return
+		}
 	}
 	if req.ConvID == "" {
 		id, err := newID()
@@ -122,6 +152,14 @@ func (h *Handler) createL1(w http.ResponseWriter, r *http.Request, uid string) {
 	}
 	if req.UserID == "" {
 		writeErr(w, newErr(CodeBadRequest, "user_id 必填"))
+		return
+	}
+	// C3-10:user_id 必须真实存在,否则拒绝(防为不存在用户签孤码)。
+	if ok, err := h.userExists(r.Context(), req.UserID); err != nil {
+		writeErr(w, newErr(ErrInternal, "查用户 %q 存在性: %v", req.UserID, err))
+		return
+	} else if !ok {
+		writeErr(w, newErr(CodeBadRequest, "user_id %q 不存在", req.UserID))
 		return
 	}
 	cfg := config.Default()

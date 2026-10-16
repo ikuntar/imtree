@@ -21,10 +21,30 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+# 内核/设备/时钟面隔离(E-6 加固补全)
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+PrivateDevices=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+# 网络:仅 IPv4/IPv6/Unix 域(无裸套接字/网卡面)
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# 系统调用白名单(标准服务集);本机原生 ABI。
+# 注意:绝不加 MemoryDenyWriteExecute——与 Go runtime 的 JIT/写码页语义冲突。
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
 ReadWritePaths=/var/lib/imtree
 CapabilityBoundingSet=
 AmbientCapabilities=
 LimitNOFILE=65535
+# 关停对齐:收到 SIGTERM 后给足优雅退出时限(config.Shutdown 默认 15s + 余量)
+TimeoutStopSec=30
+# 内存上限示例(按部署机型裁量;默认注释,值由部署定)
+#MemoryHigh=512M
+#MemoryMax=1G
 
 [Install]
 WantedBy=multi-user.target

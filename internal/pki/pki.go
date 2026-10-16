@@ -147,13 +147,18 @@ type LeafRequest struct {
 	PublicKey  ed25519.PublicKey
 	NotAfter   time.Time // 零值=now+397d(cfg.PKI.LeafValidityDays,§3.3 行业上限惯例)
 	// ClientOnly=true 时 EKU 只含 ClientAuth(节点隧道 mTLS 客户端叶,
-	// 安全红线三);零值=false,现有双用叶签发语义不变(加法不改法)。
+	// 安全红线三);ServerOnly=true 时 EKU 只含 ServerAuth(消息面服务端叶,
+	// 审计 C2-F8:服务端叶不得再具 ClientAuth,消除「任一叶可冒充对端」)。
+	// 二者互斥,ServerOnly 优先;均 false = ServerAuth+ClientAuth 双用
+	// (历史默认,兼容既有无点明的调用方——双用仅限确需处)。
 	ClientOnly bool
+	ServerOnly bool
 }
 
-// IssueLeaf 签发叶证书:Ed25519、397 天、ServerAuth+ClientAuth 双用
-// (消息面服务端鉴 + 节点出站长连接客户端鉴,§3.3/§1);
-// LeafRequest.ClientOnly=true 则只签 ClientAuth(红线三节点 mTLS 客户端叶)。
+// IssueLeaf 签发叶证书:Ed25519、397 天。EKU 按用途分离(审计 C2-F8 纵深):
+// 服务端叶=ServerAuth-only(ServerOnly)、节点客户端叶=ClientAuth-only(ClientOnly);
+// 二者均未点明时退为 ServerAuth+ClientAuth 双用(历史默认,兼容既有调用方,
+// 双用仅限确需处——新接线一律显式点明用途)。
 // 序列号取自单调计数;到期前 30 天由调用方重签(§3.3「自动换发」,不做 CRL,
 // 节点吊销=主动不续签)。
 func (c *CA) IssueLeaf(req LeafRequest) ([]byte, *big.Int, error) {
@@ -170,10 +175,14 @@ func (c *CA) IssueLeaf(req LeafRequest) ([]byte, *big.Int, error) {
 	}
 
 	c.nextSerial++
-	// EKU:默认 ServerAuth+ClientAuth 双用;ClientOnly(红线三节点客户端叶)
-	// 只含 ClientAuth——客户端专用证书拿去当服务端证书会被链校验拒。
+	// EKU(审计 C2-F8 纵深分离):服务端叶=ServerAuth-only;节点客户端叶=
+	// ClientAuth-only;未点明用途时退为双用(历史默认)。客户端专用证书拿去当
+	// 服务端证书会被链校验拒,服务端专用证书亦不能反向冒充客户端。
 	eku := []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}
-	if req.ClientOnly {
+	switch {
+	case req.ServerOnly:
+		eku = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+	case req.ClientOnly:
 		eku = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
 	}
 	tmpl := &x509.Certificate{

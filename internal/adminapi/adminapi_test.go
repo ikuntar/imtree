@@ -188,6 +188,32 @@ func TestCreateConv(t *testing.T) {
 	}
 }
 
+func TestCreateL1_UnknownUserRejected(t *testing.T) {
+	h, cred, _ := newTestHandler(t)
+	// C3-10:为不存在的用户签码必须 400 且不触达凭证面(防孤码)。
+	rec := doReq(h, http.MethodPost, "/v1/auth/l1", `{"user_id":"u-ghost"}`, "u-admin")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("不存在用户应 400,得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(cred.l1Calls) != 0 {
+		t.Fatalf("拒绝后不应触达凭证面,得到 %v", cred.l1Calls)
+	}
+}
+
+func TestCreateConv_UnknownMemberRejected(t *testing.T) {
+	h, _, db := newTestHandler(t)
+	// C3-10:members 含不存在的 uid 必须 400,且不落任何会话行。
+	rec := doReq(h, http.MethodPost, "/v1/admin/convs",
+		`{"conv_id":"c-ghost","type":"grp","members":["u-admin","u-ghost"]}`, "u-admin")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("含不存在成员应 400,得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM conversations WHERE id='c-ghost'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("拒绝后不应落会话(err=%v n=%d)", err, n)
+	}
+}
+
 func TestCreateUserAndInvite(t *testing.T) {
 	h, cred, db := newTestHandler(t)
 	// 建号

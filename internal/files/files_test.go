@@ -379,3 +379,79 @@ func TestChunkOversizeRejected(t *testing.T) {
 		t.Fatalf("合法分片应 200,实际 %d %s", code, body)
 	}
 }
+
+// TestGCCompleteRaceKeepsMain GC×complete 竞争(C3 数据丢失修复):候选快照列出后、
+// GC 抢占/物理删除前,complete 抢先完成(状态→ready)。GC 的条件抢占必须落空、
+// 绝不物理删主对象——否则会出现「盘上主对象已删、DB 行仍 ready」→ 下载 500、内容
+// 永久丢失。本用例经 GCer.beforeDelete 钩子在「列候选之后、删盘之前」注入 complete。
+func TestGCCompleteRaceKeepsMain(t *testing.T) {
+	h, db := newHandler(t, nil)
+	now := clockOf(t, h)
+	data := []byte("race payload")
+	id := mustInitiate(t, h, "u1", map[string]any{
+		"name": "race.bin", "size": len(data), "sha256": shaHex(data), "chunk_size": 1 << 20,
+	})
+	if code, body := do(t, h, http.MethodPut, "/files/"+id+"/chunks/0", "u1", bytes.NewReader(data)); code != http.StatusOK {
+		t.Fatalf("分片: %d %s", code, body)
+	}
+	*now = now.Add(25 * time.Hour) // 造龄:令其成为 uploading 超 24h 的 GC 候选
+	gc := NewGCer(h)
+	gc.logf = func(string, ...any) {}
+	// 候选快照后、抢占前,complete 抢先完成(模拟并发会话恰在 GC 本轮完成合并)。
+	gc.beforeDelete = func(gid string) {
+		if gid != id {
+			return
+		}
+		if code, body := doJSON(t, h, http.MethodPost, "/files/"+id+"/complete", "u1", nil); code != http.StatusOK {
+			t.Fatalf("竞态 complete: %d %s", code, body)
+		}
+	}
+	if n := gc.Once(context.Background()); n != 0 {
+		t.Fatalf("complete 抢先时 GC 不应回收任何文件,实际 %d", n)
+	}
+	// 主对象须仍在:下载 200 且字节一致
+	code, body := do(t, h, http.MethodGet, "/files/"+id, "u1", nil)
+	if code != http.StatusOK {
+		t.Fatalf("主对象应存活(GC 不删),下载实际 %d %s", code, body)
+	}
+	if !bytes.Equal(body, data) {
+		t.Fatalf("下载字节不符: %q", body)
+	}
+	var st string
+	if err := db.QueryRow(context.Background(), `SELECT status FROM files WHERE id=?`, id).Scan(&st); err != nil {
+		t.Fatalf("查 status: %v", err)
+	}
+	if st != "ready" {
+		t.Fatalf("DB 状态应仍 ready(未被 GC 误删),实际 %q", st)
+	}
+}
+
+// TestGCReapsExpiredUploading GC 对超 24h 未完成的 uploading 仍应正常回收(抢占成功),
+// 且回收后行=deleted、下载 410+ERR_UPLOAD_EXPIRED——防止抢占过度拦截正常回收。
+func TestGCReapsExpiredUploading(t *testing.T) {
+	h, db := newHandler(t, nil)
+	now := clockOf(t, h)
+	data := []byte("abandoned")
+	id := mustInitiate(t, h, "u1", map[string]any{
+		"name": "gone.bin", "size": len(data), "sha256": shaHex(data), "chunk_size": 1 << 20,
+	})
+	if code, body := do(t, h, http.MethodPut, "/files/"+id+"/chunks/0", "u1", bytes.NewReader(data)); code != http.StatusOK {
+		t.Fatalf("分片: %d %s", code, body)
+	}
+	*now = now.Add(25 * time.Hour)
+	gc := NewGCer(h)
+	gc.logf = func(string, ...any) {}
+	if n := gc.Once(context.Background()); n != 1 {
+		t.Fatalf("超 24h 未完成的 uploading 应被回收 1 个,实际 %d", n)
+	}
+	var st string
+	if err := db.QueryRow(context.Background(), `SELECT status FROM files WHERE id=?`, id).Scan(&st); err != nil {
+		t.Fatalf("查 status: %v", err)
+	}
+	if st != "deleted" {
+		t.Fatalf("回收后应 deleted,实际 %q", st)
+	}
+	if code, body := do(t, h, http.MethodGet, "/files/"+id, "u1", nil); code != http.StatusGone || errCode(t, body) != ErrUploadExpired {
+		t.Fatalf("回收后下载应 410+ERR_UPLOAD_EXPIRED,实际 %d %s", code, body)
+	}
+}

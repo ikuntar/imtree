@@ -73,7 +73,10 @@ func (a *AuthAdapter) authPassword(ctx context.Context, p *frame.AuthPayload, de
 		`SELECT id, pass_hash FROM users WHERE name=? LIMIT 1`, p.Username).
 		Scan(&uid, &passHash)
 	if errors.Is(err, sql.ErrNoRows) {
-		// 不区分「无此人/口令错」(防枚举,同 auth 码口径)
+		// 不区分「无此人/口令错」(防枚举,同 auth 码口径);审计 C2:对不存在的
+		// 用户也跑一次等价成本的 argon2id 校验,抹平「账号存在性」的时序侧信道,
+		// 与下方口令错路径返回同一错误。
+		auth.DummyVerifyPassword(p.Password)
 		return nil, auth.ErrUserNotFound
 	}
 	if err != nil {

@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -75,6 +76,7 @@ func serverTLS(ca *pki.CA) (*tls.Config, error) {
 		DNSNames:   []string{"localhost", host},
 		IPs:        []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
 		PublicKey:  pub,
+		ServerOnly: true, // 审计 C2-F8:服务端叶仅 ServerAuth(客户端叶不可冒充)
 	})
 	if err != nil {
 		return nil, err
@@ -156,7 +158,14 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	go files.NewGCer(filesH).Run(ctx) // GC 循环(PROTOCOL §5.2/Q13)
+	// 后台任务纳管:GC 与定时冷备均随 ctx 收敛;关停时经 bgWG 同步等待,
+	// 保证 db.Close() 不与它们并发(见第 5 节同步屏障)。
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		files.NewGCer(filesH).Run(ctx) // GC 循环(PROTOCOL §5.2/Q13)
+	}()
 
 	// 横切装配:限速器(分项令牌桶,档位可配)+审计哈希链(nil 语义的对立面)
 	rules := ratelimit.DefaultRules()
@@ -184,12 +193,18 @@ func run() error {
 	svcReg := services.NewRegistry()
 	apiSrv.SetServices(svcReg)
 	apiSrv.SetStreams(api.NewStreamRouter())
-	// Q15 三层字节限速(单流 1MB/s、用户 2MB/s、节点档 10MB/s 占位——
-	// 节点档应按出口标称 80% 配,部署时经参数定)
-	ps, pu, pn := bwlimit.DefaultQ15()
-	apiSrv.SetBWLimit(bwlimit.New(ps, pu, pn, 0))
-	// 定时冷备:VACUUM INTO 快照,滚动保留 7 份(运维节/PARAMS;24h 一档)
+	// Q15 三层字节限速:单流 1MB/s、用户 2MB/s 取 bwlimit 默认;节点档(L3)速率
+	// 改读配置 cfg.BWLimit.NodeBulkBps(= 出口标称 × 80%,PARAMS Q15),不再用包内
+	// 10MB/s 占位。第 4 参 burst 用拍板值 64KiB——此前传 0 会回落到「各档速率值」
+	// (L1 档即 1MB),与 PARAMS 不符。
+	ps, pu, _ := bwlimit.DefaultQ15()
+	const bwBurst = 64 << 10 // 统一突发上限 64KiB(PARAMS Q15 拍板值)
+	apiSrv.SetBWLimit(bwlimit.New(ps, pu, cfg.BWLimit.NodeBulkBps, bwBurst))
+	// 定时冷备:VACUUM INTO 快照,滚动保留 7 份(运维节/PARAMS;24h 一档)。
+	// 经 bgWG 纳管,关停时同 GC 一起被同步等待。
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		exec := func(c context.Context, q string, args ...any) error {
 			_, err := db.ExecRaw(c, q, args...) // VACUUM INTO 须裸执行(store.ExecRaw)
 			return err
@@ -336,7 +351,23 @@ func run() error {
 	if err := srv.Shutdown(shutCtx); err != nil {
 		logger.Warn("HTTP 优雅关闭超时", "err", err)
 	}
-	cancel() // 停写队列与后台任务
+
+	// ---- 5.1 关停同步屏障(顺序显式,不依赖 defer 栈隐式排序)----
+	// 停监听 → cancel()(驱动 GC/冷备随 ctx 收敛)→ 等后台任务退出(ShutdownTimeout
+	// 内)→ db.Close()。确保 store 收尾(checkpoint/关连接)不与仍在跑的 GC/冷备并发。
+	cancel()
+	bgCtx, bgCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout())
+	defer bgCancel()
+	bgDone := make(chan struct{})
+	go func() { bgWG.Wait(); close(bgDone) }()
+	select {
+	case <-bgDone:
+	case <-bgCtx.Done():
+		logger.Warn("后台任务(GC/冷备)退出超时,继续关停 store")
+	}
+	if err := db.Close(); err != nil { // 显式关 store(同步屏障落地);defer 仅作错误路径兜底
+		logger.Warn("store 关闭出错", "err", err)
+	}
 	logger.Info("imtreed 已退出")
 	return nil
 }
