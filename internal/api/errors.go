@@ -35,8 +35,8 @@ const (
 
 // 消息体上限(§4.3:body ≤4000 rune、整条 ≤64KB,超限拒收不拆分)。
 const (
-	MaxBodyRunes  = 4000
-	MaxMsgBytes   = 64 * 1024
+	MaxBodyRunes     = 4000
+	MaxMsgBytes      = 64 * 1024
 	DefaultPullLimit = 200 // §2.3 PULL limit 默认
 	MaxPullLimit     = 500 // §2.3 PULL limit 上限
 )

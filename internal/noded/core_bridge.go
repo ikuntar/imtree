@@ -1,8 +1,10 @@
 // core_bridge.go:帧循环与"云 ↔ 本地 TCP 服务"双向哑管道桥。
 //
-// 过渡态申报(与云端 internal/api/stream.go 同语义):v1 帧头无 stream_id,
-// DATA 帧只按会话当前**单活跃流**归属——新 STREAM_OPEN 覆盖旧桥(旧桥被
-// 关闭并尽力通告 CLOSE);yamux 数据流分通道后,此处仅替换归属判定一处。
+// 多流并发(v2 归属判定,与云端 internal/api/stream.go 同约定):云端转发给节点
+// 的 STREAM_OPEN 帧头 RID = prid(该提供方会话内唯一流标签),该流此后双向 DATA
+// 帧头 RID 都恒等于该 prid。节点按 prid 维护桥接表并发多桥;CLOSE 靠载荷
+// stream_id 反查定位单条流。未升级网关(RID 不设标签)时,DATA 回退归属到
+// 『最近一次打开的桥』以保持兼容;会话断开则全部桥就地收敛。
 package noded
 
 import (
@@ -25,8 +27,9 @@ const (
 	errInternal    = "ERR_INTERNAL"
 )
 
-// bridge 一条活跃服务流:本地 TCP 连接 + 停止钩子。
+// bridge 一条活跃服务流:流标签(prid)+ 本地 TCP 连接 + 停止钩子。
 type bridge struct {
+	prid     uint32 // 流标签 = STREAM_OPEN 帧头 RID;云→节点 DATA 归属判据
 	streamID string
 	local    net.Conn
 	stop     chan struct{} // 关闭 = 令泵 goroutine 立刻收摊
@@ -37,15 +40,18 @@ type bridge struct {
 func (b *bridge) shutdown() { b.once.Do(func() { close(b.stop); _ = b.local.Close() }) }
 
 // session 帧循环期共享状态:写锁串行化控制流写(泵与循环并发写)、rid 计数、
-// 单活跃桥指针、会话 context(本地拨号可被取消)。
+// 并发多桥表(prid 主表 + stream_id 反查表)、最近打开的桥(DATA 兼容回退)、
+// 会话 context(本地拨号可被取消)。
 type session struct {
-	ctx     context.Context
-	ctrl    net.Conn
-	writeMu sync.Mutex
-	ridMu   sync.Mutex
-	ridSeq  uint32
-	mu      sync.Mutex
-	active  *bridge
+	ctx      context.Context
+	ctrl     net.Conn
+	writeMu  sync.Mutex
+	ridMu    sync.Mutex
+	ridSeq   uint32
+	mu       sync.Mutex
+	bridges  map[uint32]*bridge // prid → 桥(并发多流主表)
+	byStream map[string]*bridge // stream_id → 桥(CLOSE 载荷定位反查表)
+	last     *bridge            // 最近打开的桥(未升级网关的 DATA 回退目标)
 }
 
 func (s *session) nextRID() uint32 {
@@ -62,37 +68,77 @@ func (s *session) sendFrame(f *frame.Frame) error {
 	return frame.WriteFrame(s.ctrl, f)
 }
 
-// setActive 装新桥;返回被覆盖的旧桥(单活跃流:新流覆盖旧桥,见包注)。
-func (s *session) setActive(b *bridge) *bridge {
+// addBridge 登记新桥(以 f.RID 即 prid 为流标签;**不覆盖**同会话既有桥),
+// 并更新 stream_id 反查表与『最近打开』指针。
+func (s *session) addBridge(b *bridge) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	old := s.active
-	s.active = b
-	return old
-}
-
-// clearActive 摘桥(仅当当前活跃就是它;防误摘被新流覆盖的旧绑定)。
-func (s *session) clearActive(b *bridge) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.active == b {
-		s.active = nil
-		return true
+	if s.bridges == nil {
+		s.bridges = make(map[uint32]*bridge)
 	}
-	return false
+	if s.byStream == nil {
+		s.byStream = make(map[string]*bridge)
+	}
+	s.bridges[b.prid] = b
+	s.byStream[b.streamID] = b
+	s.last = b
 }
 
-// getActive 当前活跃桥(可 nil)。
-func (s *session) getActive() *bridge {
+// removeBridge 从两张表摘桥,返回它此前是否登记在案(幂等:已摘/被顶替 → false)。
+func (s *session) removeBridge(b *bridge) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.active
+	registered := false
+	if cur, ok := s.bridges[b.prid]; ok && cur == b {
+		delete(s.bridges, b.prid)
+		registered = true
+	}
+	if cur, ok := s.byStream[b.streamID]; ok && cur == b {
+		delete(s.byStream, b.streamID)
+	}
+	if s.last == b {
+		s.last = nil // 回退目标已收敛,不再指它(其余流仍按各自 prid 精确归属)
+	}
+	return registered
+}
+
+// dataTarget 云→本地 DATA 归属:先按帧头 RID(=prid)精确查表;查不到则回退
+// 『最近一次打开的桥』(兼容尚未升级、不设流标签的网关);仍无 → nil(容忍丢弃)。
+func (s *session) dataTarget(rid uint32) *bridge {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b, ok := s.bridges[rid]; ok {
+		return b
+	}
+	return s.last
+}
+
+// lookupByStream 按 CLOSE 载荷 stream_id 反查桥(可 nil)。
+func (s *session) lookupByStream(streamID string) *bridge {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.byStream[streamID]
+}
+
+// closeAll 会话断开:清空两表并就地收敛全部桥(帧循环退出兜底,幂等)。
+func (s *session) closeAll() {
+	s.mu.Lock()
+	all := make([]*bridge, 0, len(s.bridges))
+	for _, b := range s.bridges {
+		all = append(all, b)
+	}
+	s.bridges, s.byStream, s.last = nil, nil, nil
+	s.mu.Unlock()
+	for _, b := range all {
+		b.shutdown()
+	}
 }
 
 // frameLoop 控制流帧循环:分发 STREAM_OPEN/CLOSE/DATA/ERR,未知帧型容忍忽略
 // (§2.2);IO 错误(含 ctx 取消掐流)→ 上抛断连语义。
 func (n *NodeCore) frameLoop(ctx context.Context, ctrl net.Conn, rid *ridRef) error {
 	s := &session{ctx: ctx, ctrl: ctrl, ridSeq: rid.next} // 延续会话 rid 序列
+	defer s.closeAll()                                    // 会话断开:全部桥就地收敛
 	for {
 		f, err := frame.ReadFrame(ctrl)
 		if err != nil {
@@ -123,7 +169,8 @@ func (n *NodeCore) frameLoop(ctx context.Context, ctrl net.Conn, rid *ridRef) er
 	}
 }
 
-// handleStreamOpen 查 services → 拨本地 TCP → 装单活跃桥 → ACK(rid 对齐)。
+// handleStreamOpen 查 services → 拨本地 TCP → 以 f.RID(=prid)登记新桥(不覆盖
+// 既有桥,支持并发多流)→ 起泵 → ACK(rid 对齐)。
 func (n *NodeCore) handleStreamOpen(s *session, f *frame.Frame) error {
 	var p frame.StreamOpenPayload
 	if err := f.DecodeJSON(&p); err != nil {
@@ -144,50 +191,48 @@ func (n *NodeCore) handleStreamOpen(s *session, f *frame.Frame) error {
 		n.sendErr(s, f.RID, errInternal, "拨本地服务失败: "+err.Error())
 		return nil
 	}
-	b := &bridge{streamID: *p.StreamID, local: local, stop: make(chan struct{})}
-	// 单活跃流过渡态:新流覆盖旧桥(见包注申报)——旧桥就地收敛。
-	if old := s.setActive(b); old != nil {
-		n.logger().Warn("noded: 新流覆盖旧活跃桥", "old", old.streamID, "new", b.streamID)
-		old.shutdown()
-	}
+	b := &bridge{prid: f.RID, streamID: *p.StreamID, local: local, stop: make(chan struct{})}
+	// 并发多流:以 STREAM_OPEN 帧头 RID 为流标签登记,不覆盖任何既有桥。
+	s.addBridge(b)
 	// 本地→云泵:本地读到数据即造 DATA 帧回云(哑管道,不解析)。
 	go n.pumpLocalToCloud(s, b)
-	n.logger().Info("noded: 服务流已桥接", "stream", b.streamID,
+	n.logger().Info("noded: 服务流已桥接", "prid", b.prid, "stream", b.streamID,
 		"service", *p.ServiceID, "local", localAddr)
 	return n.sendAck(s, f.RID)
 }
 
-// handleClose 云端关流:关桥 + ACK(幂等;未知/已覆盖的流同样 ACK,§6.2)。
+// handleClose 云端关流:按载荷 stream_id 反查单条桥 → 关桥并从两表摘除(其它桥
+// 不受影响)+ ACK(幂等;未知/已关的流同样 ACK,§6.2)。
 func (n *NodeCore) handleClose(s *session, f *frame.Frame) {
 	var p frame.ClosePayload
 	if err := f.DecodeJSON(&p); err != nil || p.StreamID == nil {
 		n.sendErr(s, f.RID, errSvcNotFound, "CLOSE 载荷非法")
 		return
 	}
-	if b := s.getActive(); b != nil && b.streamID == *p.StreamID {
-		s.clearActive(b)
+	if b := s.lookupByStream(*p.StreamID); b != nil {
+		s.removeBridge(b)
 		b.shutdown()
-		n.logger().Info("noded: 服务流已关闭", "stream", b.streamID)
+		n.logger().Info("noded: 服务流已关闭", "prid", b.prid, "stream", b.streamID)
 	}
 	_ = n.sendAck(s, f.RID)
 }
 
-// handleData 云→本地:DATA 裸字节写进当前活跃桥(哑管道;无活跃桥则容忍丢弃,
-// 与云端 handleData 的无归属语义对称)。
+// handleData 云→本地:DATA 裸字节写进 RID 所指桥(prid 命中);RID 未命中(未升级
+// 网关)回退最近打开的桥;都无归属则容忍丢弃(与云端无归属语义对称)。
 func (n *NodeCore) handleData(s *session, f *frame.Frame) {
-	b := s.getActive()
+	b := s.dataTarget(f.RID)
 	if b == nil {
 		return // 无归属 DATA:忽略不断连(§2.2 未知容忍面)
 	}
 	if _, err := b.local.Write(f.Payload); err != nil {
-		n.logger().Warn("noded: 写本地失败,收敛桥", "stream", b.streamID, "err", err)
-		s.clearActive(b)
+		n.logger().Warn("noded: 写本地失败,收敛桥", "prid", b.prid, "stream", b.streamID, "err", err)
+		s.removeBridge(b)
 		b.shutdown()
 	}
 }
 
-// pumpLocalToCloud 本地连接 → 云:循环读块并写 DATA 帧;读 EOF/错误 =
-// 本地侧收敛,关桥并尽力通告 CLOSE。
+// pumpLocalToCloud 本地连接 → 云:循环读块并写 DATA 帧,帧头 RID 用该桥的 prid
+// (云端按此归属回流);读 EOF/错误 = 本地侧收敛,关桥并尽力通告 CLOSE。
 func (n *NodeCore) pumpLocalToCloud(s *session, b *bridge) {
 	buf := make([]byte, bridgeChunk)
 	for {
@@ -200,20 +245,20 @@ func (n *NodeCore) pumpLocalToCloud(s *session, b *bridge) {
 		if m > 0 {
 			chunk := make([]byte, m)
 			copy(chunk, buf[:m])
-			if werr := s.sendFrame(frame.NewDataFrame(s.nextRID(), chunk)); werr != nil {
-				n.logger().Warn("noded: DATA 上云失败", "stream", b.streamID, "err", werr)
-				s.clearActive(b)
+			if werr := s.sendFrame(frame.NewDataFrame(b.prid, chunk)); werr != nil {
+				n.logger().Warn("noded: DATA 上云失败", "prid", b.prid, "stream", b.streamID, "err", werr)
+				s.removeBridge(b)
 				b.shutdown()
 				return
 			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
-				n.logger().Info("noded: 本地侧收敛", "stream", b.streamID)
+				n.logger().Info("noded: 本地侧收敛", "prid", b.prid, "stream", b.streamID)
 			} else {
-				n.logger().Warn("noded: 本地读失败", "stream", b.streamID, "err", err)
+				n.logger().Warn("noded: 本地读失败", "prid", b.prid, "stream", b.streamID, "err", err)
 			}
-			if s.clearActive(b) { // 仍是最活跃流才代关云端流
+			if s.removeBridge(b) { // 仍登记在案才代关云端流
 				n.sendClose(s, b.streamID, "local_eof")
 			}
 			b.shutdown()

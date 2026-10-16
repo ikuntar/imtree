@@ -22,16 +22,16 @@ import (
 
 // Action 词表(schema 注释约定,应用层枚举;轮转/删除动作本身入审计)。
 const (
-	ActionLoginFail  = "login_fail"
-	ActionGrantIssue = "grant_issue"
-	ActionGrantRevoke = "grant_revoke"
+	ActionLoginFail    = "login_fail"
+	ActionGrantIssue   = "grant_issue"
+	ActionGrantRevoke  = "grant_revoke"
 	ActionInviteRedeem = "invite_redeem"
-	ActionAdminOp    = "admin_op"
+	ActionAdminOp      = "admin_op"
 	ActionNodeRegister = "node_register"
-	ActionNodeRemove = "node_remove"
-	ActionStreamOpen = "stream_open"
-	ActionRotate     = "rotate"  // 轮转(本包自动记录)
-	ActionDelete     = "delete"  // 删除(本包自动记录)
+	ActionNodeRemove   = "node_remove"
+	ActionStreamOpen   = "stream_open"
+	ActionRotate       = "rotate" // 轮转(本包自动记录)
+	ActionDelete       = "delete" // 删除(本包自动记录)
 )
 
 // ErrNotSecurity 拒绝删除安全事件(Q9:绝不静默删安全事件)。
@@ -39,17 +39,17 @@ var ErrNotSecurity = errors.New("audit: 安全事件不可删除")
 
 // Row 对应 audit_log 一行。
 type Row struct {
-	ID        string // 应用生成 id(uuid 形态)
-	Seq       int64
-	Ts        int64 // unix 秒
-	Actor     string
-	Action    string
-	Target    string // 可空
-	Detail    string // JSON,精简;禁 DATA 内容(哑管道)
+	ID         string // 应用生成 id(uuid 形态)
+	Seq        int64
+	Ts         int64 // unix 秒
+	Actor      string
+	Action     string
+	Target     string // 可空
+	Detail     string // JSON,精简;禁 DATA 内容(哑管道)
 	IsSecurity bool
-	PrevHash  string // 上一条 entry_hash;首条为空串
-	EntryHash string // SHA-256(prev_hash || 规范化本行)
-	Deleted   bool   // 软删位(轮转后清列)
+	PrevHash   string // 上一条 entry_hash;首条为空串
+	EntryHash  string // SHA-256(prev_hash || 规范化本行)
+	Deleted    bool   // 软删位(轮转后清列)
 }
 
 // Store 是最小存储接口:*sql.DB 即满足(sqlStore 适配,见 sqlstore.go),

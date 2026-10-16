@@ -117,11 +117,11 @@ func TestRecycle(t *testing.T) {
 		KindMsg:  {Cap: 2, Per: 2, Period: time.Minute, IdleTTL: 10 * time.Minute},
 		KindConn: {Cap: 1, Per: 1, Period: time.Minute, MaxFails: 1, CoolDown: time.Hour, IdleTTL: time.Minute},
 	})
-	l.Allow(KindMsg, "idle")          // tokens=1 -> 闲置
-	l.Allow(KindMsg, "drained")       // tokens=1
-	l.Allow(KindMsg, "drained")       // tokens=0 -> 空桶候选
-	l.Allow(KindConn, "blocked")      // tokens=0
-	l.ReportFailure(KindConn, "b2")   // 触发冷却(bucket 创建满桶)
+	l.Allow(KindMsg, "idle")        // tokens=1 -> 闲置
+	l.Allow(KindMsg, "drained")     // tokens=1
+	l.Allow(KindMsg, "drained")     // tokens=0 -> 空桶候选
+	l.Allow(KindConn, "blocked")    // tokens=0
+	l.ReportFailure(KindConn, "b2") // 触发冷却(bucket 创建满桶)
 	fc.advance(20 * time.Minute)
 	// 20min 后:msg 速率补满(drained 又有了令牌)-> 不回收?
 	// 补充发生在 Allow 时而非时钟推进,桶状态仍记录 last=创建时刻,

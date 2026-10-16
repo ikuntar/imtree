@@ -96,6 +96,7 @@ def start_node():
         "IMTREE_WEBDAV_ROOT": share,
         "IMTREE_WEBDAV_ADDR": "127.0.0.1:18099",  # 直传用固定口(lan 指向它)
         "IMTREE_SVC_LAN_MAP": "node:webdav=127.0.0.1:18099",
+        "IMTREE_SVC_MAP": "node:webdav2=127.0.0.1:18099",  # J5:无 LAN 提示,恒 relay
         "IMTREE_NODE_CERT": os.path.join(BASE, "nodecred.crt"),
         "IMTREE_NODE_KEY": os.path.join(BASE, "nodecred.key"),
     })
@@ -377,6 +378,59 @@ def journey_service_direct():
     assert "node:webdav" in cli_out, "服务表未见 node:webdav:\n%s" % cli_out[-300:]
 
 
+# ---------------------------------------------------------------- 旅程五
+
+def journey_multi_stream():
+    """多流并发:CLI 经云 relay 同时开多条流(各自 RID 标签)到节点 WebDAV,
+    并发 PUT 再并发 GET,内容逐一对账——证明 RID 流标签路由三段(clid/网关/节点)
+    端到端无串流。映射 relay:此旅程用不带 LAN 提示的第二服务(node:webdav2)。"""
+    import concurrent.futures as cf
+    st, out = rest("POST", "/v1/auth/l1", {"user_id": "u-admin", "ttl_secs": 3600})
+    assert st == 200 and out.get("code"), "L1 签发失败 %s %s" % (st, out)
+    env = os.environ.copy()
+    env.update({
+        "IMTREE_CLOUD_ADDR": "127.0.0.1:%d" % PORTS["frame"],
+        "IMTREE_CA": os.path.join(BASE, "data", "pki", "root_ca.crt"),
+        "IMTREE_L1": out["code"],
+        "IMTREE_CLI_MAP": "node:webdav2=%d" % (PORTS["map"] + 1),
+        "IMTREE_DEVICE_ID": "j5-cli",
+    })
+    p = subprocess.Popen([os.path.join(BASE, "imtree-cli")], env=env,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    PROCS.append(p)
+    port = PORTS["map"] + 1
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), 0.3).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+
+    N = 8
+    bodies = {i: (("J5-%d-" % i).encode() * (2000 + 300 * i)) for i in range(N)}
+
+    def put(i):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request("PUT", "/j5-%d.bin" % i, body=bodies[i])
+        r = c.getresponse(); r.read(); c.close()
+        return i, r.status
+
+    def get(i):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request("GET", "/j5-%d.bin" % i)
+        r = c.getresponse(); b = r.read(); c.close()
+        return i, r.status, b
+
+    with cf.ThreadPoolExecutor(max_workers=N) as ex:
+        for i, status in ex.map(put, range(N)):
+            assert status in (201, 204), "并发 PUT %d → %s" % (i, status)
+        for i, status, b in ex.map(get, range(N)):
+            assert status == 200, "并发 GET %d → %s" % (i, status)
+            assert b == bodies[i], "流 %d 内容串/损:%d vs %d 字节" % (i, len(b), len(bodies[i]))
+    p.send_signal(signal.SIGTERM)
+
+
 # ---------------------------------------------------------------- 主流程
 
 def main():
@@ -392,6 +446,7 @@ def main():
         run_journey("J2 云盘(分片/对账/下载)", journey_files)
         run_journey("J3 服务(隧道/WebDAV 穿云)", journey_service)
         run_journey("J4 直传短路(LAN 直连不进云)", journey_service_direct)
+        run_journey("J5 多流并发(8 流 relay 无串流)", journey_multi_stream)
     finally:
         for p in PROCS:
             try:

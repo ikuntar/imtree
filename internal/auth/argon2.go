@@ -30,12 +30,12 @@ import (
 
 // argon2id 钉死参数(见文件头;改动需同步评审,不做成配置项)。
 const (
-	argonVersion  = 19  // argon2 版本(v=19 = RFC 9106 定稿版)
-	argonMemoryKB = 64  // 单位 MiB;编码串写 KiB:65536 KiB = 64 MiB
-	argonIters    = 3   // t:时间成本(迭代)
-	argonParall   = 2   // p:并行度
-	argonSaltLen  = 16  // 盐字节数(crypto/rand)
-	argonKeyLen   = 32  // 派生哈希字节数
+	argonVersion  = 19 // argon2 版本(v=19 = RFC 9106 定稿版)
+	argonMemoryKB = 64 // 单位 MiB;编码串写 KiB:65536 KiB = 64 MiB
+	argonIters    = 3  // t:时间成本(迭代)
+	argonParall   = 2  // p:并行度
+	argonSaltLen  = 16 // 盐字节数(crypto/rand)
+	argonKeyLen   = 32 // 派生哈希字节数
 	argonPrefix   = "argon2id"
 )
 

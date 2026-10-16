@@ -12,9 +12,9 @@ import (
 // TTL 参数(PARAMS「凭证与 PKI」拍板值)。
 // TODO(config): 改由 cfg.Auth.* 下发(config 结构暂未含,申报主会话)。
 const (
-	accessTTL     = 2 * time.Hour        // access 2h(§3.1)
-	refreshTTL    = 7 * 24 * time.Hour   // refresh 7d 滑动(§3.1)
-	sessionMaxAge = 30 * 24 * time.Hour  // 累计 30 天强制重登(§3.1)
+	accessTTL     = 2 * time.Hour       // access 2h(§3.1)
+	refreshTTL    = 7 * 24 * time.Hour  // refresh 7d 滑动(§3.1)
+	sessionMaxAge = 30 * 24 * time.Hour // 累计 30 天强制重登(§3.1)
 )
 
 // TokenPair L2 双凭证(§3.1)。

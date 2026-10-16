@@ -17,17 +17,17 @@ var jwtB64 = base64.RawURLEncoding
 // Claims L2/L1/agent 通用声明集(字段命名对齐 §3/Q11:
 // sub=user:<id>|agent 主体、aud=access|refresh、jti、cnf、scope、agent_id)。
 type Claims struct {
-	Iss      string  `json:"iss,omitempty"`
-	Sub      string  `json:"sub"`               // "user:<id>"(§3.2 principal 语义)
-	Aud      string  `json:"aud"`               // "access" | "refresh"
-	Exp      int64   `json:"exp"`               // unix 秒
-	Iat      int64   `json:"iat"`               // unix 秒
-	Jti      string  `json:"jti"`               // 凭证唯一 id(黑名单键,Q11)
-	CnfKty   string  `json:"cnf_kty,omitempty"` // "OKP"|"ed25519"(首用绑定,§3.2 DPoP 式)
-	CnfX     string  `json:"cnf_x,omitempty"`   // 绑定公钥 base64url 裸 32 字节
-	DeviceID string  `json:"did,omitempty"`     // 绑定设备(§3.2「此后凭证只认该设备」)
-	AgentID  string  `json:"agent,omitempty"`   // Q11 agent_id(agent 凭证才有)
-	Scope    []string `json:"scope,omitempty"`  // Q11 白名单 scope(agent 凭证才有)
+	Iss      string   `json:"iss,omitempty"`
+	Sub      string   `json:"sub"`               // "user:<id>"(§3.2 principal 语义)
+	Aud      string   `json:"aud"`               // "access" | "refresh"
+	Exp      int64    `json:"exp"`               // unix 秒
+	Iat      int64    `json:"iat"`               // unix 秒
+	Jti      string   `json:"jti"`               // 凭证唯一 id(黑名单键,Q11)
+	CnfKty   string   `json:"cnf_kty,omitempty"` // "OKP"|"ed25519"(首用绑定,§3.2 DPoP 式)
+	CnfX     string   `json:"cnf_x,omitempty"`   // 绑定公钥 base64url 裸 32 字节
+	DeviceID string   `json:"did,omitempty"`     // 绑定设备(§3.2「此后凭证只认该设备」)
+	AgentID  string   `json:"agent,omitempty"`   // Q11 agent_id(agent 凭证才有)
+	Scope    []string `json:"scope,omitempty"`   // Q11 白名单 scope(agent 凭证才有)
 }
 
 // header JWS 头:只允许 {"alg":"EdDSA","typ":"JWT","kid":...}。

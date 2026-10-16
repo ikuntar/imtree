@@ -5,6 +5,7 @@ package noded
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -235,7 +236,9 @@ func TestBridgeEcho(t *testing.T) {
 		t.Fatalf("STREAM_OPEN 应回 ACK rid=100,实际 0x%02X rid=%d", ack.Type, ack.RID)
 	}
 
-	// 云→本地→云 回显:发 DATA,应收到内容一致的 DATA
+	// 云→本地→云 回显:发 DATA,应收到内容一致的 DATA。
+	// 注:DATA 头 RID=101 ≠ 该流 prid(=STREAM_OPEN rid=100),此处刻意走
+	// 『未升级网关』回退路径(未命中 prid → 归属最近打开的桥)。
 	payload := []byte("hello-imtree-p1")
 	writeFrame(t, s.ctrl, frame.NewDataFrame(101, payload))
 	echo := readFrameTo(t, s.ctrl, 5*time.Second)
@@ -429,4 +432,69 @@ func TestSvcRegLANAnnouncement(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBridgeMultiStream:同一会话内并发多桥——以 STREAM_OPEN 帧头 RID 为流标签
+// (prid),各流 DATA 回包必须带自己的 prid 且字节内容一一对应、互不串流;
+// CLOSE 只收敛对应流,其余流照常收发。(协议约定:某流双向 DATA 头 RID 恒等于
+// 该流 STREAM_OPEN 的 RID。)
+func TestBridgeMultiStream(t *testing.T) {
+	echoAddr, stopEcho := echoServer(t)
+	defer stopEcho()
+	cloud := newFakeCloud(t)
+	node := newTestNode(cloud.addr(), map[string]string{"node:echo": echoAddr})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = node.Run(ctx) }()
+	s := cloud.nextSession(t)
+
+	prids := []uint32{101, 102, 103, 104}
+
+	// 同时对同一回显本地服务开 4 条流:STREAM_OPEN 头 RID 即该流 prid
+	for _, prid := range prids {
+		sid, svc := fmt.Sprintf("s%d", prid), "node:echo"
+		writeFrame(t, s.ctrl, frame.MustJSONFrame(frame.TypeStreamOpen, prid,
+			frame.StreamOpenPayload{StreamID: &sid, ServiceID: &svc}))
+	}
+	// ACK 必须逐条回填 STREAM_OPEN 的 RID(=prid)
+	for _, prid := range prids {
+		ack := readFrameTo(t, s.ctrl, 5*time.Second)
+		if ack.Type != frame.TypeAck || ack.RID != prid {
+			t.Fatalf("STREAM_OPEN(prid=%d)应回 ACK rid=%d,实际 0x%02X rid=%d",
+				prid, prid, ack.Type, ack.RID)
+		}
+	}
+
+	// echoRound 对指定各流各发一块 DATA 并立即读回:回包头 RID 与内容必须同属本流
+	echoRound := func(want []uint32, tag string) {
+		t.Helper()
+		for _, prid := range want {
+			payload := []byte(fmt.Sprintf("%s-prid-%d", tag, prid))
+			writeFrame(t, s.ctrl, frame.NewDataFrame(prid, payload))
+			e := readFrameTo(t, s.ctrl, 5*time.Second)
+			if e.Type != frame.TypeData {
+				t.Fatalf("prid=%d 期望 DATA 回显,实际 0x%02X", prid, e.Type)
+			}
+			if e.RID != prid {
+				t.Fatalf("prid=%d 回包 RID 应为 %d,实际 %d(流标签串流)", prid, prid, e.RID)
+			}
+			if string(e.Payload) != string(payload) {
+				t.Fatalf("prid=%d 回显失真: 发 %q 收 %q", prid, payload, e.Payload)
+			}
+		}
+	}
+
+	// 多轮多块:并发多桥下每条流独立回显
+	for r := 0; r < 3; r++ {
+		echoRound(prids, fmt.Sprintf("r%d", r))
+	}
+
+	// CLOSE 仅收敛 s102:其余三条(101/103/104)必须仍可收发
+	sid102 := "s102"
+	writeFrame(t, s.ctrl, frame.MustJSONFrame(frame.TypeClose, 900,
+		frame.ClosePayload{StreamID: &sid102}))
+	if ack := readFrameTo(t, s.ctrl, 5*time.Second); ack.Type != frame.TypeAck || ack.RID != 900 {
+		t.Fatalf("CLOSE 应回 ACK rid=900,实际 0x%02X rid=%d", ack.Type, ack.RID)
+	}
+	echoRound([]uint32{101, 103, 104}, "post-close")
 }

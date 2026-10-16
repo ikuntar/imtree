@@ -4,6 +4,7 @@
 //     多设备(不同 device_id)同收投递(§3.4 裁决);
 //   - device → session:同 device_id 重复 AUTH 顶号,旧会话收
 //     ERR_SESSION_SUPERSEDED 后被服务端关闭(§3.4)。
+//
 // 投递为 enqueue(非阻塞):每会话自带 writer goroutine 消费队列,
 // 广播方永不被慢连接卡死(v1 队列不设上限——丢消息=协议事故,背压
 // 交 TCP;断连时 flush 残留直接丢弃)。

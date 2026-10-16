@@ -4,9 +4,10 @@
 // kid)→ SVC_LIST 服务发现 → 把云端服务映射到本地回环端口,双向泵 DATA
 // (本地端口映射,DESIGN §6)。断线退避重连(1s→60s),用 refresh_token 再认证。
 //
-// 单活跃流过渡态申报(与云端 internal/api/stream.go 同语义):v1 帧头无
-// stream_id,云端流路由目前每会话同时仅一路流(yamux 数据流升级后解除),
-// 故客户端 v1 串行处理连接:每映射同一路,后来的排队;并发多路等 yamux 升级。
+// 多流并发(云端按 DATA 帧头 RID 做流标签路由):客户端为每条本地连接分配唯一
+// 流标签 r(= STREAM_OPEN 帧头 RID),该流双向 DATA 帧头 RID 恒为 r,读者循环
+// 按 RID 精确投递到对应本地连接;sinks 表以 r 登记,流结束只注销自己,多路并行
+// 互不串流(全局单流闸已移除)。
 package clid
 
 import (

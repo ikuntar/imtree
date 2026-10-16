@@ -35,9 +35,9 @@ func (stubStore) InsertMessage(_, _, _, _, _, _, _ string, _ int64) (uint64, boo
 	return 1, false, nil
 }
 func (stubStore) RevokeTarget(_ string, _ uint64, _ int64) (uint64, error) { return 1, nil }
-func (stubStore) ConvExists(_ string) (bool, error)                       { return true, nil }
-func (stubStore) IsMember(_, _ string) (bool, error)                      { return true, nil }
-func (stubStore) MemberIDs(_ string) ([]string, error)                    { return []string{"user:t"}, nil }
+func (stubStore) ConvExists(_ string) (bool, error)                        { return true, nil }
+func (stubStore) IsMember(_, _ string) (bool, error)                       { return true, nil }
+func (stubStore) MemberIDs(_ string) ([]string, error)                     { return []string{"user:t"}, nil }
 func (stubStore) PullMessages(_ string, _ uint64, _ int) ([]api.MsgRow, uint64, error) {
 	return nil, 0, nil
 }

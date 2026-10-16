@@ -201,6 +201,12 @@ func run() error {
 				logger.Warn("备份失败", "err", err)
 				return
 			}
+			// 伴随 manifest(sha256+表行数+integrity_check),供 offsite.sh/恢复演练对账
+			if m, merr := backup.BuildManifest(p); merr != nil {
+				logger.Warn("manifest 生成失败", "err", merr)
+			} else if werr := backup.WriteManifest(p+".manifest.json", m); werr != nil {
+				logger.Warn("manifest 写入失败", "err", werr)
+			}
 			n, _ := backup.Prune(dest, 7)
 			logger.Info("备份完成", "path", p, "pruned", n)
 		}

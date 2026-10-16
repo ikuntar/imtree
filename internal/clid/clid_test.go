@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"strconv"
@@ -417,5 +418,67 @@ func TestDirectFallbackRelay(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "回落 relay node:echo") {
 		t.Fatalf("stdout 应含回落行,实际 %q", buf.String())
+	}
+}
+
+// TestMultiStreamConcurrent:同一映射口上同时开 6 条本地连接,各发带唯一标签的
+// 字节;假云端按帧头 RID 回显(与收到相同的流标签)。断言每条连接只收到自己的
+// 回显、无串流,且 6 条流均已在云端开流(去掉全局单流闸后应并行)。
+func TestMultiStreamConcurrent(t *testing.T) {
+	fc := newFakeCloud(t)
+	port := freePort(t)
+	c := newTestClient(fc, map[string]string{"node:echo": strconv.Itoa(port)})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = c.Run(ctx) }()
+
+	// 先探一次拿就绪(随即关闭),再并发开 6 条。
+	waitLocalDial(t, port).Close()
+
+	const n = 6
+	conns := make([]net.Conn, n)
+	for i := range conns {
+		conns[i] = waitLocalDial(t, port)
+		defer conns[i].Close()
+	}
+
+	// 汇聚同一时刻一起收发,尽最大可能交叠 6 条流的上行/下行帧。
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int, conn net.Conn) {
+			defer wg.Done()
+			<-start
+			tag := fmt.Sprintf("stream-%d-%s", i, strings.Repeat("z", i))
+			if _, err := conn.Write([]byte(tag)); err != nil {
+				errs <- fmt.Errorf("流 %d 写: %w", i, err)
+				return
+			}
+			buf := make([]byte, len(tag))
+			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			if _, err := io.ReadFull(conn, buf); err != nil {
+				errs <- fmt.Errorf("流 %d 读: %w", i, err)
+				return
+			}
+			if string(buf) != tag {
+				errs <- fmt.Errorf("流 %d 串流: 期望 %q 得到 %q", i, tag, buf)
+			}
+		}(i, conns[i])
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+
+	fc.mu.Lock()
+	opened := len(fc.opened)
+	fc.mu.Unlock()
+	// 就绪探测连接本身也会开一条流(随即关闭),故为 n+1;下限 n 才是并发证据
+	if opened < n {
+		t.Fatalf("应并行开至少 %d 条流,实际 %d", n, opened)
 	}
 }

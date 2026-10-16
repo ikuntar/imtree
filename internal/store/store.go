@@ -18,11 +18,11 @@ import (
 
 // DB 封装双句柄:writer(单连接,由 writer goroutine 独占事务调度)与 reader(连接池)。
 type DB struct {
-	writer  *sql.DB    // MaxOpenConns=1,承载全部写事务
-	reader  *sql.DB    // 读连接池(PARAMS Q8)
-	tasks   chan *task // 写队列(带缓冲,满则提交侧阻塞=天然背压)
-	done    chan struct{} // Close 时等待 writer goroutine 退出
-	cfg     *config.Config
+	writer *sql.DB       // MaxOpenConns=1,承载全部写事务
+	reader *sql.DB       // 读连接池(PARAMS Q8)
+	tasks  chan *task    // 写队列(带缓冲,满则提交侧阻塞=天然背压)
+	done   chan struct{} // Close 时等待 writer goroutine 退出
+	cfg    *config.Config
 }
 
 // Open 按 PARAMS Q8 建立连接、应用 PRAGMA、执行 DDL 建库,并启动单 writer goroutine。
@@ -72,8 +72,8 @@ func Open(ctx context.Context, cfg *config.Config) (*DB, error) {
 
 // Close 停写队列(排空在途任务)→ 收尾 checkpoint(TRUNCATE,Q8 凌晨策略的退出等效)→ 关连接。
 func (d *DB) Close() error {
-	close(d.tasks)   // 不再接受新任务
-	<-d.done        // 等 writer goroutine 退出
+	close(d.tasks) // 不再接受新任务
+	<-d.done       // 等 writer goroutine 退出
 	if _, err := d.writer.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
 		return fmt.Errorf("store: 退出 checkpoint: %w", err)
 	}

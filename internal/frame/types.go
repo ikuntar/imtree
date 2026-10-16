@@ -71,21 +71,21 @@ func (p *AuthPayload) Validate() error {
 
 // AuthOKPayload S→C,下发会话参数(§3.1;access/refresh 仅 method=password)。
 type AuthOKPayload struct {
-	SessionID          *string `json:"session_id"` // *
-	UserID             *string `json:"user_id"`    // * user:<id>/agent:<id>
-	AccessToken        string  `json:"access_token,omitempty"`
-	RefreshToken       string  `json:"refresh_token,omitempty"`
-	ExpiresAt          *string `json:"expires_at"` // * RFC3339 UTC
-	ServerTime         *int64  `json:"server_time"`
-	MaxFrameBytes      *int64  `json:"max_frame_bytes"`      // * 示意 16777216
-	HeartbeatInterval  *int    `json:"heartbeat_interval"`   // * PING 间隔秒(示意 25)
+	SessionID         *string `json:"session_id"` // *
+	UserID            *string `json:"user_id"`    // * user:<id>/agent:<id>
+	AccessToken       string  `json:"access_token,omitempty"`
+	RefreshToken      string  `json:"refresh_token,omitempty"`
+	ExpiresAt         *string `json:"expires_at"` // * RFC3339 UTC
+	ServerTime        *int64  `json:"server_time"`
+	MaxFrameBytes     *int64  `json:"max_frame_bytes"`    // * 示意 16777216
+	HeartbeatInterval *int    `json:"heartbeat_interval"` // * PING 间隔秒(示意 25)
 }
 
 // ------------------------------------------------------------------ ERR(0x03)
 
 // ErrPayload 统一错误载荷(§2.3;码表与 retryable 见 §7)。
 type ErrPayload struct {
-	Code      *string `json:"code"`       // * ERR_*
+	Code      *string `json:"code"` // * ERR_*
 	Message   string  `json:"message,omitempty"`
 	RIDRef    int64   `json:"rid_ref,omitempty"` // 回填出错请求的 rid
 	Retryable bool    `json:"retryable"`         // 未列码一律 false(§7)
@@ -152,9 +152,9 @@ type MsgAckPayload struct {
 
 // PullPayload C→S 补拉(§4.4)。limit 缺省 200、上限 500(§2.3)。
 type PullPayload struct {
-	ConvID   *string `json:"conv_id"`             // *
-	SinceSeq *uint64 `json:"since_seq"`           // *
-	Limit    int     `json:"limit,omitempty"`     // 默认 200,上限 500
+	ConvID   *string `json:"conv_id"`         // *
+	SinceSeq *uint64 `json:"since_seq"`       // *
+	Limit    int     `json:"limit,omitempty"` // 默认 200,上限 500
 }
 
 // Validate 必填校验;limit 越界由服务端钳制(非帧非法)。
@@ -198,8 +198,8 @@ func (p *NotePayload) Validate() error {
 
 // StreamOpenPayload 打开服务流(§6.2;之后字节走 yamux 数据流上的 DATA)。
 type StreamOpenPayload struct {
-	StreamID    *string `json:"stream_id"` // *
-	ServiceID   *string `json:"service_id"` // *
+	StreamID    *string `json:"stream_id"`              // *
+	ServiceID   *string `json:"service_id"`             // *
 	ProtoHint   string  `json:"proto_hint,omitempty"`   // tcp|udp
 	WindowBytes int64   `json:"window_bytes,omitempty"` // 示意 65536
 }

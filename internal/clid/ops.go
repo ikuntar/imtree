@@ -1,7 +1,9 @@
 // ops.go:小客户端会话操作层——帧收发封装、L1 登录、服务发现、本地口映射转发。
-// 单活跃流过渡态(与云端 stream.go 同语义):DATA 无 stream_id 归属,客户端
-// 全局一把流闸(streamGate)保证同一时刻仅一路活跃流;多路并发等 yamux
-// 数据流升级后放开,协议与本文件转发逻辑届时不受影响。
+// 多流并发(云端按 DATA 帧头 RID 做流标签路由):客户端为每条本地连接取一个唯一
+// 流标签 r(= STREAM_OPEN 帧头 RID,该流双向 DATA 帧头 RID 恒为 r),以 r 在
+// sinks 表登记下行落点;读者循环按 f.RID 精确投递,多路互不串流。网关内部另有
+// provider 腿重映射,客户端无需感知。尚未升级的网关(DATA 头 RID 不带流标签)
+// 回退:恰一条活跃流时按它投递,多条活跃无法判定则丢弃。
 package clid
 
 import (
@@ -75,14 +77,30 @@ func (p *pending) wait(rid uint32) chan *frame.Frame {
 	return ch
 }
 
-func (p *pending) deliver(rid uint32, f *frame.Frame) {
+// deliver 按 rid 投递一帧给等待者;有等待者并投出返回 true,否则 false。
+func (p *pending) deliver(rid uint32, f *frame.Frame) bool {
 	p.mu.Lock()
 	ch, ok := p.m[rid]
-	delete(p.m, rid)
+	if ok {
+		delete(p.m, rid)
+	}
 	p.mu.Unlock()
 	if ok {
 		ch <- f
 	}
+	return ok
+}
+
+// ackRIDRef 从 ACK/ERR 载荷取回填的 rid_ref。多流并发下,若应答帧头 RID 未回填,
+// 用它兜底精确匹配到 STREAM_OPEN 的 r,避免各连接互相串 ACK。取不到返回 false。
+func ackRIDRef(f *frame.Frame) (uint32, bool) {
+	var v struct {
+		RIDRef *uint64 `json:"rid_ref"`
+	}
+	if err := json.Unmarshal(f.Payload, &v); err != nil || v.RIDRef == nil {
+		return 0, false
+	}
+	return uint32(*v.RIDRef), true
 }
 
 // ---------------------------------------------------------------- 登录/发现
@@ -213,7 +231,7 @@ func (c *Client) directLANFail(svcID string) {
 
 // tryDirect 直传探测 + 本地↔lan 双向对拷(io 双向 Copy)。used=false:探测未建立
 // 连接(err=失败原因,调用方回落 relay);used=true:对拷已结束(err=对拷结果,
-// nil=本地正常收尾)。直传全程不占单活跃流闸、不写云端 sink(直传字节不进云)。
+// nil=本地正常收尾)。直传全程不占流标签、不写云端 sink(直传字节不进云)。
 func (c *Client) tryDirect(ctx context.Context, svcID, lanAddr string, local net.Conn) (bool, error) {
 	d := &net.Dialer{Timeout: directProbeTimeout}
 	up, err := d.DialContext(ctx, "tcp", lanAddr)
@@ -244,7 +262,7 @@ func (c *Client) tryDirect(ctx context.Context, svcID, lanAddr string, local net
 // ---------------------------------------------------------------- 本地映射
 
 // serveMappings 每映射起本地回环监听;连接有直传候选优先短路探查(§6.2),
-// 其余经 STREAM 进云,字节双向搬运。单活跃流:全局流闸串行化(见包注)。
+// 其余经 STREAM 进云,字节双向搬运。多流并发:每条连接一独立流标签,无全局流闸。
 func (c *Client) serveMappings(ctx context.Context, s *sess, p *pending) error {
 	keys := make([]string, 0, len(c.Mappings))
 	for k := range c.Mappings {
@@ -252,13 +270,11 @@ func (c *Client) serveMappings(ctx context.Context, s *sess, p *pending) error {
 	}
 	sort.Strings(keys)
 
-	gate := make(chan struct{}, 1) // 流闸:容量 1=同时仅一路活跃流
-	gate <- struct{}{}
-
+	// 多流并发:按流标签 RID 登记下行落点(DATA 头 RID=r → 该流的本地连接)。
 	var sinkMu sync.Mutex
-	sink := net.Conn(nil) // 当前活跃本地连接(DATA 下行落点)
+	sinks := map[uint32]net.Conn{}
 
-	// 读者循环:DATA → 活跃本地连接;ACK/ERR → 等待者。
+	// 读者循环:DATA → 按流标签投递对应本地连接;ACK/ERR → 等待者。
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
@@ -270,7 +286,14 @@ func (c *Client) serveMappings(ctx context.Context, s *sess, p *pending) error {
 			switch f.Type {
 			case frame.TypeData:
 				sinkMu.Lock()
-				cn := sink
+				cn := sinks[f.RID]
+				if cn == nil && len(sinks) == 1 {
+					// 回退:兼容尚未升级的网关(DATA 头 RID 不带流标签),
+					// 恰一条活跃流时按它投递;多条活跃无法判定,丢弃。
+					for _, only := range sinks {
+						cn = only
+					}
+				}
 				sinkMu.Unlock()
 				if cn != nil {
 					if _, werr := cn.Write(f.Payload); werr != nil {
@@ -278,7 +301,13 @@ func (c *Client) serveMappings(ctx context.Context, s *sess, p *pending) error {
 					}
 				}
 			case frame.TypeAck, frame.TypeErr:
-				p.deliver(f.RID, f)
+				// 先按帧头 RID 精确匹配;头 RID 未回填时再用载荷 rid_ref 兜底,
+				// 保证多流并发下各连接只等到自己的 ACK,不互相串。
+				if !p.deliver(f.RID, f) {
+					if ref, ok := ackRIDRef(f); ok {
+						p.deliver(ref, f)
+					}
+				}
 			default:
 				// 其余帧型容忍(向前兼容,§版本化)
 			}
@@ -303,7 +332,7 @@ func (c *Client) serveMappings(ctx context.Context, s *sess, p *pending) error {
 				if err != nil {
 					return // 监听关闭=退出
 				}
-				go c.handleLocal(ctx, s, p, gate, &sinkMu, &sink, svcID, conn)
+				go c.handleLocal(ctx, s, p, &sinkMu, sinks, svcID, conn)
 			}
 		}(k, ln)
 	}
@@ -314,8 +343,8 @@ func (c *Client) serveMappings(ctx context.Context, s *sess, p *pending) error {
 		_ = l.Close()
 	}
 	sinkMu.Lock()
-	if sink != nil {
-		_ = sink.Close()
+	for _, cn := range sinks {
+		_ = cn.Close() // 关了所有活跃本地连接,解除下行泵阻塞
 	}
 	sinkMu.Unlock()
 	_ = s.conn.Close()
@@ -324,9 +353,10 @@ func (c *Client) serveMappings(ctx context.Context, s *sess, p *pending) error {
 }
 
 // handleLocal 单路本地连接:有直传候选先短路(探测→对拷/失败回落),否则
-// 开流→双向泵→关流(流闸内串行,单活跃流)。直传不占流闸、不进云。
+// 开流→双向泵→关流。流标签 r 全局唯一,多路并发互不串流;流结束只注销自己的
+// sink。直传不进云、不占流标签。
 func (c *Client) handleLocal(ctx context.Context, s *sess, p *pending,
-	gate chan struct{}, sinkMu *sync.Mutex, sink *net.Conn, svcID string, local net.Conn) {
+	sinkMu *sync.Mutex, sinks map[uint32]net.Conn, svcID string, local net.Conn) {
 	// 直传短路(§6.2 按服务 opt-in):先探测(dial lan,超时 2s);
 	// 成功即本地↔lan 直接 TCP 对拷;探测失败立即回落 relay(同连接续走旧路径),
 	// 对拷中错 → 关连接,该服务本会话摘出候选表(后续连接开云端流,旧行为)。
@@ -344,21 +374,16 @@ func (c *Client) handleLocal(ctx context.Context, s *sess, p *pending,
 		fmt.Fprintf(c.out(), "回落 relay %s %v\n", svcID, derr)
 		c.directLANFail(svcID)
 	}
-	select {
-	case <-gate:
-	case <-ctx.Done():
-		_ = local.Close()
-		return
-	}
-	defer func() { gate <- struct{}{} }() // 还闸
 	defer local.Close()
 
-	streamID := fmt.Sprintf("c-%d", time.Now().UnixNano())
-	// STREAM_OPEN → ACK
-	rid := s.nextRID()
-	ch := p.wait(rid)
-	sid, svc := streamID, svcID
-	if err := s.send(frame.MustJSONFrame(frame.TypeStreamOpen, rid, frame.StreamOpenPayload{
+	// 流标签 r:本流唯一 RID。STREAM_OPEN 与随后该流所有上行 DATA 帧头都用 r,
+	// 使云端/网关按帧头 RID 把本流双向字节路由到本连接;stream_id 由 r 派生保证
+	// 唯一(cli-<r>)。本连接只等自己这次 STREAM_OPEN 的应答(等待者按 r 登记)。
+	r := s.nextRID()
+	sid := fmt.Sprintf("cli-%d", r)
+	ch := p.wait(r)
+	svc := svcID
+	if err := s.send(frame.MustJSONFrame(frame.TypeStreamOpen, r, frame.StreamOpenPayload{
 		StreamID: &sid, ServiceID: &svc,
 	})); err != nil {
 		return
@@ -379,17 +404,17 @@ func (c *Client) handleLocal(ctx context.Context, s *sess, p *pending,
 		return
 	}
 
-	// 登记下行落点(单活跃)
+	// 登记本条流的下行落点(DATA 头 RID=r 精确投递到此连接;流结束只删自己的)
 	sinkMu.Lock()
-	*sink = local
+	sinks[r] = local
 	sinkMu.Unlock()
 	defer func() {
 		sinkMu.Lock()
-		*sink = nil
+		delete(sinks, r)
 		sinkMu.Unlock()
 	}()
 
-	// 上行泵:本地字节 → DATA 帧(32KiB 一帧,哑管道原样)
+	// 上行泵:本地字节 → DATA 帧(32KiB 一帧,哑管道原样;帧头 RID 恒为流标签 r)
 	buf := make([]byte, bridgeChunk)
 	for {
 		n, err := local.Read(buf)
@@ -397,7 +422,7 @@ func (c *Client) handleLocal(ctx context.Context, s *sess, p *pending,
 			b := make([]byte, n)
 			copy(b, buf[:n])
 			d := &frame.Frame{
-				Header:  frame.Header{Ver: 1, Type: frame.TypeData, RID: s.nextRID()},
+				Header:  frame.Header{Ver: 1, Type: frame.TypeData, RID: r},
 				Payload: b,
 			}
 			if serr := s.send(d); serr != nil {
@@ -408,10 +433,10 @@ func (c *Client) handleLocal(ctx context.Context, s *sess, p *pending,
 			break // 本地断 → CLOSE
 		}
 	}
-	// CLOSE → ACK(短超时,尽力而为)
-	rid = s.nextRID()
-	ch = p.wait(rid)
-	if err := s.send(frame.MustJSONFrame(frame.TypeClose, rid, frame.ClosePayload{StreamID: &sid})); err != nil {
+	// CLOSE → ACK(短超时,尽力而为;另取请求 rid,携带本流 stream_id)
+	crid := s.nextRID()
+	ch = p.wait(crid)
+	if err := s.send(frame.MustJSONFrame(frame.TypeClose, crid, frame.ClosePayload{StreamID: &sid})); err != nil {
 		return
 	}
 	select {

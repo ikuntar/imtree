@@ -24,11 +24,11 @@ type Store interface {
 
 // Service 凭证服务(L1/L2/邀请/设备四条路径共用一个实例)。
 type Service struct {
-	store Store
-	cfg   *config.Config
-	Sign  func(payload []byte) (kid string, sig []byte, err error) // 密钥环当前签发密钥(pki.KeyRing.Sign 适配)
-	Now   func() time.Time                                         // 时钟注入位(测试拨时钟;生产=time.Now)
-	verify verifyFn                                                // 验签抽象(kid→Ed25519 公钥)
+	store  Store
+	cfg    *config.Config
+	Sign   func(payload []byte) (kid string, sig []byte, err error) // 密钥环当前签发密钥(pki.KeyRing.Sign 适配)
+	Now    func() time.Time                                         // 时钟注入位(测试拨时钟;生产=time.Now)
+	verify verifyFn                                                 // 验签抽象(kid→Ed25519 公钥)
 }
 
 // NewService 装配;verify 传 pki.KeyRing.Verify。cfg 为 nil 时用 Default()。
@@ -48,7 +48,7 @@ func NewService(st Store, cfg *config.Config, sign func([]byte) (string, []byte,
 const userPrefix = "user:"
 
 func serviceID(userID string) string  { return userPrefix + userID }
-func principalUser(sub string) string  { return sub[len(userPrefix):] }
+func principalUser(sub string) string { return sub[len(userPrefix):] }
 
 // userIDFrom 取 "user:<id>" 的 id;非 user: 前缀(agent 主体走独立路径)报错。
 func userIDFrom(sub string) (string, error) {
@@ -147,4 +147,3 @@ func verifyProof(codeHash, deviceID string, p *Proof) (cnfX string, err error) {
 	}
 	return jwtB64.EncodeToString(pub), nil
 }
-

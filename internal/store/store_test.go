@@ -232,10 +232,10 @@ func TestAttachFileSameTransaction(t *testing.T) {
 func TestOpenPragmas(t *testing.T) {
 	db := newTestDB(t)
 	checks := map[string]string{
-		"PRAGMA journal_mode":        "wal",
-		"PRAGMA synchronous":         "1",   // 1=NORMAL(Q8)
-		"PRAGMA busy_timeout":        "5000",// Q8
-		"PRAGMA journal_size_limit":  "67108864", // 64MB(Q8)
+		"PRAGMA journal_mode":       "wal",
+		"PRAGMA synchronous":        "1",        // 1=NORMAL(Q8)
+		"PRAGMA busy_timeout":       "5000",     // Q8
+		"PRAGMA journal_size_limit": "67108864", // 64MB(Q8)
 	}
 	for pragma, want := range checks {
 		var got string

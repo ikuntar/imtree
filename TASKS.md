@@ -10,7 +10,7 @@
 - [x] 12 表 schema 定稿:db/schema.sql(14 表 25 索引)+db/schema_fts5.sql(FTS5 增量),本地 sqlite3 验证+功能自测通过
 - [ ] 上线前真机 fio 4k randwrite 重估 SQLite 阈值(Q8,云盘 IOPS 可能缩 1-2 个量级)
 - [ ] 安卓 APK 小客户端技术验证:FGS specialUse、ACCESS_LOCAL_NETWORK(targetSdk 37)、息屏 30min 存活(Q7)
-- [ ] 备份/恢复流水线:VACUUM INTO+restic 离场、manifest 对账、季度演练脚本(Q14)
+- [x] 备份/恢复流水线(Q14):VACUUM INTO 后伴随 manifest(sha256/表计数/integrity)+scripts/backup/{offsite,restore-drill}.sh+docs/BACKUP.md;**restic 脚本未真仓库验证**(上线前先对测试仓库干跑)
 - [ ] 12 表 schema 定稿(SQLite DDL)、判定点逐条对表复核
 - [ ] 工作代号/正式命名拍板(可继续沿用 imtree)
 
@@ -27,7 +27,8 @@
 ## P2 流经平面 + 共享目录(进行中)
 - [x] 服务注册/发现(SVC_REG/SVC_LIST)+ STREAM 复用转发(哑管道;双会话 echo 测试过)
 - [x] 节点接入:出站隧道(yamux)+ 本地服务桥 + 退避重连(imtree-node;端到端真链贯通)
-- [ ] 节点证书鉴权(node_cert 替换 password 过渡方案,改 noded buildAuthFrame 一处)
+- [x] 多流并发(TV-05):DATA 帧头 RID 作流标签,网关 prid 重映射/节点多桥/客户端去流闸,旧客户端回退单活跃流;J5 真链 8 流无串流
+- [x] 节点证书鉴权:mTLS(imtree-certgen 签发,RequireAndVerifyClientCert;口令降为第二因子)
 - [x] 隧道落地(Q2)yamux v0.1.2 显式配置(KeepAlive 20s/窗口 512KiB/双超时,6 测试 -race 过)
 - [ ] 隧道二期:流窗口分级、bulk/交互双 TCP 分道
 - [x] Go 工具链:GOTOOLCHAIN=auto 已随 x/net 自动拉起 go1.26(quic-go 二期已解锁)
@@ -40,7 +41,7 @@
 - [x] 节点 LAN 通告(direct_hint 铺垫):SVC_REG 带 lan 地址,服务表透传
 - [ ] 网页临时口令流程(文本+二维码,首用绑设备;前端另立项目,后端 API 已备)
 - [x] 直传短路(§6.2 三段式,按服务 opt-in):noded 服务粒度 lan 通告+clid 探测直传/失败回落,J4 真链验字节不进云
-- [ ] WireGuard 轮廓生成(手机/整机形态)与使用文档
+- [x] WireGuard 轮廓生成(internal/wgprofile + cmd/imtree-wg + docs/WIREGUARD.md;星型 hub,opt-in;未真机 wg-quick 验证)
 - [ ] 挂载体验(Q1):Windows 小客户端内置挂载 + WebClient fallback 一键 .reg 包;安卓 SAF DocumentsProvider;imtree 根 CA 配对时装入系统信任根
 
 ## 横切(全程)
@@ -49,5 +50,5 @@
 - [x] 三条上线红线修复:管理面/files Bearer token 鉴权、argon2id KDF、节点 mTLS+certgen(2026-10-13 三旅程带加固全 PASS)
 - [x] 每日 push 备份 Gitea(cron 6d96e3671f2d,每日 04:00,看门狗模式;远端 backup=root/imtree)
 - [x] 交付验收:三条端到端旅程(scripts/e2e/journeys.py 可复跑,J1 消息/J2 云盘/J3 服务全 PASS 2026-10-13)
-- [x] 交付验收:协议一致性测试(internal/conformance:TV-01/02/03/04/08/10 真组件自动化,余五条包测覆盖、TV-05 待 yamux;映射见其 README)
+- [x] 交付验收:协议一致性测试(internal/conformance:TV-01/02/03/04/08/10 真组件自动化,余五条包测覆盖、TV-05 已由 internal/api/stream_multi_test.go 8 流交错+J5 真链覆盖;映射见其 README)
 - [x] 选型挂钩回归(Q2)三件:停滞30s不挂死/丢包代理p95≈184ms/断线1.0s恢复(internal/regress+noded,近似边界见 README)

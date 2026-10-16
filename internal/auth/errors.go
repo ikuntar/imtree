@@ -10,14 +10,14 @@ import (
 type Code string
 
 const (
-	ErrCodeNotAuthenticated Code = "ERR_NOT_AUTHENTICATED"
-	ErrCodeTokenExpired     Code = "ERR_TOKEN_EXPIRED"
-	ErrCodeTokenRevoked     Code = "ERR_TOKEN_REVOKED"
-	ErrCodeDeviceMismatch   Code = "ERR_DEVICE_MISMATCH"
-	ErrCodeScopeDenied      Code = "ERR_SCOPE_DENIED"
+	ErrCodeNotAuthenticated  Code = "ERR_NOT_AUTHENTICATED"
+	ErrCodeTokenExpired      Code = "ERR_TOKEN_EXPIRED"
+	ErrCodeTokenRevoked      Code = "ERR_TOKEN_REVOKED"
+	ErrCodeDeviceMismatch    Code = "ERR_DEVICE_MISMATCH"
+	ErrCodeScopeDenied       Code = "ERR_SCOPE_DENIED"
 	ErrCodeSessionSuperseded Code = "ERR_SESSION_SUPERSEDED"
-	ErrCodeRateLimited      Code = "ERR_RATE_LIMITED"
-	ErrCodeInternal         Code = "ERR_INTERNAL"
+	ErrCodeRateLimited       Code = "ERR_RATE_LIMITED"
+	ErrCodeInternal          Code = "ERR_INTERNAL"
 )
 
 // Error 携带 §7 码;retryable 一律 false(§7 鉴权类码无自动重试路径,
@@ -56,16 +56,16 @@ func IsExpired(err error) bool {
 
 // 哨兵错误(errors.Is 可直接比较;Message 供人读)。
 var (
-	ErrNotAuthenticated = &Error{ErrCodeNotAuthenticated, "未鉴权或凭证失效"}
-	ErrTokenExpired     = &Error{ErrCodeTokenExpired, "凭证过期"}
-	ErrTokenRevoked     = &Error{ErrCodeTokenRevoked, "凭证已吊销(泄露信号或黑名单)"}
-	ErrDeviceMismatch   = &Error{ErrCodeDeviceMismatch, "凭证已绑定其他设备(TV-12)"}
-	ErrScopeDenied      = &Error{ErrCodeScopeDenied, "scope 不在白名单"}
+	ErrNotAuthenticated  = &Error{ErrCodeNotAuthenticated, "未鉴权或凭证失效"}
+	ErrTokenExpired      = &Error{ErrCodeTokenExpired, "凭证过期"}
+	ErrTokenRevoked      = &Error{ErrCodeTokenRevoked, "凭证已吊销(泄露信号或黑名单)"}
+	ErrDeviceMismatch    = &Error{ErrCodeDeviceMismatch, "凭证已绑定其他设备(TV-12)"}
+	ErrScopeDenied       = &Error{ErrCodeScopeDenied, "scope 不在白名单"}
 	ErrSessionSuperseded = &Error{ErrCodeSessionSuperseded, "同 device_id 顶号(§3.4)"}
-	ErrL1Invalid        = &Error{ErrCodeNotAuthenticated, "L1 核销码无效/已消耗(单事务防双花)"}
-	ErrInviteInvalid    = &Error{ErrCodeNotAuthenticated, "邀请码无效/已核销/过期(单事务防双花)"}
-	ErrQuotaExceeded    = &Error{ErrCodeRateLimited, "邀请签发超每周配额(Q10)"}
-	ErrBadToken         = &Error{ErrCodeNotAuthenticated, "token 结构/算法非法(alg 非 EdDSA 一律拒,§3.1)"}
-	ErrBadProof         = &Error{ErrCodeDeviceMismatch, "DPoP 式 proof 验签失败"}
-	ErrUserNotFound     = &Error{ErrCodeNotAuthenticated, "用户不存在或口令不符"}
+	ErrL1Invalid         = &Error{ErrCodeNotAuthenticated, "L1 核销码无效/已消耗(单事务防双花)"}
+	ErrInviteInvalid     = &Error{ErrCodeNotAuthenticated, "邀请码无效/已核销/过期(单事务防双花)"}
+	ErrQuotaExceeded     = &Error{ErrCodeRateLimited, "邀请签发超每周配额(Q10)"}
+	ErrBadToken          = &Error{ErrCodeNotAuthenticated, "token 结构/算法非法(alg 非 EdDSA 一律拒,§3.1)"}
+	ErrBadProof          = &Error{ErrCodeDeviceMismatch, "DPoP 式 proof 验签失败"}
+	ErrUserNotFound      = &Error{ErrCodeNotAuthenticated, "用户不存在或口令不符"}
 )

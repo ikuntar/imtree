@@ -67,7 +67,7 @@ func LoadOrInit(cfg *config.Config) (*CA, error) {
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "imtree Root CA", Organization: []string{"imtree"}},
-		NotBefore:             now.Add(-time.Hour), // 容忍时钟偏差
+		NotBefore:             now.Add(-time.Hour),                    // 容忍时钟偏差
 		NotAfter:              now.Add(cfg.PKI.RootValidity.Duration), // 10 年(§3.3)
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,

@@ -37,21 +37,21 @@ func Default() *Config {
 		HardCapBytes:       4 * GiB,
 		UserQuotaBytes:     2 * GiB,
 		ChunkSizeBytes:     8 * MiB,
-		GCReadyGrace:       Duration{48 * time.Hour},   // Q13:ready∧引用0 超 48h
+		GCReadyGrace:       Duration{48 * time.Hour},      // Q13:ready∧引用0 超 48h
 		GCHoldDuration:     Duration{30 * 24 * time.Hour}, // Q13:hold=30 天,对齐幂等窗
 		TombstoneRetention: Duration{30 * 24 * time.Hour}, // Q13:tombstone 30 天后物理删
 	}
 
 	// ---- 凭证 TTL(PARAMS 凭证与 PKI 节 / PROTOCOL §3.1/§3.2/§3、Q10、§4.2) ----
 	c.Tokens = Tokens{
-		AccessTTL:         Duration{2 * time.Hour},  // access 2h(§3.1)
-		RefreshTTL:        Duration{7 * 24 * time.Hour},  // refresh 7d(§3.1)
+		AccessTTL:           Duration{2 * time.Hour},       // access 2h(§3.1)
+		RefreshTTL:          Duration{7 * 24 * time.Hour},  // refresh 7d(§3.1)
 		RefreshForceRelogin: Duration{30 * 24 * time.Hour}, // 累计 30d 强制重登(§3.1)
-		L1MinTTL:          Duration{15 * time.Minute},    // L1 下限 15min(§3.2)
-		L1MaxTTL:          Duration{2 * time.Hour},       // L1 上限 2h(§3.2)
-		AgentMaxTTL:       Duration{1 * time.Hour},       // agent TTL≤1h(Q11)
-		InviteTTL:         Duration{7 * 24 * time.Hour},  // 邀请码 7d(Q10)
-		IdempotencyWindow: Duration{30 * 24 * time.Hour}, // client_msg_id 幂等窗 30d(§4.2)
+		L1MinTTL:            Duration{15 * time.Minute},    // L1 下限 15min(§3.2)
+		L1MaxTTL:            Duration{2 * time.Hour},       // L1 上限 2h(§3.2)
+		AgentMaxTTL:         Duration{1 * time.Hour},       // agent TTL≤1h(Q11)
+		InviteTTL:           Duration{7 * 24 * time.Hour},  // 邀请码 7d(Q10)
+		IdempotencyWindow:   Duration{30 * 24 * time.Hour}, // client_msg_id 幂等窗 30d(§4.2)
 	}
 
 	// ---- Q12 消息上限:body ≤4000 rune、附件 ≤8、整条 ≤64KB ----
@@ -73,10 +73,10 @@ func Default() *Config {
 
 	// ---- Q8 PRAGMA / 写路径参数 ----
 	c.DB = DB{
-		Filename:         "imtree.db",
-		JournalSizeLimit: 64 * MiB, // journal_size_limit=64MB(Q8)
-		BusyTimeoutMs:    5000,     // busy_timeout=5000(Q8)
-		ReadPoolSize:     8,        // 读连接池(写侧恒 1,Q8 单 writer 串行化)
+		Filename:           "imtree.db",
+		JournalSizeLimit:   64 * MiB,                 // journal_size_limit=64MB(Q8)
+		BusyTimeoutMs:      5000,                     // busy_timeout=5000(Q8)
+		ReadPoolSize:       8,                        // 读连接池(写侧恒 1,Q8 单 writer 串行化)
 		CheckpointInterval: Duration{24 * time.Hour}, // wal_checkpoint(TRUNCATE) 每日凌晨(Q8)
 	}
 	return c

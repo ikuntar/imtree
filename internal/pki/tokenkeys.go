@@ -13,19 +13,19 @@ import (
 
 // SigningKey 一把 Ed25519 签名密钥及其生效窗。
 type SigningKey struct {
-	ID     string            // kid:密钥标识(写进 token header,PASETO foot 同理)
-	Pub    ed25519.PublicKey
-	Priv   ed25519.PrivateKey
-	NotAfter time.Time       // 旧钥过期后彻底退役(双密钥重叠窗的右边界)
+	ID       string // kid:密钥标识(写进 token header,PASETO foot 同理)
+	Pub      ed25519.PublicKey
+	Priv     ed25519.PrivateKey
+	NotAfter time.Time // 旧钥过期后彻底退役(双密钥重叠窗的右边界)
 }
 
 // KeyRing 双密钥重叠轮换环:任意时刻 ≤2 把活跃密钥,
 // Sign 恒用最新,Ring 提供全部「未过期」密钥供验签(PK overlap 策略)。
 type KeyRing struct {
-	mu     sync.RWMutex
-	keys   []SigningKey        // 按追加序,[len-1]=当前签发密钥
-	overlap time.Duration      // cfg.PKI.TokenKeyOverlap
-	nowFn  func() time.Time    // 测试注入时钟
+	mu      sync.RWMutex
+	keys    []SigningKey     // 按追加序,[len-1]=当前签发密钥
+	overlap time.Duration    // cfg.PKI.TokenKeyOverlap
+	nowFn   func() time.Time // 测试注入时钟
 }
 
 // NewKeyRing 空环;首把密钥由 Rotate 产生。

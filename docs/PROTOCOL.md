@@ -124,6 +124,8 @@ offset  size  field     说明
 
 **DATA**(二进制,0x80):载荷 = 裸字节。规则:仅出现在已 ACK 的 STREAM_OPEN 所绑定的数据流上;网关原样透传,不缓存改写;分片由传输层(yamux 窗口)负责,帧级不分片。
 
+**DATA 流归属(v1 实现约定,帧格式不变)**:DATA 帧头 RID 即流标签。客户端发 STREAM_OPEN 的 RID=r,该流客户端腿全部 DATA 帧头 RID=r;网关对提供方腿为每个提供方会话分配单调 prid,转发 STREAM_OPEN 与 DATA 时只改写帧头 RID(载荷不解析不改写),提供方→客户端按 (提供方会话, prid) 反查回写 r。CLOSE 仍以载荷 stream_id 定位。旧客户端(DATA 用随机 RID)回退「会话单活跃流」语义,故向后兼容。
+
 **CLOSE**(C↔S):`{stream_id*: string, reason: string, error_code: string(可选,取 §7 码)}`。
 
 **ACK**(S→C):`{rid_ref*: int, ok*: bool, detail: object(可空)}`——通用确认,PULL/NOTE/STREAM_OPEN/CLOSE/SVC_REG 均以此应答;失败一律转 ERR。

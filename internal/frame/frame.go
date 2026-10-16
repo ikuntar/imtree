@@ -15,9 +15,9 @@ import (
 
 // 协议常量(PROTOCOL §2.1,禁止实现期私改)。
 const (
-	Version       byte   = 0x01            // 帧头主版本(v1 冻结)
-	TransportID   byte   = 0x49            // 连接首字节协商:'I' = imtree v1 over 本帧格式
-	HeaderSize    int    = 8               // 帧头定长
+	Version       byte   = 0x01             // 帧头主版本(v1 冻结)
+	TransportID   byte   = 0x49             // 连接首字节协商:'I' = imtree v1 over 本帧格式
+	HeaderSize    int    = 8                // 帧头定长
 	MaxFrameBytes uint32 = 16 * 1024 * 1024 // 单帧上限 16MiB(含头,不含前缀)(§2.1)
 )
 

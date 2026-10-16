@@ -1,10 +1,12 @@
 // auth 包测试:真 SQLite(临时目录建库,借鉴 store_test.go 模式)+ Service 自签
 // Ed25519 密钥对覆盖协议测试向量:
-//   TV-05 L1 核销双花(两次 RedeemL1 只成一次,并发窗口亦然)
-//   TV-12 首用绑定后换 kid 再绑拒(ERR_DEVICE_MISMATCH)
-//   TV-07 refresh 轮换后旧值重用 → 全会话吊销(ERR_TOKEN_REVOKED,新 access 也失效)
-//   Q10  邀请防双花(并发 RedeemInvite 只成一次)
-//   TV-06 过期拒(拨 Service.Now,过期不消耗状态)
+//
+//	TV-05 L1 核销双花(两次 RedeemL1 只成一次,并发窗口亦然)
+//	TV-12 首用绑定后换 kid 再绑拒(ERR_DEVICE_MISMATCH)
+//	TV-07 refresh 轮换后旧值重用 → 全会话吊销(ERR_TOKEN_REVOKED,新 access 也失效)
+//	Q10  邀请防双花(并发 RedeemInvite 只成一次)
+//	TV-06 过期拒(拨 Service.Now,过期不消耗状态)
+//
 // 建表顺序钉死:先 EnsureL1Table(任务书列面 bound_kid/exp)再 Init——Init 的
 // 同名 CREATE IF NOT EXISTS 变 no-op(两版 DDL 不一致已申报主会话,见 redeem.go 头注)。
 // 依赖 mattn/go-sqlite3(cgo):go test -tags sqlite_fts5 ./internal/auth/
@@ -106,7 +108,7 @@ type fakeClock struct {
 	t  time.Time
 }
 
-func (c *fakeClock) Now() time.Time  { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *fakeClock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
 func (c *fakeClock) Advance(d time.Duration) {
 	c.mu.Lock()
 	c.t = c.t.Add(d)
@@ -377,5 +379,3 @@ func TestAlgPinning(t *testing.T) {
 		}
 	}
 }
-
-

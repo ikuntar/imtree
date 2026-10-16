@@ -15,16 +15,16 @@ type VerifyResult struct {
 
 // ChainRow 是校验所需的最小行视图(Verify 的输入)。
 type ChainRow struct {
-	Seq         int64
-	Ts          int64
-	Actor       string
-	Action      string
-	Target      string
-	Detail      string
-	IsSecurity  bool
-	PrevHash    string
-	EntryHash   string
-	Deleted     bool // 软删行参与链校验(墓碑,防删行断链)
+	Seq        int64
+	Ts         int64
+	Actor      string
+	Action     string
+	Target     string
+	Detail     string
+	IsSecurity bool
+	PrevHash   string
+	EntryHash  string
+	Deleted    bool // 软删行参与链校验(墓碑,防删行断链)
 }
 
 // VerifyChain 纯函数:按 seq 升序校验哈希链。

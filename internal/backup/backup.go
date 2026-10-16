@@ -56,6 +56,7 @@ func Prune(destDir string, keep int) (int, error) {
 		if err := os.Remove(filepath.Join(destDir, victim)); err != nil {
 			return n, err
 		}
+		_ = os.Remove(filepath.Join(destDir, victim+".manifest.json")) // 伴随对账件同删(缺失无妨)
 		n++
 	}
 	return n, nil
