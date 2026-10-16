@@ -3,8 +3,11 @@
 package adminapi
 
 import (
+	"context"
+
 	"imtree/internal/audit"
 	"imtree/internal/ratelimit"
+	"imtree/internal/store"
 )
 
 // Option 装配选项。
@@ -31,6 +34,30 @@ type SessionKicker interface {
 // WithSessionKicker 注入会话踢线面(nil 安全:未注入即跳过即时踢线)。
 func WithSessionKicker(k SessionKicker) Option {
 	return func(h *Handler) { h.kicker = k }
+}
+
+// ServiceOwnerLookup 可选:resource(如 svc:<id>)→ 属主身份(来自服务注册表
+// Entry.Owner)。grants 签发/撤销依赖它做资源属主校验;未注入时相关端点
+// 拒绝(不开放无属主校验的授权面)。
+type ServiceOwnerLookup func(resource string) (owner string, ok bool)
+
+// WithServiceOwnerLookup 注入资源属主查询(nil=grants 签发/撤销拒绝)。
+func WithServiceOwnerLookup(f ServiceOwnerLookup) Option {
+	return func(h *Handler) { h.ownerOf = f }
+}
+
+// GrantsStore 授权持久面(生产=store.DB;测试注入桩)。
+type GrantsStore interface {
+	InsertGrant(ctx context.Context, id, principal, resource, perm, jti, issuedBy string, exp int64) error
+	RevokeGrant(ctx context.Context, id, issuedBy string) (bool, error)
+	ListGrantsByPrincipal(ctx context.Context, principal string) ([]store.GrantRow, error)
+	ListGrantsByResource(ctx context.Context, resource string) ([]store.GrantRow, error)
+	CheckGrant(ctx context.Context, principal, resource, perm string, now int64) (bool, error)
+}
+
+// WithGrants 注入授权持久面(nil=grants 端点拒绝)。
+func WithGrants(g GrantsStore) Option {
+	return func(h *Handler) { h.grants = g }
 }
 
 // auditOp 统一落审计(nil 安全;审计失败不阻断业务,记入响应外日志由上层看)。

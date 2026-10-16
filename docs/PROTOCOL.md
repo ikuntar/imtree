@@ -185,6 +185,7 @@ offset  size  field     说明
 - `POST /v1/password`:{old_password,new_password}→ 验旧改新;**改密即除当前设备外全端下线**(拍板)。
 - `POST /v1/invites/redeem`:{invite_code,username,password?}→ 无需登录(邀请码即凭证);核销失败(不存在/过期/用完/已用)统一 400,最小信息泄露。
 - agent 登录:AUTH method=`agent`(agent_token 承载于 AuthPayload.token);签发/校验=Q11 词表 scope,禁 admin:*;principal `agent:<id>`。
+- grants 共享授权(拍板1「非属主需显式授权」的写路径,2026-10-17 增):`POST /v1/grants` {resource:"svc:<id>",principal,perm:"svc:connect",exp_seconds≤7200} **仅资源属主**(服务注册表 Entry.Owner 校验);`GET /v1/grants` 列本人持有;`DELETE /v1/grants/<id>` 仅签发者(SQL 条件下沉);STREAM_OPEN 判定=属主 OR grants 命中(未撤销未过期);授权拒绝与服务不存在同码(ERR_SVC_NOT_FOUND,不泄露存在性)。
 - `GET /files/<id>/thumb?size=256|1024`:缩略图两档(Q12;仅 image/jpeg|png|gif,其余 thumb_status=none);鉴权同 download;ETag=内容 sha256 前缀。
 - 云盘下载鉴权(§5.4 落地):属主永远可下;文件已挂接消息(linked)时**该会话成员**也可下;未挂接仅属主;非授权一律 404。
 

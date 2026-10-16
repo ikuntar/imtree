@@ -85,6 +85,11 @@ type Store interface {
 	// 无成员行返回 0。
 	LastReadSeq(convID, userID string) (uint64, error)
 
+	// CheckGrant 显式授权判定(grants 表;授权模型拍板1的共享入口):
+	// principal 裸 uid 或 user:<id> 均可(实现内双候选);命中未撤销未过期
+	// 授权=true。流经平面 STREAM_OPEN 的非属主放行路径消费此判定。
+	CheckGrant(principal, resource, perm string, now int64) (bool, error)
+
 	// ConvExists 会话存在性(ERR_CONV_NOT_FOUND 判定)。
 	ConvExists(convID string) (bool, error)
 

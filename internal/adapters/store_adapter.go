@@ -110,6 +110,11 @@ func (a *StoreAdapter) LastReadSeq(convID, userID string) (uint64, error) {
 	return uint64(seq), nil
 }
 
+// CheckGrant 显式授权判定(grants;store 层自带裸/前缀双候选,这里原样透传)。
+func (a *StoreAdapter) CheckGrant(principal, resource, perm string, now int64) (bool, error) {
+	return a.DB.CheckGrant(context.Background(), principal, resource, perm, now)
+}
+
 // ConvExists conversations 表存在性判定(ERR_CONV_NOT_FOUND)。
 func (a *StoreAdapter) ConvExists(convID string) (bool, error) {
 	var one int

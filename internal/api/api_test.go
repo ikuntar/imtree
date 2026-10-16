@@ -149,6 +149,7 @@ type stubStore struct {
 	// readSeq 记 last_read_seq(key=convID+"/"+userID)。
 	edits   map[uint64]*editRec
 	readSeq map[string]uint64
+	grants  map[string]bool // 授权桩:principal|resource|perm → 放行
 
 	// 群成员管理/附件桩(缺口补齐):types=conv 类型(p2p|grp),roles=角色
 	// (key=convID+"/"+userID),files=附件与状态(file_id→{owner,status})。
@@ -174,7 +175,8 @@ func newStubStore() *stubStore {
 	return &stubStore{members: map[string][]string{"c1": {"u1", "u2"}},
 		seq: map[string]uint64{}, byCmid: map[string]uint64{},
 		edits: map[uint64]*editRec{}, readSeq: map[string]uint64{},
-		types: map[string]string{}, roles: map[string]string{},
+		grants: map[string]bool{},
+		types:  map[string]string{}, roles: map[string]string{},
 		files: map[string]*stubFile{}}
 }
 
@@ -226,6 +228,13 @@ func (s *stubStore) LastReadSeq(convID, userID string) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.readSeq[convID+"/"+userID], nil
+}
+
+// CheckGrant 授权桩:grants map 预置(user+resource+perm)→放行。
+func (s *stubStore) CheckGrant(principal, resource, perm string, now int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.grants[principal+"|"+resource+"|"+perm], nil
 }
 
 func (s *stubStore) ConvExists(convID string) (bool, error) {

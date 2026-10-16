@@ -146,12 +146,26 @@ func (s *Server) SetStreamAuthorizer(a StreamAuthorizer) {
 }
 
 // canConnect 判定 userID 能否连接服务条目 ent:有授权器表则用其(经 streams),
-// 否则回内置默认模型(仅属主)。streams 未装配时也走默认。
+// 否则回内置默认模型(仅属主)+ grants 显式授权(拍板1共享入口:非属主
+// 持 'svc:connect' 未撤销未过期授权也放行)。streams 未装配时同此判定。
 func (s *Server) canConnect(userID string, ent *services.Entry) bool {
-	if s.streams != nil {
-		return s.streams.canConnect(userID, ent)
+	if s.streams != nil && s.streams.authz != nil {
+		return s.streams.authz.CanConnect(userID, ent)
 	}
-	return defaultCanConnect(userID, ent)
+	if defaultCanConnect(userID, ent) {
+		return true
+	}
+	// 显式授权路径:grants 表判定(principal 裸/前缀双候选由 store 层处理)。
+	if ent == nil {
+		return false
+	}
+	if gs, ok := s.store.(interface {
+		CheckGrant(principal, resource, perm string, now int64) (bool, error)
+	}); ok {
+		ok, err := gs.CheckGrant(userID, "svc:"+ent.ID, "svc:connect", time.Now().Unix())
+		return err == nil && ok
+	}
+	return false
 }
 
 // nextProvRID 给提供方会话分配单调递增唯一 prid(每会话独立计数器)。

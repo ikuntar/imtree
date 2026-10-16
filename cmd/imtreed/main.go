@@ -308,7 +308,18 @@ func run() error {
 	wsSrv.SetLimiter(lim)
 	wsSrv.SetConnLimits(cfg.MaxConns, cfg.PerIPConns) // 并发连接上限(config 拍板)
 	mux.Handle("/ws", wsSrv.Handler())
-	mux.Handle("/v1/", adminapi.NewHandler(authSvc, db)) // 管理/口令 REST(L1/建号/邀请,§8)
+	// 管理/口令 REST(L1/建号/邀请/账号自助/grants,§8/§3.5)。
+	// grants 资源属主查询=服务注册表 Entry.Owner;授权持久面=store.DB。
+	mux.Handle("/v1/", adminapi.NewHandler(authSvc, db,
+		adminapi.WithServiceOwnerLookup(func(resource string) (string, bool) {
+			ent, ok := svcReg.Lookup(strings.TrimPrefix(resource, "svc:"))
+			if !ok {
+				return "", false
+			}
+			return ent.Owner, true
+		}),
+		adminapi.WithGrants(db),
+	))
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,

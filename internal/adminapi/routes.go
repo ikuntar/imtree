@@ -42,7 +42,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ② 用户自助面:自己的 L2 token 即可,不要求 admin 角色。
-	if rest == "devices" || strings.HasPrefix(rest, "devices/") || rest == "password" {
+	if rest == "devices" || strings.HasPrefix(rest, "devices/") || rest == "password" ||
+		rest == "grants" || strings.HasPrefix(rest, "grants/") {
 		uid, deviceID, e := h.requireUser(r)
 		if e != nil {
 			writeErr(w, e)
@@ -62,6 +63,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			h.revokeDevice(w, r, uid, deviceID, id)
+		case rest == "grants" || strings.HasPrefix(rest, "grants/"):
+			h.handleGrants(w, r, uid, strings.TrimPrefix(rest, "grants"))
 		default: // rest == "password"
 			h.changePassword(w, r, uid, deviceID)
 		}
