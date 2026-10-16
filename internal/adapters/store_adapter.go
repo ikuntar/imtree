@@ -224,3 +224,77 @@ func (a *StoreAdapter) MaxSeq(convID string) (uint64, error) {
 	}
 	return uint64(seq), nil
 }
+
+// ------------------------------------------------------- 群组成员管理(gap 补齐)
+
+// stripAll 逐个剥 "user:" 前缀(群成员管理入参为客户端 user_id 数组)。
+func stripAll(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, stripPrincipal(id))
+	}
+	return out
+}
+
+// ConvType 会话类型(p2p|grp)。
+func (a *StoreAdapter) ConvType(convID string) (string, error) {
+	t, err := a.DB.ConvType(context.Background(), convID)
+	if err != nil {
+		return "", unwrapConv(err)
+	}
+	return t, nil
+}
+
+// MemberRole 成员角色(owner/admin/member);非成员 → ""。
+func (a *StoreAdapter) MemberRole(convID, userID string) (string, error) {
+	return a.DB.MemberRole(context.Background(), convID, stripPrincipal(userID))
+}
+
+// MemberCount 会话当前成员数。
+func (a *StoreAdapter) MemberCount(convID string) (int, error) {
+	return a.DB.MemberCount(context.Background(), convID)
+}
+
+// AddMembers 加人;store.ErrGroupFull → api.ErrGroupFull(errors.Is 可判)。
+func (a *StoreAdapter) AddMembers(convID string, userIDs []string, now int64) (int, error) {
+	n, err := a.DB.AddMembers(context.Background(), convID, stripAll(userIDs), now)
+	if errors.Is(err, store.ErrGroupFull) {
+		return 0, api.ErrGroupFull
+	}
+	if err != nil {
+		return 0, unwrapConv(err)
+	}
+	return n, nil
+}
+
+// RemoveMember 踢人(userID 剥前缀;未命中 → ErrConvMissing)。
+func (a *StoreAdapter) RemoveMember(convID, userID string) error {
+	return unwrapConv(a.DB.RemoveMember(context.Background(), convID, stripPrincipal(userID)))
+}
+
+// LeaveConv 退出(userID 剥前缀;未命中 → ErrConvMissing)。
+func (a *StoreAdapter) LeaveConv(convID, userID string) error {
+	return unwrapConv(a.DB.LeaveConv(context.Background(), convID, stripPrincipal(userID)))
+}
+
+// Members 会话成员裸 user_id 数组(PULL_RESP.members;不加主凭证前缀)。
+func (a *StoreAdapter) Members(convID string) ([]string, error) {
+	return a.DB.MemberIDs(context.Background(), convID)
+}
+
+// AttachMessage MSG 附件挂接+落库(store.AttachFilesToMessage 多附件原子核心):
+// senderID 剥前缀进库(messages.sender_id/ files.owner_id 存裸 id)。store.AttachResult
+// 逐值映射为 api.AttachResult(枚举同序)。
+func (a *StoreAdapter) AttachMessage(convID, senderID, clientMsgID, kind, body,
+	attachments, head string, fileIDs []string, createdAt int64) (uint64, api.AttachResult, error) {
+
+	msg := &store.MessageDraft{
+		ConvID: convID, SenderID: stripPrincipal(senderID), ClientMsgID: clientMsgID,
+		Kind: kind, Body: body, Attachments: attachments, Head: head, CreatedAt: createdAt,
+	}
+	seq, res, err := a.DB.AttachFilesToMessage(context.Background(), msg, fileIDs)
+	if err != nil {
+		return 0, api.AttachOK, unwrapConv(err)
+	}
+	return uint64(seq), api.AttachResult(res), nil
+}

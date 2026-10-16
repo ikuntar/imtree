@@ -100,7 +100,49 @@ type Store interface {
 
 	// MaxSeq 会话当前最大 seq(ERR_SEQ_GAP 兜底路径也可复用)。
 	MaxSeq(convID string) (uint64, error)
+
+	// ConvType 会话类型(p2p|grp;p2p 拒群成员管理)。会话不存在 → errConvMissing 语义。
+	ConvType(convID string) (string, error)
+
+	// MemberRole 成员角色(owner|admin|member);非成员 → ""(空串,nil 错误)。
+	MemberRole(convID, userID string) (string, error)
+
+	// MemberCount 会话当前成员数(群上限 50 判定)。
+	MemberCount(convID string) (int, error)
+
+	// AddMembers 加人(单事务;超出群上限 50 → ErrGroupFull)。返回实际新增数。
+	AddMembers(convID string, userIDs []string, now int64) (int, error)
+
+	// RemoveMember 踢人(条件 DELETE + RowsAffected;非成员 → errConvMissing 语义)。
+	RemoveMember(convID, userID string) error
+
+	// LeaveConv 退出(任何成员可退出=删除本人成员行;非成员 → errConvMissing 语义)。
+	LeaveConv(convID, userID string) error
+
+	// Members 会话成员裸 user_id 数组(PULL_RESP.members;字段只增)。
+	Members(convID string) ([]string, error)
+
+	// AttachMessage MSG 携带 head.attachments 时的原子落库:fileIDs 内每个文件须
+	// 属主=发送者且 status='ready'(ready→linked ∧ 消息 INSERT 同一事务)。
+	// 返回 AttachNotReady(非 ready)/AttachNotFound(不存在或非属主)时整体回滚、
+	// 无消息行;AttachDuplicate=client_msg_id 幂等命中(seq=原 seq,零副作用)。
+	AttachMessage(convID, senderID, clientMsgID, kind, body, attachments, head string,
+		fileIDs []string, createdAt int64) (seq uint64, res AttachResult, err error)
 }
+
+// AttachResult MSG 附件挂接结果(api 层按此映射 §7 码)。
+type AttachResult int
+
+const (
+	// AttachOK 全部挂接成功且消息落库。
+	AttachOK AttachResult = iota
+	// AttachDuplicate client_msg_id 幂等命中。
+	AttachDuplicate
+	// AttachNotReady 文件非 ready → ERR_FILE_NOT_READY。
+	AttachNotReady
+	// AttachNotFound 文件不存在/非属主 → ERR_FILE_NOT_FOUND。
+	AttachNotFound
+)
 
 // errConvMissing store 适配器对"会话/目标行不存在"的归一化哨兵
 // (对应 internal/store.ErrNotFound 语义)。

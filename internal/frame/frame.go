@@ -23,14 +23,18 @@ const (
 
 // 帧类型枚举(PROTOCOL §2.2;未列值接收方必须忽略、不报错不断连)。
 const (
-	TypeAuth       byte = 0x01 // C→S 登录/委托凭证(§3)
-	TypeAuthOK     byte = 0x02 // S→C 鉴权成功
-	TypeErr        byte = 0x03 // S↔C 错误(§7)
-	TypeMsg        byte = 0x10 // C↔S 消息发送/投递(§4)
-	TypeMsgAck     byte = 0x11 // S→C 发送确认,分配 seq
-	TypePull       byte = 0x12 // C→S since_seq 补拉
-	TypePullResp   byte = 0x13 // S→C 补拉区间列表(§4.4)
-	TypeNote       byte = 0x20 // C↔S read/kp/typing(后两二期)
+	TypeAuth     byte = 0x01 // C→S 登录/委托凭证(§3)
+	TypeAuthOK   byte = 0x02 // S→C 鉴权成功
+	TypeErr      byte = 0x03 // S↔C 错误(§7)
+	TypeMsg      byte = 0x10 // C↔S 消息发送/投递(§4)
+	TypeMsgAck   byte = 0x11 // S→C 发送确认,分配 seq
+	TypePull     byte = 0x12 // C→S since_seq 补拉
+	TypePullResp byte = 0x13 // S→C 补拉区间列表(§4.4)
+	TypeNote     byte = 0x20 // C↔S read/kp/typing(后两二期)
+	// 群组成员管理(§群成员管理;协议预留段 0x21-0x2F,C→S,应答通用 ACK)。
+	TypeGrpAdd     byte = 0x21 // C→S 群加人(conv_id+members[])
+	TypeGrpKick    byte = 0x22 // C→S 群踢人(conv_id+user_id)
+	TypeGrpLeave   byte = 0x23 // C→S 群退出(conv_id)
 	TypeStreamOpen byte = 0x30 // C→S 打开服务流(§6.2)
 	TypeClose      byte = 0x31 // C↔S 关闭服务流
 	TypeAck        byte = 0x32 // S→C 通用确认(rid 回填)

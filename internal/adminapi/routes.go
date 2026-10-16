@@ -21,10 +21,54 @@ const bodyLimit = 64 << 10
 // Register 挂进 mux(装配根 cmd 层调用;与 files.Handler.Register 并存)。
 func (h *Handler) Register(mux *http.ServeMux) { mux.Handle("/v1/", h) }
 
-// ServeHTTP 分发:/v1/auth/l1 → 签发; /v1/admin/users → 建号;
-// /v1/admin/invites[/{id}] → 邀请签发/吊销。鉴权占位闸前置(④):
-// 所有 /v1 端点均要求 X-Imtree-User 指向 role=admin 的用户。
+// ServeHTTP 分发(三层鉴权):
+//   - 无需登录:POST /v1/invites/redeem(邀请码即凭证,§8/Q10);
+//   - 用户自助面(仅需有效 L2 token,任意角色):GET /v1/devices、
+//     DELETE /v1/devices/{id}、POST /v1/password(§3.1/§3.4);
+//   - 管理面(requireAdmin):auth/l1、admin/users|convs|invites。
+//
+// 路由解析手解路径(仿 internal/files)。
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1/"), "/")
+
+	// ① 邀请核销入口:无需登录(邀请码即一次性凭证)。按固定键防刷(无操作者)。
+	if rest == "invites/redeem" {
+		if ok, afterMs := h.allowIn("invite:redeem"); !ok {
+			writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
+			return
+		}
+		h.redeemInvite(w, r)
+		return
+	}
+
+	// ② 用户自助面:自己的 L2 token 即可,不要求 admin 角色。
+	if rest == "devices" || strings.HasPrefix(rest, "devices/") || rest == "password" {
+		uid, deviceID, e := h.requireUser(r)
+		if e != nil {
+			writeErr(w, e)
+			return
+		}
+		if ok, afterMs := h.allowIn(uid); !ok {
+			writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
+			return
+		}
+		switch {
+		case rest == "devices":
+			h.listDevices(w, r, uid)
+		case strings.HasPrefix(rest, "devices/"):
+			id := strings.TrimPrefix(rest, "devices/")
+			if !validID(id) || strings.Contains(id, "/") {
+				writeErr(w, newErr(CodeBadRequest, "device id 非法"))
+				return
+			}
+			h.revokeDevice(w, r, uid, deviceID, id)
+		default: // rest == "password"
+			h.changePassword(w, r, uid, deviceID)
+		}
+		return
+	}
+
+	// ③ 管理面:requireAdmin 前置。
 	ctx := r.Context()
 	uid, e := h.requireAdmin(ctx, r)
 	if e != nil {
@@ -35,7 +79,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
 		return
 	}
-	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1/"), "/")
 	switch {
 	case rest == "auth/l1":
 		h.createL1(w, r, uid)
@@ -87,6 +130,24 @@ func (h *Handler) requireAdmin(ctx context.Context, r *http.Request) (string, *A
 		return "", newErr(ErrScopeDenied, "用户 %q role=%q,管理面要求 admin", uid, role)
 	}
 	return uid, nil
+}
+
+// requireUser 用户自助面真鉴权(§3.1/§3.4):Authorization: Bearer <L2 access token>
+// → VerifyAccess 验签/过期/黑名单 → 取 uid 与当前会话 device_id。**不校验角色**
+// (任意角色皆可管自己的设备/改自己的口令);缺/无效 token → ERR_NOT_AUTHENTICATED。
+func (h *Handler) requireUser(r *http.Request) (uid, deviceID string, e *APIError) {
+	token := bearerToken(r)
+	if token == "" {
+		return "", "", newErr(ErrNotAuthenticated, "缺少 Authorization: Bearer <L2 token>")
+	}
+	claims, err := h.cred.VerifyAccess(r.Context(), token)
+	if err != nil || claims == nil {
+		return "", "", newErr(ErrNotAuthenticated, "凭证无效或已过期(§3.1)")
+	}
+	if !strings.HasPrefix(claims.Sub, "user:") || len(claims.Sub) <= len("user:") {
+		return "", "", newErr(ErrNotAuthenticated, "凭证主体非 user:<id>")
+	}
+	return strings.TrimPrefix(claims.Sub, "user:"), claims.DeviceID, nil
 }
 
 // bearerToken 解 Authorization 头 Bearer 段(大小写不敏感前缀)。

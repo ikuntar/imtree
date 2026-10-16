@@ -106,66 +106,23 @@ func (d *DB) CreateConv(ctx context.Context, convID, convType, createdBy string,
 	})
 }
 
-// AttachFileToMessage 文件挂接:ready→linked 置位与消息 INSERT 在**同一事务**
-// (PARAMS Q13「单库红利」);files.ref_count +1(引用计数是 GC「引用 0」判据的落列)。
-// 输入即 InsertMessage 的载荷集;文件状态非 ready(已回收/未完成)→ ErrNotFound,
-// 上层回「文件已回收」错误码引导重传(Q13,禁止死循环重试)。
+// AttachFileToMessage 文件挂接(单文件):委托 AttachFilesToMessage 的多附件原子
+// 核心(ready→linked 置位 + messages INSERT 同一事务,Q13「单库红利」)。文件状态
+// 非 ready / 非属主 → ErrNotFound(保持既有单文件调用语义,上层引导重传)。
 func (d *DB) AttachFileToMessage(ctx context.Context, fileID string,
 	msg *MessageDraft) (seq int64, duplicate bool, err error) {
 
-	err = d.InTx(ctx, func(tx *sql.Tx) error {
-		// 幂等探测同 InsertMessage(挂接重发也走 client_msg_id 去重,§4.2)
-		if msg.ClientMsgID != "" {
-			var dup int64
-			e := tx.QueryRow(`SELECT seq FROM messages WHERE conv_id=? AND client_msg_id=?`,
-				msg.ConvID, msg.ClientMsgID).Scan(&dup)
-			if e == nil {
-				seq, duplicate = dup, true
-				return nil
-			}
-			if !errors.Is(e, sql.ErrNoRows) {
-				return e
-			}
-		}
-
-		// ready→linked:条件 UPDATE,affected=0 即状态不符(回滚 → 消息不插入)
-		res, e := tx.Exec(`UPDATE files SET status='linked', linked_at=?
-			WHERE id=? AND status='ready'`, msg.CreatedAt, fileID)
-		if e != nil {
-			return fmt.Errorf("store: 挂接置位: %w", e)
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrNotFound // 文件不存在或非 ready(Q13)
-		}
-
-		// seq 事务内递增(同 InsertMessage ②)
-		if _, e = tx.Exec(`UPDATE conversations SET seq = seq + 1 WHERE id=?`, msg.ConvID); e != nil {
-			return e
-		}
-		var cur int64
-		if e = tx.QueryRow(`SELECT seq FROM conversations WHERE id=?`, msg.ConvID).Scan(&cur); e != nil {
-			return e
-		}
-		seq = cur
-
-		if _, e = tx.Exec(
-			`INSERT INTO messages(conv_id,seq,sender_id,client_msg_id,kind,body,attachments,head,created_at)
-			 VALUES(?,?,?,?,?,?,?,?,?)`,
-			msg.ConvID, seq, nullStr(msg.SenderID), nullStr(msg.ClientMsgID), msg.Kind,
-			nullStr(msg.Body), nullStr(msg.Attachments), nullStr(msg.Head), msg.CreatedAt); e != nil {
-			return e
-		}
-
-		// 引用计数 +1(GC 判据,Q13;attachments JSON 由调用方组装,Q12 ≤8 项应用层校验)
-		if _, e = tx.Exec(`UPDATE files SET ref_count = ref_count + 1 WHERE id=?`, fileID); e != nil {
-			return e
-		}
-		return nil
-	})
+	seq, res, err := d.AttachFilesToMessage(ctx, msg, []string{fileID})
 	if err != nil {
 		return 0, false, err
 	}
-	return seq, duplicate, nil
+	switch res {
+	case AttachDuplicate:
+		return seq, true, nil
+	case AttachNotReady, AttachNotFound:
+		return 0, false, ErrNotFound // 既有单文件语义:状态不符/不存在统一 ErrNotFound
+	}
+	return seq, false, nil
 }
 
 // MessageDraft 挂接/插入的载荷(字段语义见 schema.sql messages 表头,Q12)。
@@ -296,6 +253,24 @@ func (d *DB) AdvanceReadSeq(ctx context.Context, convID, userID string, seq int6
 		}
 		return nil // affected=0 亦合法:回退/非成员均静默拒绝(单调不回退)
 	})
+}
+
+// IsMember 会话成员判定(§5.4 下载鉴权:属主之外,已挂接到会话的文件对该会话
+// 成员可下)。conversation_members 主键 (conv_id,user_id) 命中即成员;不存在返回
+// false,nil(非成员非错误,交由调用方统一回 404 不泄露存在性)。
+func (d *DB) IsMember(ctx context.Context, convID, userID string) (bool, error) {
+	var one int
+	err := d.QueryRow(ctx,
+		`SELECT 1 FROM conversation_members WHERE conv_id=? AND user_id=?`,
+		convID, userID).Scan(&one)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	default:
+		return false, fmt.Errorf("store: 成员判定: %w", err)
+	}
 }
 
 // LastReadSeq 读用户在某会话的已读水位(未读计数/对端已读,§4.4);

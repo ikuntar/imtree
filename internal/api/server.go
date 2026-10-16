@@ -156,6 +156,12 @@ func (srv *Server) dispatch(sess *Session, f *frame.Frame) {
 		srv.handlePull(sess, f)
 	case frame.TypeNote:
 		srv.handleNote(sess, f)
+	case frame.TypeGrpAdd:
+		srv.handleGrpAdd(sess, f)
+	case frame.TypeGrpKick:
+		srv.handleGrpKick(sess, f)
+	case frame.TypeGrpLeave:
+		srv.handleGrpLeave(sess, f)
 	case frame.TypePing:
 		srv.handlePing(sess, f)
 	case frame.TypeStreamOpen:

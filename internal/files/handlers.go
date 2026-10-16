@@ -6,7 +6,8 @@
 //	POST /files/{id}/complete       整体 sha256 校验→ready;失败回 bad_chunks
 //	POST /files/{id}/hold           outbox 续命 30 天(Q13)
 //	POST /files/{id}/release        主动解 hold(Q13)
-//	GET  /files/{id}                下载(鉴权占位骨架,§5.4)
+//	GET  /files/{id}                下载(鉴权=属主或已挂接文件的会话成员,§5.4)
+//	GET  /files/{id}/thumb?size=256|1024  服务端缩略图(Q12,鉴权同下载)
 //
 // 鉴权:internal/auth 由并行子代理开发中,此处以可注入的 identify 占位
 // (默认读 X-Imtree-User 头),接入后只换 identify 实现,不动业务路径。
@@ -79,6 +80,10 @@ type Handler struct {
 	// 横切接线(接线②,nil=不启用):SetLimiter/SetAudit 注入,装配期写、运行期只读。
 	limiter *ratelimit.Limiter
 	auditor *audit.Logger
+	// 磁盘水位监控(Q14):diskState 由监控 goroutine 每 5min 置位/清除,
+	// storageCheck 只读;diskLogf 可注入(测试静默,默认 log.Printf)。
+	diskState *DiskState
+	diskLogf  func(format string, args ...any)
 }
 
 // SetLimiter 注入分项限速器(nil=不启用;initiate/分片 PUT 入口用 KindUpload)。
@@ -103,7 +108,8 @@ func NewHandler(cfg *config.Config, db *store.DB) (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &Handler{cfg: cfg, db: db, blobs: b, diskStat: statfsDisk, clock: time.Now}
+	h := &Handler{cfg: cfg, db: db, blobs: b, diskStat: statfsDisk, clock: time.Now,
+		diskState: newDiskState(), diskLogf: log.Printf}
 	h.identify = h.bearerIdentify // 默认真鉴权(Bearer);测试可注入覆盖
 	return h, nil
 }
@@ -165,6 +171,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.hold(w, r, segs[0])
 	case len(segs) == 2 && segs[1] == "release" && r.Method == http.MethodPost:
 		h.release(w, r, segs[0])
+	case len(segs) == 2 && segs[1] == "thumb" && r.Method == http.MethodGet:
+		h.thumb(w, r, segs[0]) // Q12:GET /files/{id}/thumb?size=256|1024
 	case len(segs) == 1 && r.Method == http.MethodGet:
 		h.download(w, r, segs[0])
 	default:
@@ -289,10 +297,19 @@ func (h *Handler) initiate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// storageCheck Q14 写满保护预检:使用率 ≥90%(WriteProtectPct)或
-// 剩余空间扣掉本次声明 size 后 <2G(FreeProtectBytes)→ ERR_STORAGE_FULL(507)。
+// storageCheck Q14 写满保护预检:读监控 goroutine 维护的共享水位档——≥96% 只读、
+// ≥90% 写保护 → ERR_STORAGE_FULL(507);另按剩余空间扣除本次声明 size 判 <2G。
+// 监控未装配(diskState==nil,罕见)时退回直读 statfs 判 90%,保持无监控路径行为。
 // 「消息写入永不拒」——本检查只挂云盘写路径(§7 ERR_STORAGE_FULL 行)。
 func (h *Handler) storageCheck(size int64) *APIError {
+	if h.diskState != nil {
+		if h.diskState.ReadOnly() {
+			return newErr(ErrStorageFull, "磁盘水位 ≥96%(Q14 紧急只读,云盘拒收)")
+		}
+		if h.diskState.WriteProtected() {
+			return newErr(ErrStorageFull, "磁盘水位 ≥90%(Q14 写满保护)")
+		}
+	}
 	total, free, err := h.diskStat(h.cfg.DataDir)
 	if err != nil {
 		return newErr(ErrInternal, "磁盘水位查询: "+err.Error())
@@ -300,9 +317,10 @@ func (h *Handler) storageCheck(size int64) *APIError {
 	if total <= 0 {
 		return nil // 拿不到容量:跳过预检,v1 宁可放行不误伤
 	}
-	usedPct := (total - free) * 100 / total
-	if usedPct >= int64(h.cfg.Disk.WriteProtectPct) {
-		return newErr(ErrStorageFull, "磁盘水位 ≥90%(Q14 写满保护)")
+	if h.diskState == nil { // 无监控兜底:直算 90%(原静态逻辑)
+		if usedPct := (total - free) * 100 / total; usedPct >= int64(h.cfg.Disk.WriteProtectPct) {
+			return newErr(ErrStorageFull, "磁盘水位 ≥90%(Q14 写满保护)")
+		}
 	}
 	if free-size < h.cfg.Disk.FreeProtectBytes {
 		return newErr(ErrStorageFull, "剩余空间 <2G 或扣除本次后不足(Q14)")
@@ -310,8 +328,10 @@ func (h *Handler) storageCheck(size int64) *APIError {
 	return nil
 }
 
-// loadOwnFile 读文件行 + 属主校验。§7:ERR_FILE_NOT_FOUND=「不存在或无权限」
-// (404,不泄露存在性);回收态在此映射 410 两码。
+// loadOwnFile 读文件行 + 授权判定(§5.4)。属主永远可访问;非属主但文件已挂接到
+// 会话(status=linked 且 conv_id 非空)且请求者为该会话成员时亦可(下载鉴权=会话
+// 成员资格,Q12/§5.4);未挂接文件维持仅属主。其余一律 ERR_FILE_NOT_FOUND(404,
+// 不泄露存在性;IDOR 防护不回退)。回收态在此映射 410 两码。
 func (h *Handler) loadOwnFile(ctx context.Context, id, uid string) (fileRow, *APIError) {
 	r, err := getFile(ctx, h.db, id)
 	if err != nil {
@@ -321,7 +341,18 @@ func (h *Handler) loadOwnFile(ctx context.Context, id, uid string) (fileRow, *AP
 		return fileRow{}, newErr(ErrInternal, "读 files 行: "+err.Error())
 	}
 	if r.OwnerID != uid {
-		return fileRow{}, newErr(ErrFileNotFound, "file_id 不存在或无权限(§7)")
+		// 非属主:仅「已挂接(linked)+ conv_id 非空 + 会话成员」放行;
+		// 未挂接 / 非成员维持 404(IDOR 防护,存在性不泄露)。
+		if r.ConvID.String == "" || r.Status != "linked" {
+			return fileRow{}, newErr(ErrFileNotFound, "file_id 不存在或无权限(§7)")
+		}
+		ok, err := h.db.IsMember(ctx, r.ConvID.String, uid)
+		if err != nil {
+			return fileRow{}, newErr(ErrInternal, "成员判定: "+err.Error())
+		}
+		if !ok {
+			return fileRow{}, newErr(ErrFileNotFound, "file_id 不存在或无权限(§7)")
+		}
 	}
 	if r.Status == "deleted" {
 		// completed_at NULL ⇒ 死于 uploading 期(24h GC)→ ERR_UPLOAD_EXPIRED;
@@ -450,7 +481,9 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	// 幂等:已 ready/linked → 直接回 ready(§5.1 客户端可安全忽略重复 complete)
 	if row.Status != "uploading" {
-		writeJSON(w, http.StatusOK, map[string]any{"file_id": id, "status": row.Status})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"file_id": id, "status": row.Status, "thumb_status": h.thumbStatusOf(row),
+		})
 		return
 	}
 	declared := strings.ToLower(req.SHA256)
@@ -537,9 +570,19 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
 		writeErr(w, newErr(ErrInternal, "置 ready: "+err.Error()))
 		return
 	}
-	// TODO(Q12): complete 后异步生成缩略图(仅 image;thumb_status=pending 落库+生成器)
-	// 属并行子代理/后续接线,本包只留钩子位。
-	writeJSON(w, http.StatusOK, map[string]any{"file_id": id, "status": "ready", "size": total})
+	// Q12:complete 成功后异步生成两档缩略图(256/1024,仅 image/jpeg|png|gif)。
+	// 失败仅记日志(thumb_status 由类型+存在性推导,不阻塞 complete 响应)。
+	if thumbableMIME(row.MIME.String) {
+		go func(fid string) {
+			if err := generateThumbs(fid, h.blobs.mainPath(fid), h.cfg.DataDir); err != nil {
+				log.Printf("files: 缩略图生成失败(%s): %v", fid, err)
+			}
+		}(id)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"file_id": id, "status": "ready", "size": total,
+		"thumb_status": h.thumbStatusOf(row),
+	})
 }
 
 // --------------------------------------------------------- hold/release/download
@@ -602,8 +645,8 @@ func (h *Handler) release(w http.ResponseWriter, r *http.Request, id string) {
 	writeJSON(w, http.StatusOK, map[string]any{"file_id": id, "hold_until": nil})
 }
 
-// download GET /files/{id}:鉴权占位(identify);Range/条件请求经 http.ServeContent
-// 原生支持(ETag=内容 sha256)。TODO(§5.4):接入 grants 验签+会话成员判定后只换鉴权。
+// download GET /files/{id}:鉴权=属主或(文件已挂接且请求者为该会话成员)(§5.4,
+// 经 loadOwnFile);Range/条件请求经 http.ServeContent 原生支持(ETag=内容 sha256)。
 func (h *Handler) download(w http.ResponseWriter, r *http.Request, id string) {
 	uid, e := h.user(r)
 	if e != nil {

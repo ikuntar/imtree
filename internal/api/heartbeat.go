@@ -115,9 +115,7 @@ func (srv *Server) closeStreamsForSession(sess *Session) {
 		if !r.owns(b, sess) {
 			continue
 		}
-		fr := frame.MustJSONFrame(frame.TypeClose, 0, frame.ClosePayload{
-			StreamID: &id, Reason: "session idle timeout", ErrorCode: ErrStreamTimeoutCode,
-		})
+		fr := closeFrameFor(id, ErrStreamTimeoutCode, "session idle timeout")
 		if b.client == sess {
 			if ps, ok := b.provider.Ref.(*Session); ok && ps != sess {
 				ps.Enqueue(fr)

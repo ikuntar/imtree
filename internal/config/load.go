@@ -15,9 +15,9 @@ import (
 // 每个非零魔数都注锚点;改值先改 PARAMS.md。
 func Default() *Config {
 	c := &Config{
-		ListenAddr: ":8443", // 端口文档未裁决(P1 占位;PARAMS 传输治理节无端口项)
-		MaxConns:   1024,    // 并发连接上限(新增 config 字段,需同步 PARAMS.md)
-		PerIPConns: 64,      // 每远端 IP 连接上限(需同步 PARAMS.md)
+		ListenAddr: "127.0.0.1:8443", // Q7 拍板(2026-10-16):默认仅绑回环;部署对外监听须在配置文件显式设置 listen_addr(如 0.0.0.0:8443)
+		MaxConns:   1024,             // 并发连接上限(新增 config 字段,需同步 PARAMS.md)
+		PerIPConns: 64,               // 每远端 IP 连接上限(需同步 PARAMS.md)
 		DataDir:    "/var/lib/imtree",
 		SchemaDir:  "", // 空=相对可执行文件的 db/(开发态);生产用绝对路径
 		Shutdown:   Duration{15 * time.Second},

@@ -38,7 +38,7 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 
 // Config 全量配置树;Load() 给出与 PARAMS.md 一致的默认值。
 type Config struct {
-	ListenAddr string   `json:"listen_addr"`  // HTTP/WS 监听占位(DESIGN 端口未裁决,P1 默认 :8443)
+	ListenAddr string   `json:"listen_addr"`  // 监听绑定(Q7 拍板:默认 127.0.0.1:8443 仅回环,部署显式配置对外)
 	MaxConns   int      `json:"max_conns"`    // 并发连接上限(0=不限;新增 config 字段,需同步 PARAMS.md)
 	PerIPConns int      `json:"per_ip_conns"` // 每远端 IP 连接上限(0=不限;需同步 PARAMS.md)
 	DataDir    string   `json:"data_dir"`     // 数据根目录:imtree.db、blobs/、pki/、thumbs/ 均在其下

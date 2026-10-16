@@ -238,6 +238,61 @@ func run() error {
 		}
 	}()
 
+	// 磁盘水位监控(Q14):每 5min 采样,按 75/85/90/96 分档记日志。≥90% 置云盘
+	// 写保护、≥96% 置只读(initiate/putChunk 的 storageCheck 读该共享原子标志)。
+	// 经 bgWG 纳管,关停随 ctx 收敛。「消息写入永不拒」不受本路径影响。
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		filesH.RunDiskMonitor(ctx)
+	}()
+
+	// 审计轮转(Q9):每日一次热层轮转(热 180 天,归档 1 年;Rotate 幂等且自记
+	// rotate 事件)。经 bgWG 纳管,失败只记日志不退出(下轮重试)。
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		t := time.NewTicker(24 * time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if n, err := auditor.Rotate(); err != nil {
+					logger.Warn("审计轮转失败", "err", err)
+				} else if n > 0 {
+					logger.Info("审计轮转完成", "removed", n)
+				}
+			}
+		}
+	}()
+
+	// WAL 运维(Q8):每日 wal_checkpoint(TRUNCATE)、每周 integrity_check。
+	// 经 bgWG 纳管,失败只记日志不退出(下轮重试;退出路径 store.Close 另有兜底 checkpoint)。
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		cp := time.NewTicker(24 * time.Hour)
+		defer cp.Stop()
+		ic := time.NewTicker(7 * 24 * time.Hour)
+		defer ic.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-cp.C:
+				if err := db.Checkpoint(); err != nil {
+					logger.Warn("WAL checkpoint 失败", "err", err)
+				}
+			case <-ic.C:
+				if err := db.IntegrityCheck("integrity_check"); err != nil {
+					logger.Warn("integrity_check 失败", "err", err)
+				}
+			}
+		}
+	}()
+
 	// ---- 4. HTTP/WS/TCP 监听 ----
 	tlsCfg, err := serverTLS(ca)
 	if err != nil {

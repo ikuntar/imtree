@@ -67,7 +67,13 @@ func (n *NodeCore) svcReg(ctrl net.Conn, rid *ridRef) error {
 			node["lan"] = lan
 			hint = "lan"
 		}
-		entries = append(entries, frame.SvcEntry{ID: id, Proto: "tcp", Node: node, DirectHint: hint})
+		// Proto 广告(可选 SvcProto;缺失=tcp):UDP 服务据此被客户端按 UDP 建流,
+		// 节点侧转发路径由 STREAM_OPEN proto_hint 触发(见 core_bridge.go)。
+		proto := "tcp"
+		if pr := n.SvcProto[id]; pr != "" {
+			proto = pr
+		}
+		entries = append(entries, frame.SvcEntry{ID: id, Proto: proto, Node: node, DirectHint: hint})
 	}
 	nodeID := n.NodeID
 	ridNow := rid.rid()

@@ -3,8 +3,9 @@
 //   - password:     users 表按 name 查(pass_hash 校验,占位比对见下)→ IssuePair;
 //   - access_token: VerifyAccess;过期(TV-06)回退 Rotate 换新对(§3.1 滑动续期);
 //   - l1_token:     proof 指纹 BindL1 首用绑定(TV-12)→ RedeemL1 消耗 → IssuePair;
+//   - agent(agent_token): VerifyAgentToken(Q11 L2 principal+scope 白名单)→ 复用现凭证;
 //   - node_cert:    二期,占位返回类型化错误(§7 前缀映射生效);
-//   - 其余(agent_token 等未知 method)→ ERR_NOT_AUTHENTICATED。
+//   - 其余未知 method → ERR_NOT_AUTHENTICATED。
 //
 // 失败错误一律 *auth.Error 或其派生("ERR_XXX: …" 串形态,api.authErrToCode
 // 前缀解析,§7);UserID 统一主凭证串 "user:<id>"(§2.3 AUTH_OK.user_id)。
@@ -56,10 +57,33 @@ func (a *AuthAdapter) Authenticate(method string, p *frame.AuthPayload) (*api.Au
 		// TODO(P2):节点互信证书(mTLS 通道内 cert 校验,DB nodes 表),先占位拒。
 		return nil, &auth.Error{Code: auth.ErrCodeNotAuthenticated,
 			Message: "node_cert 登录二期接线,当前未启用"}
-	default: // agent_token 及未知 method(§2.3 词表外一律拒)
+	case "agent", "agent_token":
+		// Q11:agent 凭证=L2 principal(scope 白名单)。帧层 method 词表写 agent_token,
+		// 产品口径简写 agent;两者同入口(侵入最小:复用 p.Token 承载 agent_token)。
+		return a.authAgent(ctx, p)
+	default: // 未知 method(§2.3 词表外一律拒)
 		return nil, &auth.Error{Code: auth.ErrCodeNotAuthenticated,
 			Message: fmt.Sprintf("不支持的 method %q(§2.3)", method)}
 	}
+}
+
+// authAgent agent 登录(§Q11):验签发的 agent_token(EdDSA)→ 成功建 L2 principal,
+// 主体形如 "agent:<id>"(§2.3 AUTH_OK.user_id),claims 带 kind=agent/scope 白名单。
+// 无效/坏 token → *auth.Error(ERR_NOT_AUTHENTICATED/ERR_TOKEN_EXPIRED/ERR_SCOPE_DENIED)。
+// agent 不落 devices(无设备绑定语义),故不做 UpsertDevice。
+func (a *AuthAdapter) authAgent(ctx context.Context, p *frame.AuthPayload) (*api.AuthenticateResult, error) {
+	if p.Token == "" {
+		return nil, auth.ErrNotAuthenticated
+	}
+	claims, err := a.Svc.VerifyAgentToken(ctx, p.Token)
+	if err != nil {
+		return nil, err
+	}
+	exp := time.Unix(claims.Exp, 0).UTC().Format(time.RFC3339)
+	return &api.AuthenticateResult{
+		AuthResult: api.AuthResult{UserID: claims.Sub, ExpiresAt: exp}, // agent:<id>
+		OK:         &frame.AuthOKPayload{ExpiresAt: &exp},              // 复用现 agent 凭证,不换新
+	}, nil
 }
 
 // authPassword 查 users(name 唯一性 schema 未加 UNIQUE,取首个命中行;申报)

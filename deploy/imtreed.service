@@ -14,6 +14,8 @@ User=imtree
 Group=imtree
 WorkingDirectory=/var/lib/imtree
 ExecStart=/usr/local/bin/imtreed
+# Q7 拍板(2026-10-16):代码默认仅绑回环 127.0.0.1:8443;对外监听必须在配置
+# 文件里显式设置 listen_addr(如 0.0.0.0:8443),不依赖默认值暴露公网。
 Restart=on-failure
 RestartSec=2
 # 进程面收权(§安全基线:最小暴露)

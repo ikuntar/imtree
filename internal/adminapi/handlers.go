@@ -30,6 +30,12 @@ type CredService interface {
 	// VerifyAccess L2 access token 校验(红线①:管理面真鉴权;与
 	// *auth.Service.VerifyAccess 精确同形,生产直配零适配)。
 	VerifyAccess(ctx context.Context, token string) (*auth.Claims, error)
+
+	// —— 用户自助面(设备面板/吊销、改密)与邀请核销入口(§3.1/§3.4/Q10)——
+	ListDevices(ctx context.Context, userID string) ([]auth.DeviceInfo, error)
+	RevokeDevice(ctx context.Context, userID, deviceID string) error
+	ChangePassword(ctx context.Context, userID, currentDeviceID, oldPassword, newPassword string) error
+	RedeemInvite(ctx context.Context, code, redeemedBy string) (string, error)
 }
 
 // Store 用户落库面:写走 InTx(*store.DB 的单写队列,Q8),读走 QueryRow。
@@ -45,13 +51,15 @@ var (
 )
 
 // Handler REST 处理器:cred 为凭证服务,users 为库面,Now 为时钟注入位
-// (测试拨表用;零值/nil=时间走 time.Now);auditor/limiter 见 options.go。
+// (测试拨表用;零值/nil=时间走 time.Now);auditor/limiter 见 options.go,
+// kicker 为可选会话踢线面(设备吊销时尽力踢活跃会话,见 options.go)。
 type Handler struct {
 	cred    CredService
 	users   Store
 	Now     func() time.Time
 	auditor *audit.Logger
 	limiter *ratelimit.Limiter
+	kicker  SessionKicker
 }
 
 // NewHandler 装配;cred 为 *auth.Service(或其方法子集实现),users 为 *store.DB;

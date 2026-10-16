@@ -32,9 +32,18 @@ type NodeCore struct {
 	Username  string            // agent 账号用户名(v1 过渡,见包注)
 	Password  string            // agent 账号口令(v1 过渡,见包注)
 	Services  map[string]string // service_id(形如 "node:webdav")→ 本地 TCP 地址
-	LANAddr   string            // 节点局域网地址 IP:port(兼容保留;svcReg 已改按 SVCLan 服务粒度通告,本字段不再进 Node.lan)
-	SVCLan    map[string]string // 直传 opt-in(§6.2):service_id → 局域网可达地址(缺失/空 = 该服务永远 relay)
-	Logger    *slog.Logger      // nil = slog.Default()
+	// SvcProto 可选:service_id → "tcp"|"udp"(缺失=tcp)。仅影响 SVC_REG 广告
+	// 的 SvcEntry.Proto;UDP 转发路径由 STREAM_OPEN 的 proto_hint 触发(见
+	// core_bridge.go handleUDPStreamOpen),不依赖本表。
+	SvcProto map[string]string
+	LANAddr  string            // 节点局域网地址 IP:port(兼容保留;svcReg 已改按 SVCLan 服务粒度通告,本字段不再进 Node.lan)
+	SVCLan   map[string]string // 直传 opt-in(§6.2):service_id → 局域网可达地址(缺失/空 = 该服务永远 relay)
+	Logger   *slog.Logger      // nil = slog.Default()
+
+	// UDP 服务转发(Q6)调参;0 = 内置默认(30s 空闲回收 / 64 发送队列)。
+	// 仅供配置与测试注入,不参与协议。
+	UDPIdleTimeout time.Duration
+	UDPSendQueue   int
 
 	// 安全红线三:节点隧道 mTLS 客户端证书(本 CA 签的 EKU ClientAuth 叶)。
 	// 两者都提供时 tlsDial 装载证书链;任一为空则仅服务端校验(兼容旧部署形态,

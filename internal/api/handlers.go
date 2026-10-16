@@ -4,6 +4,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"runtime"
 	"time"
 	"unicode/utf8"
@@ -57,14 +58,38 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 	}
 	now := time.Now().Unix()
 	headJSON, attachJSON := splitHead(p.Head)
-	seq, dup, err := srv.store.InsertMessage(conv, uid, cmid, *p.Kind, p.Body, attachJSON, headJSON, now)
-	if err != nil {
-		if err == errConvMissing {
-			sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
+	fileIDs := headAttachmentFileIDs(p.Head)
+	var seq uint64
+	var dup bool
+	var err error
+	if len(fileIDs) > 0 {
+		// MSG 携带 head.attachments:逐个校验(属主=发送者 ∧ status='ready')并挂接,
+		// 与消息 INSERT 同一事务(§4.3/Q13);任一失败整体回滚(无消息行)。
+		var res AttachResult
+		seq, res, err = srv.store.AttachMessage(conv, uid, cmid, *p.Kind, p.Body,
+			attachJSON, headJSON, fileIDs, now)
+		if err != nil {
+			srv.enqueueMsgInsertErr(sess, f, err)
 			return
 		}
-		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
-		return
+		switch res {
+		case AttachNotFound:
+			sess.Enqueue(errFromCode(ErrFileNotFound,
+				"附件 file_id 不存在或非本人所有(§7)", f.RID))
+			return
+		case AttachNotReady:
+			sess.Enqueue(errFromCode(ErrFileNotReady,
+				"附件引用非 ready 文件,complete 后重试一次(§7)", f.RID))
+			return
+		case AttachDuplicate:
+			dup = true
+		}
+	} else {
+		seq, dup, err = srv.store.InsertMessage(conv, uid, cmid, *p.Kind, p.Body, attachJSON, headJSON, now)
+		if err != nil {
+			srv.enqueueMsgInsertErr(sess, f, err)
+			return
+		}
 	}
 	// MSG_ACK 回发送方(§2.3;幂等命中回原 seq,status=duplicate)
 	status := "ok"
@@ -235,9 +260,15 @@ func (srv *Server) handlePull(sess *Session, f *frame.Frame) {
 		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
 		return
 	}
+	// members:会话成员裸 user_id 数组(群成员管理;字段只增,旧客户端可忽略)
+	members, err := srv.store.Members(conv)
+	if err != nil {
+		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		return
+	}
 	sess.Enqueue(frame.MustJSONFrame(frame.TypePullResp, f.RID, frame.PullRespPayload{
 		ConvID: &conv, SinceSeq: p.SinceSeq, Messages: msgs, MaxSeq: &maxSeq,
-		HasMore: &hasMore, LastReadSeq: &lastRead,
+		HasMore: &hasMore, LastReadSeq: &lastRead, Members: members,
 	}))
 }
 
@@ -292,6 +323,147 @@ func (srv *Server) handlePing(sess *Session, f *frame.Frame) {
 	sess.Enqueue(frame.MustJSONFrame(frame.TypePong, f.RID, frame.PongPayload{Nonce: p.Nonce}))
 }
 
+// ------------------------------------------ 群组成员管理(0x21/0x22/0x23)
+
+// handleGrpAdd 群加人(0x21):仅 conv 创建者/owner 可加;p2p 会话拒;群上限 50。
+// 成功后回通用 ACK,并向会话其他在线成员投递 NOTE(type=kp)触发成员刷新。
+func (srv *Server) handleGrpAdd(sess *Session, f *frame.Frame) {
+	var p frame.GrpAddPayload
+	if err := f.DecodeJSON(&p); err != nil {
+		sess.closeAfter(errFromCode(ErrBadFrameCode, err.Error(), f.RID))
+		return
+	}
+	if err := p.Validate(); err != nil {
+		sess.closeAfter(errFromCode(ErrBadFrameCode, err.Error(), f.RID))
+		return
+	}
+	if p.ConvID == nil { // 防御式判空(三层修复之 b)
+		sess.closeAfter(errFromCode(ErrBadFrameCode, "GRP_ADD 缺必填指针(conv_id)", f.RID))
+		return
+	}
+	conv, uid := *p.ConvID, sess.UserID()
+	if !srv.grpPrecheck(sess, f, conv, uid, true) {
+		return
+	}
+	if _, err := srv.store.AddMembers(conv, p.Members, time.Now().Unix()); err != nil {
+		switch {
+		case errors.Is(err, ErrGroupFull):
+			sess.Enqueue(errFromCode(ErrQuotaExceeded, "群成员数已达上限 50(§7)", f.RID))
+		case err == errConvMissing:
+			sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
+		default:
+			sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		}
+		return
+	}
+	sess.Enqueue(ackFrame(f.RID, nil))
+	srv.notifyGroupChange(conv, uid, sess)
+}
+
+// handleGrpKick 群踢人(0x22):仅 conv 创建者/owner 可踢;p2p 会话拒;目标须为成员。
+func (srv *Server) handleGrpKick(sess *Session, f *frame.Frame) {
+	var p frame.GrpKickPayload
+	if err := f.DecodeJSON(&p); err != nil {
+		sess.closeAfter(errFromCode(ErrBadFrameCode, err.Error(), f.RID))
+		return
+	}
+	if err := p.Validate(); err != nil {
+		sess.closeAfter(errFromCode(ErrBadFrameCode, err.Error(), f.RID))
+		return
+	}
+	if p.ConvID == nil || p.UserID == nil {
+		sess.closeAfter(errFromCode(ErrBadFrameCode, "GRP_KICK 缺必填指针(conv_id/user_id)", f.RID))
+		return
+	}
+	conv, uid := *p.ConvID, sess.UserID()
+	if !srv.grpPrecheck(sess, f, conv, uid, true) {
+		return
+	}
+	if err := srv.store.RemoveMember(conv, *p.UserID); err != nil {
+		if err == errConvMissing {
+			sess.Enqueue(errFromCode(ErrNotMember, "目标用户非会话成员(§7)", f.RID))
+			return
+		}
+		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		return
+	}
+	sess.Enqueue(ackFrame(f.RID, nil))
+	srv.notifyGroupChange(conv, uid, sess)
+}
+
+// handleGrpLeave 群退出(0x23):任何成员可退出(删除本人成员行);p2p 会话拒。
+func (srv *Server) handleGrpLeave(sess *Session, f *frame.Frame) {
+	var p frame.GrpLeavePayload
+	if err := f.DecodeJSON(&p); err != nil {
+		sess.closeAfter(errFromCode(ErrBadFrameCode, err.Error(), f.RID))
+		return
+	}
+	if err := p.Validate(); err != nil {
+		sess.closeAfter(errFromCode(ErrBadFrameCode, err.Error(), f.RID))
+		return
+	}
+	if p.ConvID == nil {
+		sess.closeAfter(errFromCode(ErrBadFrameCode, "GRP_LEAVE 缺必填指针(conv_id)", f.RID))
+		return
+	}
+	conv, uid := *p.ConvID, sess.UserID()
+	if !srv.grpPrecheck(sess, f, conv, uid, false) {
+		return
+	}
+	if err := srv.store.LeaveConv(conv, uid); err != nil {
+		if err == errConvMissing {
+			sess.Enqueue(errFromCode(ErrNotMember, "非会话成员(§7)", f.RID))
+			return
+		}
+		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		return
+	}
+	sess.Enqueue(ackFrame(f.RID, nil))
+	srv.notifyGroupChange(conv, uid, sess)
+}
+
+// grpPrecheck 群成员管理公共前置:①会话存在 ②非 p2p(否则 ERR_SCOPE_DENIED)
+// ③请求者为成员(否则 ERR_NOT_MEMBER)④needOwner 时角色须为 owner(否则
+// ERR_SCOPE_DENIED)。通过返回 true;失败已回 ERR 帧。
+func (srv *Server) grpPrecheck(sess *Session, f *frame.Frame, conv, uid string, needOwner bool) bool {
+	typ, err := srv.store.ConvType(conv)
+	if err != nil {
+		if err == errConvMissing {
+			sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
+			return false
+		}
+		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		return false
+	}
+	if typ != "grp" {
+		sess.Enqueue(errFromCode(ErrScopeDenied, "p2p 会话不支持群成员管理(§7)", f.RID))
+		return false
+	}
+	role, err := srv.store.MemberRole(conv, uid)
+	if err != nil {
+		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		return false
+	}
+	if role == "" {
+		sess.Enqueue(errFromCode(ErrNotMember, "非会话成员(§7)", f.RID))
+		return false
+	}
+	if needOwner && role != "owner" {
+		sess.Enqueue(errFromCode(ErrScopeDenied, "仅群主可加人/踢人(§7)", f.RID))
+		return false
+	}
+	return true
+}
+
+// notifyGroupChange 成员变更通知:向会话其他在线成员投递 NOTE(conv_id+type=kp,
+// 触发客户端刷新成员列表;复用既有 NOTE 词表,不发明新 enum)。发起连接跳过。
+func (srv *Server) notifyGroupChange(conv, uid string, skip *Session) {
+	ty := "kp"
+	srv.deliver(conv, frame.MustJSONFrame(frame.TypeNote, 0, frame.NotePayload{
+		ConvID: &conv, Type: &ty, UserID: uid,
+	}), skip)
+}
+
 // ------------------------------------------------------------------ 共用
 
 // requireMember 成员判定统一入口(false=已回 ERR,调用方直接 return)。
@@ -339,6 +511,40 @@ func splitHead(head map[string]any) (headJSON, attachJSON string) {
 		}
 	}
 	return headJSON, attachJSON
+}
+
+// enqueueMsgInsertErr 消息落库错误统一映射:会话不存在 → ERR_CONV_NOT_FOUND,
+// 其余 → ERR_INTERNAL(§7)。
+func (srv *Server) enqueueMsgInsertErr(sess *Session, f *frame.Frame, err error) {
+	if err == errConvMissing {
+		sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
+		return
+	}
+	sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+}
+
+// headAttachmentFileIDs 从 head.attachments 提取 file_id 列表(§4.3;元素含
+// file_id 键)。非数组/元素非法一律忽略(容错不报错);空 file_id 跳过。
+func headAttachmentFileIDs(head map[string]any) []string {
+	raw, ok := head["attachments"]
+	if !ok {
+		return nil
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	ids := make([]string, 0, len(arr))
+	for _, it := range arr {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		if fid, ok := m["file_id"].(string); ok && fid != "" {
+			ids = append(ids, fid)
+		}
+	}
+	return ids
 }
 
 // headReplySeq 取 head.reply 的原 seq(撤回目标;§4.3)。

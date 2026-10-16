@@ -27,6 +27,11 @@ const (
 	ErrSeqGap              = "ERR_SEQ_GAP"
 	ErrRateLimitedCode     = "ERR_RATE_LIMITED"
 	ErrInternalCode        = "ERR_INTERNAL"
+	// 附件挂接(§7 文件面码;MSG 路径引用文件时本包直接发)。
+	ErrFileNotFound = "ERR_FILE_NOT_FOUND" // 404 文件不存在/非属主
+	ErrFileNotReady = "ERR_FILE_NOT_READY" // 409 引用非 ready 文件
+	// ErrQuotaExceeded 群成员数超上限(§7 507;群 ≤50 人,DESIGN §8)。
+	ErrQuotaExceeded = "ERR_QUOTA_EXCEEDED"
 	// §7/§6 服务流相关码(PROTOCOL §7 码表;TV-12 文本用 "ERR_SVC_NOT_FOUND",
 	// §7 表钉死同名,以此为准)。
 	ErrSvcNotFoundCode = "ERR_SVC_NOT_FOUND"
@@ -56,9 +61,16 @@ func retryableFor(code string) bool {
 	switch code {
 	case ErrRateLimitedCode, ErrNodeOfflineCode, ErrQueueFullCode, ErrInternalCode:
 		return true
+	// ERR_FILE_NOT_READY=retryable 仅一次(§7 注;次数控制归客户端)
+	case ErrFileNotReady:
+		return true
 	}
 	return false
 }
+
+// ErrGroupFull 群成员数超上限哨兵(store→适配器→api 同值传递,errors.Is 可判;
+// api 层映射 ERR_QUOTA_EXCEEDED)。
+var ErrGroupFull = errSentinel("api: 群成员数超上限")
 
 // errFromCode 统一构造 ERR 帧:rid 回填请求帧 rid;retryable 查码表。
 func errFromCode(code, message string, rid uint32) *frame.Frame {

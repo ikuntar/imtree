@@ -48,6 +48,18 @@ func (stubStore) PullMessages(_ string, _ uint64, _ int) ([]api.MsgRow, uint64, 
 }
 func (stubStore) MaxSeq(_ string) (uint64, error) { return 0, nil }
 
+// 群成员管理/附件(接口扩展;本测试不走这些路径,恒 no-op)。
+func (stubStore) ConvType(_ string) (string, error)                     { return "grp", nil }
+func (stubStore) MemberRole(_, _ string) (string, error)                { return "owner", nil }
+func (stubStore) MemberCount(_ string) (int, error)                     { return 1, nil }
+func (stubStore) AddMembers(_ string, _ []string, _ int64) (int, error) { return 0, nil }
+func (stubStore) RemoveMember(_, _ string) error                        { return nil }
+func (stubStore) LeaveConv(_, _ string) error                           { return nil }
+func (stubStore) Members(_ string) ([]string, error)                    { return []string{"t"}, nil }
+func (stubStore) AttachMessage(_, _, _, _, _, _, _ string, _ []string, _ int64) (uint64, api.AttachResult, error) {
+	return 1, api.AttachOK, nil
+}
+
 // ---------------------------------------------------------------- 帧小工具
 
 // readFrame 从字节流读一帧(TCP 侧)。

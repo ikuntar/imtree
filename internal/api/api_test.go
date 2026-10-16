@@ -149,6 +149,18 @@ type stubStore struct {
 	// readSeq 记 last_read_seq(key=convID+"/"+userID)。
 	edits   map[uint64]*editRec
 	readSeq map[string]uint64
+
+	// 群成员管理/附件桩(缺口补齐):types=conv 类型(p2p|grp),roles=角色
+	// (key=convID+"/"+userID),files=附件与状态(file_id→{owner,status})。
+	types map[string]string
+	roles map[string]string
+	files map[string]*stubFile
+}
+
+// stubFile 文件桩(附件挂接:属主 + 状态)。
+type stubFile struct {
+	owner  string
+	status string // uploading|ready|linked
 }
 
 // editRec 编辑目标消息桩:原作者与内容(测试预置)。
@@ -161,7 +173,9 @@ type editRec struct {
 func newStubStore() *stubStore {
 	return &stubStore{members: map[string][]string{"c1": {"u1", "u2"}},
 		seq: map[string]uint64{}, byCmid: map[string]uint64{},
-		edits: map[uint64]*editRec{}, readSeq: map[string]uint64{}}
+		edits: map[uint64]*editRec{}, readSeq: map[string]uint64{},
+		types: map[string]string{}, roles: map[string]string{},
+		files: map[string]*stubFile{}}
 }
 
 func (s *stubStore) InsertMessage(convID, senderID, clientMsgID, kind, body, attachments, head string, createdAt int64) (uint64, bool, error) {

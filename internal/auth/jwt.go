@@ -33,6 +33,7 @@ type Claims struct {
 	DeviceID string   `json:"did,omitempty"`     // 绑定设备(§3.2「此后凭证只认该设备」)
 	AgentID  string   `json:"agent,omitempty"`   // Q11 agent_id(agent 凭证才有)
 	Scope    []string `json:"scope,omitempty"`   // Q11 白名单 scope(agent 凭证才有)
+	Kind     string   `json:"kind,omitempty"`    // 主体类别:user|agent(Q11 agent 凭证才有;只增不改)
 }
 
 // header JWS 头:只允许 {"alg":"EdDSA","typ":"JWT","kid":...}。

@@ -64,6 +64,9 @@ offset  size  field     说明
 | 0x12 | PULL | C→S | JSON | since_seq 补拉/历史分页 |
 | 0x13 | PULL_RESP | S→C | JSON | 补拉区间列表(草案缺此应答帧,冻结版补齐,§4.4) |
 | 0x20 | NOTE | C↔S | JSON | read/kp(recv 二期);S→C 方向为服务端转发其他成员 |
+| 0x21 | GRP_ADD | C→S | JSON | 群加人(conv_id+members;仅 owner,≤50 人,2026-10-16 增) |
+| 0x22 | GRP_KICK | C→S | JSON | 群踢人(conv_id+user_id;仅 owner) |
+| 0x23 | GRP_LEAVE | C→S | JSON | 退出会话(conv_id;任何成员;p2p 拒) |
 | 0x30 | STREAM_OPEN | C↔S | JSON | 打开服务流(stream_id + service_id) |
 | 0x31 | CLOSE | C↔S | JSON | 关闭服务流(stream_id + 原因) |
 | 0x32 | ACK | S→C | JSON | 对 PULL/NOTE/STREAM_OPEN/CLOSE/SVC_* 的通用确认(rid 回填) |
@@ -73,7 +76,7 @@ offset  size  field     说明
 | 0xF0 | PING | 双向 | JSON | 心跳(隧道与会话共用) |
 | 0xF1 | PONG | 双向 | JSON | 心跳应答(回填 PING 的 rid) |
 
-未列 type 值:接收方必须忽略(不报错、不断连),供二期帧(typing/kp_recv/编辑回执)占用低段 0x21-0x2F、0x92-0x9F、0xF2-0xFF。
+未列 type 值:接收方必须忽略(不报错、不断连),供二期帧占用低段 0x24-0x2F、0x92-0x9F、0xF2-0xFF(0x21-0x23 已用于 GRP_*,2026-10-16)。
 
 未知值三档规则(勘误 2026-10-16,对齐实现现状):①未知**帧型**→忽略且不回、计数、不断连(上条);②未知 **enum 值**——MSG.kind 严格白名单,未知即 `ERR_BAD_FRAME` 断连;NOTE.type 未知值→忽略该帧并 ACK(不断连)。二者不一致为 v1 现状,v1.1 统一为「忽略该帧+回 ERR_UNSUPPORTED_VALUE,不断连」;③结构性非法(缺必填字段/类型不符)→拒帧回 ERR,MSG/REVOKE 类报文路径断连。
 
@@ -122,9 +125,13 @@ offset  size  field     说明
 **MSG_ACK**(S→C):`{client_msg_id*: string, seq*: u64, conv_id*: string, status*: "ok"|"duplicate", msg_ts*: int}`(重复投递返回原 seq,status=duplicate;`msg_ts` = u64 UTC epoch **毫秒**,拍板 2026-10-16 统一毫秒)。
 
 **PULL**(C→S):`{conv_id*: string, since_seq*: u64, limit: int(默认 200,上限 500)}`。
-**PULL_RESP**(S→C):`{conv_id*: string, since_seq*: u64, messages*: [MSG 载荷数组,按 seq 升序], max_seq*: u64, has_more*: bool, last_read_seq: u64(当前用户在该会话的已读水位,§4.4;字段只增,旧客户端可忽略)}`。
+**PULL_RESP**(S→C):`{conv_id*: string, since_seq*: u64, messages*: [MSG 载荷数组,按 seq 升序], max_seq*: u64, has_more*: bool, last_read_seq: u64(当前用户在该会话的已读水位,§4.4;字段只增,旧客户端可忽略), members: [user_id](会话成员列表,字段只增;群组管理(0x21-0x23)后客户端以此刷新)}`。
 
 **NOTE**(C→S;S→C 为转发):`{conv_id*: string, type*: "read"|"kp"|"typing"(后两二期), seq: u64, user_id: string(S→C 转发时必填)}`。
+
+**GRP_ADD**(C→S,2026-10-16 增):`{conv_id*: string, members*: [user_id](非空,总数≤50)}`;仅 conv owner;成功回 ACK 并向其他在线成员投递 NOTE(type=kp)。
+**GRP_KICK**(C→S):`{conv_id*: string, user_id*: string}`;仅 owner;同上。
+**GRP_LEAVE**(C→S):`{conv_id*: string}`;任何成员;p2p 会话回 ERR_SCOPE_DENIED。
 
 **STREAM_OPEN**(C→S):`{stream_id*: string, service_id*: string, proto_hint: "tcp"|"udp", window_bytes: int(示意 65536)}`。应答为 ACK;随后字节走该流对应 yamux 数据流上的 DATA。
 
@@ -170,6 +177,16 @@ offset  size  field     说明
 - 同一 device_id 重复 AUTH:顶号——旧会话收到 `ERR_SESSION_SUPERSEDED` 后被服务端关闭。**顶号仅限同一 device_id;不同 device_id 各持一条活跃连接并同时收投递(DESIGN §3「含发送者自己的其他设备」),多设备读同步各凭 §4.4 的自维护 since_seq**。
 - 空闲超时:语义并入 §2.3 PING/PONG 唯一公式(3×heartbeat_interval 无入站+无 PONG → 先 CLOSE(ERR_STREAM_TIMEOUT) 后拆连接),本行不再单独定义。
 - 连接断开即该会话的**所有流绑定与服务注册立即失效**:服务端必须释放绑定/注册并向对端补发 `CLOSE(ERR_NODE_OFFLINE/ERR_STREAM_TIMEOUT)`;`node.online` 由隧道存活驱动,离线节点不得 ACK 新流(实现缺口跟踪:节点掉线回 CLOSE 在 TASKS 阶段5)。
+
+### 3.5 账号自助与数据面 HTTP(2026-10-16 增,前端契约)
+
+- `GET /v1/devices`:Bearer L2(用户自助,非 admin)→ 列本人 devices(id/last_seen/ua)。
+- `DELETE /v1/devices/<id>`:吊销该设备(issued_tokens 置 revoked=jti 黑名单+清 token_hash);**拒绝吊销当前会话设备**(回 400)。
+- `POST /v1/password`:{old_password,new_password}→ 验旧改新;**改密即除当前设备外全端下线**(拍板)。
+- `POST /v1/invites/redeem`:{invite_code,username,password?}→ 无需登录(邀请码即凭证);核销失败(不存在/过期/用完/已用)统一 400,最小信息泄露。
+- agent 登录:AUTH method=`agent`(agent_token 承载于 AuthPayload.token);签发/校验=Q11 词表 scope,禁 admin:*;principal `agent:<id>`。
+- `GET /files/<id>/thumb?size=256|1024`:缩略图两档(Q12;仅 image/jpeg|png|gif,其余 thumb_status=none);鉴权同 download;ETag=内容 sha256 前缀。
+- 云盘下载鉴权(§5.4 落地):属主永远可下;文件已挂接消息(linked)时**该会话成员**也可下;未挂接仅属主;非授权一律 404。
 
 ## 4. 消息语义(写死,不给实现留二义;依据 PARAMS Q12)
 

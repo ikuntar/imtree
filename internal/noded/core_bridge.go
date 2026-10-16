@@ -56,6 +56,10 @@ type session struct {
 	bridges  map[uint32]*bridge // prid → 桥(并发多流主表)
 	byStream map[string]*bridge // stream_id → 桥(CLOSE 载荷定位反查表)
 	last     *bridge            // 最近打开的桥(未升级网关的 DATA 回退目标)
+	// UDP 伪连接桥(Q6):每条 STREAM_OPEN(proto_hint=udp)一条 udpBridge,
+	// 该服务内多个伪连接共享此流标签(prid=RID);DATA 载荷自带 4B 伪连接标签定位。
+	udp       map[uint32]*udpBridge
+	udpStream map[string]*udpBridge
 }
 
 func (s *session) nextRID() uint32 {
@@ -79,7 +83,7 @@ func (s *session) sendFrame(f *frame.Frame) error {
 func (s *session) addBridge(b *bridge) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.bridges) >= maxNodeBridges {
+	if len(s.bridges)+len(s.udp) >= maxNodeBridges {
 		return false
 	}
 	if s.bridges == nil {
@@ -130,16 +134,69 @@ func (s *session) lookupByStream(streamID string) *bridge {
 	return s.byStream[streamID]
 }
 
-// closeAll 会话断开:清空两表并就地收敛全部桥(帧循环退出兜底,幂等)。
+// addUDPBridge 登记 UDP 伪连接桥(与 TCP 桥共用每节点中继桥上限;超限 → false)。
+func (s *session) addUDPBridge(b *udpBridge) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.bridges)+len(s.udp) >= maxNodeBridges {
+		return false
+	}
+	if s.udp == nil {
+		s.udp = make(map[uint32]*udpBridge)
+	}
+	if s.udpStream == nil {
+		s.udpStream = make(map[string]*udpBridge)
+	}
+	s.udp[b.prid] = b
+	s.udpStream[b.streamID] = b
+	return true
+}
+
+// removeUDPBridge 从两张 UDP 表摘桥(幂等:被顶替/已摘 → 无操作)。
+func (s *session) removeUDPBridge(b *udpBridge) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, ok := s.udp[b.prid]; ok && cur == b {
+		delete(s.udp, b.prid)
+	}
+	if cur, ok := s.udpStream[b.streamID]; ok && cur == b {
+		delete(s.udpStream, b.streamID)
+	}
+}
+
+// udpTarget 云→本地 DATA 归属:按 RID(=prid)精确查 UDP 桥(可 nil)。
+// UDP 无『最近活跃』回退——载荷自带伪连接标签,归属必须精确(误发=丢)。
+func (s *session) udpTarget(rid uint32) *udpBridge {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.udp[rid]
+}
+
+// lookupUDPByStream 按 CLOSE 载荷 stream_id 反查 UDP 桥(可 nil)。
+func (s *session) lookupUDPByStream(streamID string) *udpBridge {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.udpStream[streamID]
+}
+
+// closeAll 会话断开:清空各表并就地收敛全部桥(TCP+UDP;帧循环退出兜底,幂等)。
 func (s *session) closeAll() {
 	s.mu.Lock()
 	all := make([]*bridge, 0, len(s.bridges))
 	for _, b := range s.bridges {
 		all = append(all, b)
 	}
+	udpAll := make([]*udpBridge, 0, len(s.udp))
+	for _, b := range s.udp {
+		udpAll = append(udpAll, b)
+	}
 	s.bridges, s.byStream, s.last = nil, nil, nil
+	s.udp, s.udpStream = nil, nil
 	s.mu.Unlock()
 	for _, b := range all {
+		b.shutdown()
+	}
+	for _, b := range udpAll {
 		b.shutdown()
 	}
 }
@@ -190,6 +247,10 @@ func (n *NodeCore) handleStreamOpen(s *session, f *frame.Frame) error {
 		n.sendErr(s, f.RID, errSvcNotFound, err.Error())
 		return nil // 协议级错:回 ERR,不断会话
 	}
+	// proto_hint=udp:走伪连接桥(Q6,见 handleUDPStreamOpen);其余(tcp/空)照旧。
+	if p.ProtoHint == "udp" {
+		return n.handleUDPStreamOpen(s, f, p)
+	}
 	localAddr, ok := n.Services[*p.ServiceID]
 	if !ok {
 		n.sendErr(s, f.RID, errSvcNotFound, "本地未配置服务: "+*p.ServiceID)
@@ -216,6 +277,31 @@ func (n *NodeCore) handleStreamOpen(s *session, f *frame.Frame) error {
 	return n.sendAck(s, f.RID)
 }
 
+// handleUDPStreamOpen 开 UDP 服务流(STREAM_OPEN proto_hint=udp,Q6):绑本地 UDP
+// 监听(local_addr)→ 登记伪连接桥 → ACK(附 udp_local=实际监听地址,便于本机
+// 联通形态与测试取址)。UDP 无拨号语义,故不 Dial;桥自带回收/安全/背压
+// (见 udp_pconn.go / udp_bridge.go)。
+func (n *NodeCore) handleUDPStreamOpen(s *session, f *frame.Frame, p frame.StreamOpenPayload) error {
+	localAddr, ok := n.Services[*p.ServiceID]
+	if !ok {
+		n.sendErr(s, f.RID, errSvcNotFound, "本地未配置服务: "+*p.ServiceID)
+		return nil
+	}
+	ub, err := n.startUDPBridge(s, f.RID, *p.StreamID, *p.ServiceID, localAddr)
+	if err != nil {
+		n.sendErr(s, f.RID, errInternal, "绑定本地 UDP 失败: "+err.Error())
+		return nil
+	}
+	if !s.addUDPBridge(ub) {
+		ub.shutdown()
+		n.sendErr(s, f.RID, errQueueFull, "节点并发中继桥已达上限(8)")
+		return nil
+	}
+	n.logger().Info("noded: UDP 服务流已桥接", "prid", ub.prid, "stream", ub.streamID,
+		"service", *p.ServiceID, "local", ub.local.String())
+	return n.sendAckDetail(s, f.RID, map[string]any{"udp_local": ub.local.String()})
+}
+
 // handleClose 云端关流:按载荷 stream_id 反查单条桥 → 关桥并从两表摘除(其它桥
 // 不受影响)+ ACK(幂等;未知/已关的流同样 ACK,§6.2)。
 func (n *NodeCore) handleClose(s *session, f *frame.Frame) {
@@ -223,6 +309,11 @@ func (n *NodeCore) handleClose(s *session, f *frame.Frame) {
 	if err := f.DecodeJSON(&p); err != nil || p.StreamID == nil {
 		n.sendErr(s, f.RID, errSvcNotFound, "CLOSE 载荷非法")
 		return
+	}
+	if ub := s.lookupUDPByStream(*p.StreamID); ub != nil {
+		s.removeUDPBridge(ub)
+		ub.shutdown()
+		n.logger().Info("noded: UDP 服务流已关闭", "prid", ub.prid, "stream", ub.streamID)
 	}
 	if b := s.lookupByStream(*p.StreamID); b != nil {
 		s.removeBridge(b)
@@ -235,6 +326,12 @@ func (n *NodeCore) handleClose(s *session, f *frame.Frame) {
 // handleData 云→本地:DATA 裸字节写进 RID 所指桥(prid 命中);RID 未命中(未升级
 // 网关)回退最近打开的桥;都无归属则容忍丢弃(与云端无归属语义对称)。
 func (n *NodeCore) handleData(s *session, f *frame.Frame) {
+	// UDP 伪连接桥优先:按 RID(=prid)精确定位;载荷自带 4B 伪连接标签分发回程。
+	// 无归属即丢(不学 TCP 回退最近活跃:UDP 无连接,误发比丢弃更糟)。
+	if ub := s.udpTarget(f.RID); ub != nil {
+		ub.deliver(f.Payload)
+		return
+	}
 	b := s.dataTarget(f.RID)
 	if b == nil {
 		return // 无归属 DATA:忽略不断连(§2.2 未知容忍面)
@@ -284,10 +381,16 @@ func (n *NodeCore) pumpLocalToCloud(s *session, b *bridge) {
 
 // sendAck 回通用 ACK(rid 回填请求帧 rid + rid_ref 对齐,§2.1/§2.3)。
 func (n *NodeCore) sendAck(s *session, rid uint32) error {
+	return n.sendAckDetail(s, rid, nil)
+}
+
+// sendAckDetail 回带 detail 的 ACK(UDP 服务流附 udp_local=本机监听地址;
+// detail=nil 时与 sendAck 等价,载荷省略 detail 键)。
+func (n *NodeCore) sendAckDetail(s *session, rid uint32, detail map[string]any) error {
 	ref := uint64(rid)
 	ok := true
 	return s.sendFrame(frame.MustJSONFrame(frame.TypeAck, rid,
-		frame.AckPayload{RIDRef: &ref, OK: &ok}))
+		frame.AckPayload{RIDRef: &ref, OK: &ok, Detail: detail}))
 }
 
 // sendErr 回 ERR 帧(rid 回填;节点→云方向 §7 码,尽力发送,失败仅记日志)。

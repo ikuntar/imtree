@@ -229,6 +229,8 @@ type PullRespPayload struct {
 	MaxSeq      *uint64      `json:"max_seq"`
 	HasMore     *bool        `json:"has_more"`
 	LastReadSeq *uint64      `json:"last_read_seq,omitempty"`
+	// Members 会话成员裸 user_id 数组(群成员管理;字段只增,旧客户端可忽略)。
+	Members []string `json:"members,omitempty"`
 }
 
 // ------------------------------------------------------------------ NOTE(0x20)
@@ -249,6 +251,56 @@ func (p *NotePayload) Validate() error {
 		return err
 	}
 	return requireField("NOTE", "type", p.Type != nil && noteTypes[*p.Type])
+}
+
+// -------------------------------------------- GRP_ADD/KICK/LEAVE(0x21/0x22/0x23)
+
+// MaxGroupMembers 群成员数上限(DESIGN §8「群 ≤50 人」=应用层校验,DDL 不背)。
+const MaxGroupMembers = 50
+
+// GrpAddPayload C→S 群加人(conv_id 必填 + members user_id 数组非空且 ≤50)。
+type GrpAddPayload struct {
+	ConvID  *string  `json:"conv_id"` // *
+	Members []string `json:"members"` // * 非空且 ≤MaxGroupMembers
+}
+
+// Validate conv_id 必填;members 非空且不超上限(§群成员管理)。
+func (p *GrpAddPayload) Validate() error {
+	if err := requireField("GRP_ADD", "conv_id", p.ConvID != nil && *p.ConvID != ""); err != nil {
+		return err
+	}
+	if len(p.Members) == 0 {
+		return fmt.Errorf("%w: GRP_ADD members 必填且非空", ErrBadFrame)
+	}
+	if len(p.Members) > MaxGroupMembers {
+		return fmt.Errorf("%w: GRP_ADD members 数 %d 超上限 %d",
+			ErrBadFrame, len(p.Members), MaxGroupMembers)
+	}
+	return nil
+}
+
+// GrpKickPayload C→S 群踢人(conv_id + user_id 均必填)。
+type GrpKickPayload struct {
+	ConvID *string `json:"conv_id"` // *
+	UserID *string `json:"user_id"` // *
+}
+
+// Validate conv_id/user_id 必填(§群成员管理)。
+func (p *GrpKickPayload) Validate() error {
+	if err := requireField("GRP_KICK", "conv_id", p.ConvID != nil && *p.ConvID != ""); err != nil {
+		return err
+	}
+	return requireField("GRP_KICK", "user_id", p.UserID != nil && *p.UserID != "")
+}
+
+// GrpLeavePayload C→S 群退出(conv_id 必填;任何成员可退出)。
+type GrpLeavePayload struct {
+	ConvID *string `json:"conv_id"` // *
+}
+
+// Validate conv_id 必填(§群成员管理)。
+func (p *GrpLeavePayload) Validate() error {
+	return requireField("GRP_LEAVE", "conv_id", p.ConvID != nil && *p.ConvID != "")
 }
 
 // ------------------------------------- STREAM_OPEN(0x30)/CLOSE(0x31)/ACK(0x32)

@@ -364,10 +364,12 @@ func (r *streamRouter) owns(b *streamBinding, sess *Session) bool {
 	return false
 }
 
-// offlineCloseFrame 断连清理时发给对端的 CLOSE(error_code=ERR_NODE_OFFLINE,§7)。
-func offlineCloseFrame(streamID string) *frame.Frame {
+// closeFrameFor 构造会话拆除时发给对端的 CLOSE 帧:error_code/reason 由调用方传入
+// (§7)。节点掉线=ERR_NODE_OFFLINE/"node offline";心跳失联=ERR_STREAM_TIMEOUT/
+// "session idle timeout"。参照 closeStreamsForSession 的回帧逻辑,参数化错误码/原因。
+func closeFrameFor(streamID, code, reason string) *frame.Frame {
 	return frame.MustJSONFrame(frame.TypeClose, 0, frame.ClosePayload{
-		StreamID: &streamID, Reason: "peer disconnected", ErrorCode: ErrNodeOfflineCode,
+		StreamID: &streamID, Reason: reason, ErrorCode: code,
 	})
 }
 
@@ -389,10 +391,10 @@ func (r *streamRouter) UnbindSession(sess *Session) {
 		if b.client == sess {
 			// 本会话是发起端 → 通知提供方;自环(提供方亦本会话)则不发。
 			if ps, ok := b.provider.Ref.(*Session); !ok || ps != sess {
-				b.provider.Send(offlineCloseFrame(id))
+				b.provider.Send(closeFrameFor(id, ErrNodeOfflineCode, "node offline"))
 			}
 		} else if b.client != nil {
-			b.client.Enqueue(offlineCloseFrame(id)) // 本会话是提供方 → 通知发起端
+			b.client.Enqueue(closeFrameFor(id, ErrNodeOfflineCode, "node offline")) // 本会话是提供方 → 通知发起端
 		}
 		if b.client != nil {
 			released = append(released, b.client.UserID())

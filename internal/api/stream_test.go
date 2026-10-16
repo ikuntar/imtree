@@ -119,3 +119,46 @@ func TestSvcListEnvelope(t *testing.T) {
 		t.Fatalf("信封服务集不符: %+v", p.Services)
 	}
 }
+
+// TestStreamNodeOfflineClose 节点(提供方会话)掉线时,该流对端(发起端)必收
+// CLOSE{stream_id, reason="node offline", error_code=ERR_NODE_OFFLINE}(§6.2/§7):
+// 建流后强杀节点侧会话 → 服务端读循环 EOF → cleanupSession→UnbindSession 回收
+// 绑定并回帧。断言错误码/原因/stream_id 三字段。
+func TestStreamNodeOfflineClose(t *testing.T) {
+	srv := newStreamServer()
+	prov := login(t, srv, 1, "dp") // 提供方会话(节点侧)
+	cli := login(t, srv, 2, "dc")  // 发起端会话(客户端)
+	svcReg(t, prov, 10, "n1", "node:echo")
+
+	sid, svc := "s1", "node:echo"
+	cli.send(t, frame.MustJSONFrame(frame.TypeStreamOpen, 20, frame.StreamOpenPayload{
+		StreamID: &sid, ServiceID: &svc,
+	}))
+	if f := cli.next(t); f.Type != frame.TypeAck {
+		t.Fatalf("STREAM_OPEN 应 ACK,实际 0x%02X %s", f.Type, f.Payload)
+	}
+	if f := prov.next(t); f.Type != frame.TypeStreamOpen {
+		t.Fatalf("提供方应收透传 STREAM_OPEN,实际 0x%02X", f.Type)
+	}
+
+	// 强杀节点侧会话:关其连接 → 服务端读循环 EOF → 会话拆除 → 对端回报 CLOSE。
+	_ = prov.c.Close()
+
+	f := cli.next(t)
+	if f.Type != frame.TypeClose {
+		t.Fatalf("发起端应收 CLOSE,实际 0x%02X 载荷 %s", f.Type, f.Payload)
+	}
+	var cp frame.ClosePayload
+	if err := f.DecodeJSON(&cp); err != nil {
+		t.Fatal(err)
+	}
+	if cp.ErrorCode != ErrNodeOfflineCode {
+		t.Fatalf("CLOSE.error_code 应 %s,得到 %q", ErrNodeOfflineCode, cp.ErrorCode)
+	}
+	if cp.Reason != "node offline" {
+		t.Fatalf("CLOSE.reason 应 \"node offline\",得到 %q", cp.Reason)
+	}
+	if cp.StreamID == nil || *cp.StreamID != sid {
+		t.Fatalf("CLOSE.stream_id 应 %q,得到 %v", sid, cp.StreamID)
+	}
+}

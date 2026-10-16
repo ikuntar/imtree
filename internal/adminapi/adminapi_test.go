@@ -24,6 +24,40 @@ type stubCred struct {
 	invCalls   []string // issuer
 	revokeIDs  []string
 	failCreate bool
+
+	// —— 自助面/核销(设备、改密、邀请)—— 记录 + 各注入位
+	devices     []auth.DeviceInfo
+	revoked     []string
+	passChanged []string
+	redeemed    []string
+	revokeErr   error
+	passErr     error
+	redeemErr   error
+}
+
+func (s *stubCred) ListDevices(_ context.Context, userID string) ([]auth.DeviceInfo, error) {
+	return s.devices, nil
+}
+func (s *stubCred) RevokeDevice(_ context.Context, userID, deviceID string) error {
+	if s.revokeErr != nil {
+		return s.revokeErr
+	}
+	s.revoked = append(s.revoked, userID+"/"+deviceID)
+	return nil
+}
+func (s *stubCred) ChangePassword(_ context.Context, userID, curDevice, oldPW, newPW string) error {
+	if s.passErr != nil {
+		return s.passErr
+	}
+	s.passChanged = append(s.passChanged, userID+"/"+curDevice+"/"+oldPW+"/"+newPW)
+	return nil
+}
+func (s *stubCred) RedeemInvite(_ context.Context, code, redeemedBy string) (string, error) {
+	if s.redeemErr != nil {
+		return "", s.redeemErr
+	}
+	s.redeemed = append(s.redeemed, code+"/"+redeemedBy)
+	return "invite-id-1", nil
 }
 
 func (s *stubCred) CreateL1Code(_ context.Context, userID string, ttl time.Duration) (string, string, error) {
@@ -39,10 +73,11 @@ func (s *stubCred) RevokeInvite(_ context.Context, id string) error {
 	return nil
 }
 
-// VerifyAccess stub:token 形如 tok-<uid> → Claims{Sub:user:<uid>}(红线①)。
+// VerifyAccess stub:token 形如 tok-<uid> → Claims{Sub:user:<uid>,DeviceID:dev-<uid>}(红线①)。
 func (s *stubCred) VerifyAccess(_ context.Context, token string) (*auth.Claims, error) {
 	if strings.HasPrefix(token, "tok-") {
-		return &auth.Claims{Sub: "user:" + strings.TrimPrefix(token, "tok-")}, nil
+		uid := strings.TrimPrefix(token, "tok-")
+		return &auth.Claims{Sub: "user:" + uid, DeviceID: "dev-" + uid}, nil
 	}
 	return nil, errors.New("无效 token")
 }
@@ -248,5 +283,138 @@ func TestCreateUserAndInvite(t *testing.T) {
 	}
 	if len(cred.revokeIDs) != 1 || cred.revokeIDs[0] != "invid" {
 		t.Fatalf("应吊销 invid,得到 %v", cred.revokeIDs)
+	}
+}
+
+// ------------------------------------------------ 设备列表与吊销(用户 L2 token)
+
+func TestListDevices(t *testing.T) {
+	h, cred, _ := newTestHandler(t)
+	cred.devices = []auth.DeviceInfo{
+		{ID: "dev-1", LastSeen: 1700000000, UA: "imtree-desktop/1.0"},
+		{ID: "dev-2", LastSeen: 0, UA: ""},
+	}
+	// 正例:非 admin 用户(role=member)用自己的 token 即可列设备。
+	rec := doReq(h, http.MethodGet, "/v1/devices", "", "u-member")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("列设备应 200,得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Devices []auth.DeviceInfo `json:"devices"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Devices) != 2 || out.Devices[0].ID != "dev-1" || out.Devices[0].UA != "imtree-desktop/1.0" {
+		t.Fatalf("设备行形态不符: %+v", out.Devices)
+	}
+	// 负例:无 token → 401。
+	rec = doReq(h, http.MethodGet, "/v1/devices", "", "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("无 token 应 401,得到 %d", rec.Code)
+	}
+}
+
+func TestRevokeDevice(t *testing.T) {
+	h, cred, _ := newTestHandler(t)
+	// 正例:吊销非当前设备 → 200 且触达凭证面(uid/dev 归属正确)。
+	rec := doReq(h, http.MethodDelete, "/v1/devices/dev-other", "", "u-member")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("吊销他设备应 200,得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(cred.revoked) != 1 || cred.revoked[0] != "u-member/dev-other" {
+		t.Fatalf("应吊销 u-member/dev-other,得到 %v", cred.revoked)
+	}
+	// 负例:吊销当前会话设备 → 400(拍板:不允许)。
+	rec = doReq(h, http.MethodDelete, "/v1/devices/dev-u-member", "", "u-member")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("删当前设备应 400,得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(cred.revoked) != 1 {
+		t.Fatalf("拒绝后不应再触达凭证面,得到 %v", cred.revoked)
+	}
+	// 负例:凭证面回错 → 映射 401。
+	cred.revokeErr = auth.ErrNotAuthenticated
+	rec = doReq(h, http.MethodDelete, "/v1/devices/dev-x", "", "u-member")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("越权/不存在应 401,得到 %d", rec.Code)
+	}
+}
+
+// ------------------------------------------------------------ 改密(§3.1)
+
+func TestChangePassword(t *testing.T) {
+	h, cred, _ := newTestHandler(t)
+	// 正例:旧密正确 → 200,当前设备随载荷透传。
+	rec := doReq(h, http.MethodPost, "/v1/password",
+		`{"old_password":"oldpw","new_password":"newpw"}`, "u-member")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("改密应 200,得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(cred.passChanged) != 1 || cred.passChanged[0] != "u-member/dev-u-member/oldpw/newpw" {
+		t.Fatalf("改密调用形态不符: %v", cred.passChanged)
+	}
+	// 负例:旧密错 → auth.ErrUserNotFound → 401(§7 同登录口径)。
+	cred.passErr = auth.ErrUserNotFound
+	rec = doReq(h, http.MethodPost, "/v1/password",
+		`{"old_password":"wrong","new_password":"newpw"}`, "u-member")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("旧密错应 401,得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	// 负例:缺字段 → 400。
+	cred.passErr = nil
+	rec = doReq(h, http.MethodPost, "/v1/password", `{"old_password":"x"}`, "u-member")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("缺 new_password 应 400,得到 %d", rec.Code)
+	}
+}
+
+// --------------------------------------------------- 邀请核销入口(无需登录)
+
+func TestRedeemInvite(t *testing.T) {
+	h, cred, db := newTestHandler(t)
+	// 正例:带 username/password → 建号 + 核销,返回 user_id 与登录引导。
+	rec := doReq(h, http.MethodPost, "/v1/invites/redeem",
+		`{"invite_code":"abcdefghjk","username":"carol","password":"pw"}`, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("核销应 200,得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Status  string `json:"status"`
+		UserID  string `json:"user_id"`
+		LoginHi string `json:"login_hint"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Status != "redeemed" || out.UserID == "" || out.LoginHi == "" {
+		t.Fatalf("核销响应形态不符: %s", rec.Body.String())
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE id=?`, out.UserID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("核销应建号(err=%v n=%d)", err, n)
+	}
+
+	// 负例:重复/过期/用完 → 统一 400(不泄露细分),且回补删号。
+	cred.redeemErr = auth.ErrTokenRevoked
+	rec = doReq(h, http.MethodPost, "/v1/invites/redeem",
+		`{"invite_code":"abcdefghjk","username":"dave","password":"pw"}`, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("重复核销应 400,得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE name='dave'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("核销失败应回补删号(err=%v n=%d)", err, n)
+	}
+
+	// 负例:缺 invite_code → 400。
+	cred.redeemErr = nil
+	rec = doReq(h, http.MethodPost, "/v1/invites/redeem", `{"username":"x","password":"y"}`, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("缺 invite_code 应 400,得到 %d", rec.Code)
+	}
+	// 正例:仅 invite_code(不建号)→ 200。
+	rec = doReq(h, http.MethodPost, "/v1/invites/redeem", `{"invite_code":"abcdefghjk"}`, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("仅核销应 200,得到 %d: %s", rec.Code, rec.Body.String())
 	}
 }

@@ -14,9 +14,12 @@ import (
 )
 
 // fileRow files 表读视图(GC/complete/handler 共享)。
+// ConvID/LinkedAt:下载鉴权=会话成员资格(§5.4)判据——非属主但 conv_id 非空
+// 且 status=linked 时按会话成员放行。
 type fileRow struct {
 	ID          string
 	OwnerID     string
+	ConvID      sql.NullString
 	Name        string
 	SHA256      string
 	Path        string
@@ -25,6 +28,7 @@ type fileRow struct {
 	Size        int64
 	InitiatedAt int64
 	CompletedAt sql.NullInt64
+	LinkedAt    sql.NullInt64
 	HoldUntil   sql.NullInt64
 	RefCount    int64
 }
@@ -33,11 +37,11 @@ type fileRow struct {
 func getFile(ctx context.Context, db *store.DB, id string) (fileRow, error) {
 	var r fileRow
 	err := db.QueryRow(ctx,
-		`SELECT id, owner_id, name, sha256, path, mime, status, size,
-		        initiated_at, completed_at, hold_until, ref_count
+		`SELECT id, owner_id, conv_id, name, sha256, path, mime, status, size,
+		        initiated_at, completed_at, linked_at, hold_until, ref_count
 		   FROM files WHERE id=?`, id).
-		Scan(&r.ID, &r.OwnerID, &r.Name, &r.SHA256, &r.Path, &r.MIME, &r.Status,
-			&r.Size, &r.InitiatedAt, &r.CompletedAt, &r.HoldUntil, &r.RefCount)
+		Scan(&r.ID, &r.OwnerID, &r.ConvID, &r.Name, &r.SHA256, &r.Path, &r.MIME, &r.Status,
+			&r.Size, &r.InitiatedAt, &r.CompletedAt, &r.LinkedAt, &r.HoldUntil, &r.RefCount)
 	if err != nil {
 		return fileRow{}, err
 	}
