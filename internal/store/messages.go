@@ -15,21 +15,35 @@ import (
 // ErrNotFound 语义化未命中(邀请核销 affected=0 等路径复用,Q10)。
 var ErrNotFound = errors.New("store: 未找到")
 
+// IdempotencyWindowSecs 是 client_msg_id 幂等窗(30 天)。
+//
+// 拍板(Q12):幂等判定「限窗」而非「删消息」——窗口内同 (conv_id,client_msg_id)
+// 视为同一消息(回原 seq + duplicate)、窗口外同 client_msg_id 视为新消息(取新
+// seq、正常广播)。历史消息永久保留:窗口只约束「去重判定」,从不触碰存量行
+// (幂等窗 ≠ 消息删除;撤回/编辑的原地墓碑语义不受影响)。
+//
+// 落地方式:幂等命中探测加 created_at >= now-30d 条件;DDL 侧的
+// ux_messages_client_msg 已由 migrateIdempotencyWindow(store.go)放宽为非唯一
+// 索引,否则窗口外的同 cmid 插入会被旧 UNIQUE 约束误拒。
+const IdempotencyWindowSecs int64 = 30 * 24 * 3600
+
 // InsertMessage 在单写事务内:①UPDATE conversations SET seq=seq+1 取回新 seq
 // (§4.1 事务内递增;回滚整体作废=不消耗号);②INSERT messages。
-// clientMsgID 非空且命中同 conv 已有行 → 不新增,返回原 seq + duplicate=true(§4.2)。
-// 幂等窗 30 天(§4.2/v1 接受窗口边界,由 outbox 层保证;此处按唯一索引长期去重,
-// 窗口裁剪属应用层策略,锚 PARAMS Q12/schema 注释)。
+// clientMsgID 非空且**幂等窗内(createdAt-30d)**命中同 conv 已有行 → 不新增,
+// 返回原 seq + duplicate=true(§4.2/Q12:窗口外视为新消息,msg 永久保留)。
+// 单 writer 串行化保证「先查窗内再插」无竞态(Q8),故窗口语义不依赖唯一索引。
 func (d *DB) InsertMessage(ctx context.Context, convID, senderID, clientMsgID,
 	kind, body, attachments, head string, createdAt int64) (seq int64, duplicate bool, err error) {
 
 	err = d.InTx(ctx, func(tx *sql.Tx) error {
-		// ① 幂等前置探测:同 conv 同 client_msg_id 已有行 → 返回原 seq,不占新号(§4.2)
+		// ① 幂等前置探测:同 conv 同 client_msg_id **且落在 30 天窗口内**已有行
+		// → 返回原 seq,不占新号(§4.2);窗口外的同 cmid 走正常插入(新 seq)。
 		if clientMsgID != "" {
 			var dup int64
 			e := tx.QueryRow(
-				`SELECT seq FROM messages WHERE conv_id=? AND client_msg_id=?`,
-				convID, clientMsgID).Scan(&dup)
+				`SELECT seq FROM messages WHERE conv_id=? AND client_msg_id=? AND created_at>=?
+				 ORDER BY seq DESC LIMIT 1`,
+				convID, clientMsgID, createdAt-IdempotencyWindowSecs).Scan(&dup)
 			switch {
 			case e == nil:
 				seq, duplicate = dup, true
@@ -59,11 +73,13 @@ func (d *DB) InsertMessage(ctx context.Context, convID, senderID, clientMsgID,
 			convID, seq, nullStr(senderID), nullStr(clientMsgID), kind,
 			nullStr(body), nullStr(attachments), nullStr(head), createdAt)
 		if e != nil {
-			// 唯一索引竞态(理论上单 writer 串行不会发生;防御式映射为幂等命中)
+			// 唯一/主键约束冲突:幂等窗判定已放宽为非唯一索引(见
+			// migrateIdempotencyWindow),此分支仅作防御兜底——若仍有并发写者
+			// 绕过单写队列,窗口内同 cmid 冲突按幂等命中处理。
 			if isUniqueViolation(e) && clientMsgID != "" {
 				var dup int64
-				if e2 := tx.QueryRow(`SELECT seq FROM messages WHERE conv_id=? AND client_msg_id=?`,
-					convID, clientMsgID).Scan(&dup); e2 == nil {
+				if e2 := tx.QueryRow(`SELECT seq FROM messages WHERE conv_id=? AND client_msg_id=? AND created_at>=?`,
+					convID, clientMsgID, createdAt-IdempotencyWindowSecs).Scan(&dup); e2 == nil {
 					seq, duplicate = dup, true
 					return nil
 				}

@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"imtree/internal/audit"
 	"imtree/internal/bwlimit"
 	"imtree/internal/frame"
 	"imtree/internal/services"
@@ -66,6 +67,19 @@ type streamBinding struct {
 	provider  services.Provider
 	cliRID    uint32
 	provRID   uint32
+	// ---- 网关内部拨号的附加落点(client==nil 时启用,见 httpproxy.go)----
+	// 网关自己作为发起端(HTTP 七层代理)时没有客户端会话可投递:提供方腿的
+	// DATA/CLOSE 交 sink,STREAM_OPEN 的 ACK/ERR 交 openAck。client!=nil 的
+	// 普通流两个字段均为零值,行为与升级前完全一致。
+	sink    func(*frame.Frame)
+	openAck chan *frame.Frame
+}
+
+// sinkNote 会话拆除时要投递的「内部拨号流收尾通知」(r.mu 外执行,避免回调
+// 期间持路由表锁)。
+type sinkNote struct {
+	streamID string
+	sink     func(*frame.Frame)
 }
 
 // ridKey (会话,帧头 RID) 复合键:不同会话/不同腿的 RID 相互独立,避免撞号。
@@ -148,21 +162,36 @@ func (s *Server) SetStreamAuthorizer(a StreamAuthorizer) {
 // canConnect 判定 userID 能否连接服务条目 ent:有授权器表则用其(经 streams),
 // 否则回内置默认模型(仅属主)+ grants 显式授权(拍板1共享入口:非属主
 // 持 'svc:connect' 未撤销未过期授权也放行)。streams 未装配时同此判定。
-func (s *Server) canConnect(userID string, ent *services.Entry) bool {
+//
+// devicePubkey=会话设备公钥(§6 cnf):grant 带 cnf 绑定时仅绑定设备放行;
+// 取不到会话公钥时传空 → 绑定授权一律拒(安全方向)。会话设备公钥的接线点是
+// Authenticator 填 AuthResult.DevicePubkey(见 doc.go):auth 适配器提供后本路径
+// 自动启用,当前 auth_adapter 未填=空,故 cnf 绑定授权暂按「拒」处理(明示降级)。
+func (s *Server) canConnect(userID, devicePubkey string, ent *services.Entry) bool {
 	if s.streams != nil && s.streams.authz != nil {
+		// 显式授权器(ACL/上层实现)自行决定策略;其接口不含设备维度,
+		// 故 cnf 绑定语义不在此分支生效(需上层自行扩展)。
 		return s.streams.authz.CanConnect(userID, ent)
 	}
 	if defaultCanConnect(userID, ent) {
 		return true
 	}
-	// 显式授权路径:grants 表判定(principal 裸/前缀双候选由 store 层处理)。
+	// 第三条放行路径(§4 共享目录 ACL=会话):目标服务对应 shares 行且
+	// bind_conv 非空时,请求者是该会话成员也放行(与属主/grant 并列)。
+	// 取数/成员判定失败一律不放行(失败方向=拒)。
+	if s.shareMember(userID, ent) {
+		return true
+	}
+	// 显式授权路径:grants 表判定(principal 裸/前缀双候选由 store 层处理;
+	// cnf 绑定比对由 store.CheckGrant 按 devicePubkey 完成;设备公钥来源见
+	// AuthResult.DevicePubkey——未接通前传空=绑定授权拒,安全方向)。
 	if ent == nil {
 		return false
 	}
 	if gs, ok := s.store.(interface {
-		CheckGrant(principal, resource, perm string, now int64) (bool, error)
+		CheckGrant(principal, resource, perm, devicePubkey string, now int64) (bool, error)
 	}); ok {
-		ok, err := gs.CheckGrant(userID, "svc:"+ent.ID, "svc:connect", time.Now().Unix())
+		ok, err := gs.CheckGrant(userID, "svc:"+ent.ID, "svc:connect", devicePubkey, time.Now().Unix())
 		return err == nil && ok
 	}
 	return false
@@ -302,14 +331,20 @@ func (r *streamRouter) bind(b *streamBinding) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.byStream[b.streamID] = b
-	r.bySess[b.client] = b.streamID
+	if b.client != nil { // 网关内部拨号(client==nil)无会话轴键
+		r.bySess[b.client] = b.streamID
+	}
 	// 流标签表仅在提供方会话化时启用(两端都需会话做键,且需 prid 分配);
 	// 否则该流退回 bySess 单活跃流回退(提供方非会话化的罕见形态,
-	// 行为与升级前一致:原帧透传、不改写帧头 RID)。
+	// 行为与升级前一致:原帧透传、不改写帧头 RID)。内部拨号只需提供方腿。
 	if ps, ok := b.provider.Ref.(*Session); ok {
-		r.bySess[ps] = b.streamID
-		r.byCliRID[ridKey{b.client, b.cliRID}] = b
 		r.byProvRID[ridKey{ps, b.provRID}] = b
+		if b.client != nil {
+			// bySess 只是旧客户端随机 RID 的回退归属;内部拨号不占这个键,
+			// 免得把节点上正常流的回退目标抢走。
+			r.bySess[ps] = b.streamID
+			r.byCliRID[ridKey{b.client, b.cliRID}] = b
+		}
 	}
 }
 
@@ -338,11 +373,13 @@ func (r *streamRouter) unbindLocked(streamID string) {
 	if !ok {
 		return
 	}
-	if r.bySess[b.client] == streamID {
-		delete(r.bySess, b.client)
-	}
-	if k := (ridKey{b.client, b.cliRID}); r.byCliRID[k] == b {
-		delete(r.byCliRID, k)
+	if b.client != nil {
+		if r.bySess[b.client] == streamID {
+			delete(r.bySess, b.client)
+		}
+		if k := (ridKey{b.client, b.cliRID}); r.byCliRID[k] == b {
+			delete(r.byCliRID, k)
+		}
 	}
 	if ps, ok := b.provider.Ref.(*Session); ok {
 		if r.bySess[ps] == streamID {
@@ -397,17 +434,25 @@ func (r *streamRouter) UnbindSession(sess *Session) {
 		return
 	}
 	r.mu.Lock()
-	var released []string // 本会话摘除的发起端流的 userID(槽释放须在 r.mu 外)
+	var released []string   // 本会话摘除的发起端流的 userID(槽释放须在 r.mu 外)
+	var internal []sinkNote // 网关内部拨号流(client==nil)的收尾通知(同样在锁外投递)
 	for id, b := range r.byStream {
 		if !r.owns(b, sess) {
 			continue
 		}
-		if b.client == sess {
+		switch {
+		case b.client == nil:
+			// 网关内部拨号(httpproxy,见 httpproxy.go):没有会话对端可投递,
+			// CLOSE 交拨号方 sink,让在途 HTTP 请求立刻失败而不是等到超时。
+			if b.sink != nil {
+				internal = append(internal, sinkNote{streamID: id, sink: b.sink})
+			}
+		case b.client == sess:
 			// 本会话是发起端 → 通知提供方;自环(提供方亦本会话)则不发。
 			if ps, ok := b.provider.Ref.(*Session); !ok || ps != sess {
 				b.provider.Send(closeFrameFor(id, ErrNodeOfflineCode, "node offline"))
 			}
-		} else if b.client != nil {
+		default:
 			b.client.Enqueue(closeFrameFor(id, ErrNodeOfflineCode, "node offline")) // 本会话是提供方 → 通知发起端
 		}
 		if b.client != nil {
@@ -431,6 +476,10 @@ func (r *streamRouter) UnbindSession(sess *Session) {
 	}
 	delete(r.pridSeq, sess)
 	r.mu.Unlock()
+	// 内部拨号收尾(锁外投递:不持路由表锁回调拨号方,避免锁序交叉)。
+	for _, n := range internal {
+		n.sink(closeFrameFor(n.streamID, ErrNodeOfflineCode, "node offline"))
+	}
 	// 槽释放(及其触发的队首授槽 resume)在 r.mu 外执行,避免锁序交叉/重入。
 	for _, uid := range released {
 		r.releaseSlot(uid)
@@ -543,6 +592,11 @@ func (srv *Server) handleSvcReg(sess *Session, f *frame.Frame) {
 	if srv.streams != nil {
 		srv.streams.noteRegistered(sess, *p.NodeID)
 	}
+	// nodes/shares 两表消费:节点上线 + 共享目录声明落库(观测面,失败只记日志)。
+	srv.persistNodeRegistration(&p)
+	// 审计(Q9 分级必录:节点注册/摘除):actor=节点会话主体,security=true。
+	srv.auditEvent(sess.UserID(), audit.ActionNodeRegister, "node:"+*p.NodeID,
+		nodeAuditDetail(len(p.Services), len(p.Shares)), true)
 	sess.Enqueue(ackFrame(f.RID, map[string]any{"registered": len(p.Services)}))
 }
 
@@ -555,11 +609,12 @@ func (srv *Server) handleSvcList(sess *Session, f *frame.Frame) {
 		return
 	}
 	uid := sess.UserID()
+	devKey := sess.DevicePubkey() // cnf 设备维度(空=未知,绑定授权不放行)
 	schema := 1
 	sess.Enqueue(frame.MustJSONFrame(frame.TypeSvcList, f.RID, frame.SvcListPayload{
 		SvcSchema: &schema,
 		Services: srv.services.ListFor(func(e *services.Entry) bool {
-			return srv.canConnect(uid, e)
+			return srv.canConnect(uid, devKey, e)
 		}),
 	}))
 }
@@ -589,7 +644,8 @@ func (srv *Server) handleStreamOpen(sess *Session, f *frame.Frame) {
 	// 连接授权(必须在 bind 之前):非属主且无显式授权 → 拒绝。为**不泄露
 	// 服务是否存在**,授权拒绝回与「服务不存在」完全相同的 ERR_SVC_NOT_FOUND。
 	// 默认模型:服务属主(Entry.Owner)永远可连自己的服务(见 defaultCanConnect)。
-	if !srv.canConnect(sess.UserID(), ent) {
+	// devicePubkey=sess.DevicePubkey()(cnf 绑定授权需设备相符;空=拒绑定授权)。
+	if !srv.canConnect(sess.UserID(), sess.DevicePubkey(), ent) {
 		sess.Enqueue(errFromCode(ErrSvcNotFoundCode, "服务不存在: "+*p.ServiceID, f.RID))
 		return
 	}
@@ -652,6 +708,9 @@ func (srv *Server) bindStreamOpen(sess *Session, f *frame.Frame, p frame.StreamO
 		ent.Provider.Send(f) // 提供方非会话化:退回原帧透传
 	}
 	sess.Enqueue(ackFrame(f.RID, map[string]any{"service_id": *p.ServiceID, "transport": "relay"}))
+	// 审计(Q9:STREAM_OPEN 必录但精简):actor=请求者,target=service_id(不含载荷)。
+	// security=true:Q9 把 STREAM_OPEN 列入「必录」集,不能因非安全事件开关被丢弃。
+	srv.auditEvent(sess.UserID(), audit.ActionStreamOpen, *p.ServiceID, "", true)
 }
 
 // handleStreamClose 关流:原帧透传对端+双向解绑+ACK(幂等,未知流也 ACK)。
@@ -672,11 +731,18 @@ func (srv *Server) handleStreamClose(sess *Session, f *frame.Frame) {
 	// 一律当「未知流」——不透传、不解绑,仅回幂等 ACK(不泄露流是否存在的)。
 	if ok && srv.streams.owns(b, sess) {
 		// 向对端透传(发起端关→给提供方;提供方关→给发起端)
-		if b.client == sess {
+		switch {
+		case b.client == nil:
+			// 网关内部拨号(httpproxy):无会话对端,CLOSE 交拨号方 sink
+			// 收敛在途请求;不向任何人再转发。
+			if b.sink != nil {
+				b.sink(f)
+			}
+		case b.client == sess:
 			if ps, isSess := b.provider.Ref.(*Session); !isSess || ps != sess {
 				b.provider.Send(f)
 			}
-		} else {
+		default:
 			b.client.Enqueue(f)
 		}
 		srv.streams.unbind(*p.StreamID)
@@ -688,7 +754,8 @@ func (srv *Server) handleStreamClose(sess *Session, f *frame.Frame) {
 // Session.Close 在 registry.Remove 之前调用,故此处**不持 registry 锁**)。
 //  1. 解绑该会话参与的全部流并通知对端 CLOSE(UnbindSession);
 //  2. 注销该会话登记过的服务条目(防节点离线后条目泄漏;§6.1 断线条目保留
-//     与 session 拆除语义不同——本路径是会话彻底结束)。
+//     与 session 拆除语义不同——本路径是会话彻底结束);
+//  3. 把该会话登记过的节点在 nodes 表置 offline(tunnel_status='down')。
 //
 // 只短暂持 streamRouter.mu / services.mu,二者互不嵌套。
 func (srv *Server) cleanupSession(sess *Session) {
@@ -699,11 +766,14 @@ func (srv *Server) cleanupSession(sess *Session) {
 	// 再解绑其绑定流(顺带释放并发槽并把槽授予其余存活会话的队首)。
 	srv.streams.dropQueuedForSession(sess)
 	srv.streams.UnbindSession(sess)
-	for _, nodeID := range srv.streams.takeRegistered(sess) {
+	nodes := srv.streams.takeRegistered(sess)
+	for _, nodeID := range nodes {
 		if srv.services != nil {
 			srv.services.Unregister(nodeID)
 		}
 	}
+	// nodes 表消费:节点会话结束 → 置离线(挂载发现据此显示 online=false)。
+	srv.markNodesOffline(nodes)
 }
 
 // handleData DATA 哑管道转发(载荷=裸字节,严禁解析;归属见包注)。
@@ -736,9 +806,33 @@ func (srv *Server) handleData(sess *Session, f *frame.Frame) {
 			return
 		}
 	}
-	if b.client == sess {
+	switch {
+	case b.client == sess:
 		b.provider.Send(out) // 发起端→提供方
-	} else {
+	case b.client != nil:
 		b.client.Enqueue(out) // 提供方→发起端
+	case b.sink != nil:
+		b.sink(out) // 网关内部拨号(httpproxy):提供方→拨号方 net.Conn
 	}
+}
+
+// routeProviderAck 把提供方会话回的 ACK/ERR 交给「网关内部拨号」的开流等待者。
+// 内部拨号(HTTP 七层代理,见 httpproxy.go)以 client==nil 登记绑定,STREAM_OPEN
+// 的应答因此没有客户端会话可投;这里按 (提供方会话, prid) 命中绑定并把帧投进
+// 该拨号的 openAck,由 DialStream 判定成功/失败(节点 unknown service、本地拨号
+// 失败、桥位满都会走 ERR)。非内部拨号的应答(v1 无回投递路径)返回 false,
+// 交回 dispatch 的「未知帧容忍」处理(记数不断连)。
+func (srv *Server) routeProviderAck(sess *Session, f *frame.Frame) bool {
+	if srv.streams == nil {
+		return false
+	}
+	b, ok := srv.streams.lookupByProvRID(sess, f.RID)
+	if !ok || b.client != nil || b.openAck == nil {
+		return false
+	}
+	select {
+	case b.openAck <- f:
+	default: // 已有应答/等待者已放弃:丢弃,不阻塞会话读循环
+	}
+	return true
 }

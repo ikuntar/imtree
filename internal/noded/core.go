@@ -14,6 +14,8 @@ import (
 	"log/slog"
 	"net"
 	"time"
+
+	"imtree/internal/frame"
 )
 
 // 默认参数(可被字段覆盖的部分见 NodeCore)。
@@ -38,7 +40,11 @@ type NodeCore struct {
 	SvcProto map[string]string
 	LANAddr  string            // 节点局域网地址 IP:port(兼容保留;svcReg 已改按 SVCLan 服务粒度通告,本字段不再进 Node.lan)
 	SVCLan   map[string]string // 直传 opt-in(§6.2):service_id → 局域网可达地址(缺失/空 = 该服务永远 relay)
-	Logger   *slog.Logger      // nil = slog.Default()
+	// SvcShares 可选:节点共享目录声明,原样进 SVC_REG.shares(云端落 shares 表
+	// 并用于挂载发现/ACL=会话)。缺省 nil → 帧里不带该字段 → 云端不落行。
+	// 节点侧配置树尚未裁决共享目录字段,故由装配处(或测试)直接填入。
+	SvcShares []frame.SvcShare
+	Logger    *slog.Logger // nil = slog.Default()
 
 	// UDP 服务转发(Q6)调参;0 = 内置默认(30s 空闲回收 / 64 发送队列)。
 	// 仅供配置与测试注入,不参与协议。

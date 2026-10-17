@@ -10,7 +10,7 @@
 | TV-02 | since_seq 补拉恰好(101-110 分批,has_more 先真后假) | conformance_test.go TestTV02_补拉恰好 | ✅ |
 | TV-03 | seq 空洞检出不跳洞(游标停洞前) | conformance_test.go TestTV03_空洞不跳 | ✅ |
 | TV-04 | 并发 seq 唯一(双用户各 50 条,无重无洞连缤) | conformance_test.go TestTV04_并发seq唯一 | ✅ |
-| TV-05 | 流复用交错(8 流并发 DATA 不串流) | 待 yamux 数据流升级(单活跃流过渡态申报) | ⏳ |
+| TV-05 | 流复用交错(8 流交错 DATA 不串流;并发闸 ACK 错峰) | internal/api stream_multi_test.go + J5 真链 8 流 | ✅ |
 | TV-06 | L1 过期拒(不消耗状态) | internal/auth auth_test.go TestL1ExpiredNoConsume | ✅ |
 | TV-07 | L2 refresh 重用→全会话吊销 | internal/auth auth_test.go TestRefreshReuseRevokesAll | ✅ |
 | TV-08 | 墓碑不破补拉(5 条连缤,墓碑形态,max_seq 不变,幂等读) | conformance_test.go TestTV08_墓碑不破补拉 | ✅ |

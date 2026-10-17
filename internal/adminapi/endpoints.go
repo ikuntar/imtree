@@ -1,9 +1,10 @@
-// endpoints.go:四个业务端点的处理器。
+// endpoints.go:四个业务端点的处理器(审计查询见 audit.go)。
 //
 //	POST   /v1/auth/l1           {user_id, ttl_secs} → {code, expires_at}
 //	POST   /v1/admin/users       {name, password, role} → {user_id}
 //	POST   /v1/admin/invites     {note} → {code, id}
 //	DELETE /v1/admin/invites/{id} → {id, status:"revoked"}
+//	GET    /v1/admin/audit       ?since_ts&limit&action → {entries, chain_ok}
 package adminapi
 
 import (

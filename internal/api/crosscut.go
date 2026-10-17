@@ -60,3 +60,17 @@ func auditActor(p *frame.AuthPayload) string {
 	}
 	return p.Username
 }
+
+// auditEvent 落一条业务审计(node_register / stream_open 等,Q9:who/what/when)。
+// actor 为空时归 "anonymous";审计失败只记日志不断会话/不失败业务(观测面)。
+func (srv *Server) auditEvent(actor, action, target, detail string, security bool) {
+	if srv.auditor == nil {
+		return
+	}
+	if actor == "" {
+		actor = "anonymous"
+	}
+	if err := srv.auditor.LogDetail(actor, action, target, detail, security); err != nil {
+		log.Printf("api: 审计写入失败(%s/%s): %v", action, target, err)
+	}
+}

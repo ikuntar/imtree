@@ -111,10 +111,11 @@ type Session struct {
 	conn Conn
 
 	// 鉴权前 id 为空串;AUTH 成功后固化(一连接一次鉴权,§3.4)。
-	mu       sync.RWMutex
-	userID   string
-	deviceID string
-	authed   bool
+	mu           sync.RWMutex
+	userID       string
+	deviceID     string
+	devicePubkey string // 设备公钥(cnf;可选,来源 AuthResult.DevicePubkey)
+	authed       bool
 
 	// 向前兼容计数(§版本化:未知帧型忽略并计数,不断连不回 ERR)。
 	unknownFrames int
@@ -138,9 +139,18 @@ func newSession(srv *Server, conn Conn) *Session {
 	return &Session{srv: srv, conn: conn, wake: make(chan struct{}, 1), closed: make(chan struct{})}
 }
 
-// UserID / DeviceID / IsAuthenticated 只读快照(供测试与注册表)。
+// UserID / DeviceID / DevicePubkey / IsAuthenticated 只读快照(供测试与注册表)。
 func (s *Session) UserID() string   { s.mu.RLock(); defer s.mu.RUnlock(); return s.userID }
 func (s *Session) DeviceID() string { s.mu.RLock(); defer s.mu.RUnlock(); return s.deviceID }
+
+// DevicePubkey 会话设备公钥(cnf;§6)。来源=Authenticator 的 AuthResult.DevicePubkey
+// (L1 首用绑定公钥/指纹);鉴权实现未提供时为空——空值不匹配任何 cnf 绑定。
+func (s *Session) DevicePubkey() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.devicePubkey
+}
+
 func (s *Session) IsAuthenticated() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -150,9 +160,9 @@ func (s *Session) IsAuthenticated() bool {
 // UnknownFrameCount 被忽略的未知帧型计数(观测/测试断言)。
 func (s *Session) UnknownFrameCount() int { s.mu.RLock(); defer s.mu.RUnlock(); return s.unknownFrames }
 
-func (s *Session) markAuthed(userID, deviceID string) {
+func (s *Session) markAuthed(userID, deviceID, devicePubkey string) {
 	s.mu.Lock()
-	s.userID, s.deviceID, s.authed = userID, deviceID, true
+	s.userID, s.deviceID, s.devicePubkey, s.authed = userID, deviceID, devicePubkey, true
 	s.mu.Unlock()
 	s.noteInbound()    // 鉴权帧即入站活动
 	s.startHeartbeat() // 服务端主动心跳(鉴权成功才起,见 heartbeat.go)

@@ -78,7 +78,7 @@ func (n *NodeCore) svcReg(ctrl net.Conn, rid *ridRef) error {
 	nodeID := n.NodeID
 	ridNow := rid.rid()
 	if err := frame.WriteFrame(ctrl, frame.MustJSONFrame(frame.TypeSvcReg, ridNow,
-		frame.SvcRegPayload{NodeID: &nodeID, Services: entries})); err != nil {
+		frame.SvcRegPayload{NodeID: &nodeID, Services: entries, Shares: n.SvcShares})); err != nil {
 		return fmt.Errorf("noded: 发 SVC_REG: %w", err)
 	}
 	f, err := frame.ReadFrame(ctrl)

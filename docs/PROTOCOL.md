@@ -306,6 +306,9 @@ initiate ──▶ uploading ──(complete+sha256 校验通过)──▶ ready
 | ERR_MSG_TOO_LARGE | 413 | body>4000 rune 或整条>64KB | 提示截断或改走文件;**禁止拆分发送**(Q12:超长拒收不拆分) |
 | ERR_CONV_NOT_FOUND | 404 | conv_id 不存在或已删除 | 刷新会话列表 |
 | ERR_NOT_MEMBER | 403 | 非会话成员操作 | 刷新会话列表 |
+| **ERR_MSG_NOT_FOUND** | 404 | 编辑/撤回目标 seq 不存在(§4.3) | 刷新消息;不重试 |
+| **ERR_STREAM_TIMEOUT** | 408 | 流/会话心跳失联(§2.3),随 CLOSE 下发 | 重连补拉;流级重开 |
+| **ERR_BAD_REQUEST** | 400 | HTTP 数据面请求体/参数非法(未列码通则的 HTTP 形态) | 修请求;不重试 |
 | ERR_SEQ_GAP | 500 | 补拉两次仍有 seq 空洞(服务端状态异常) | 保留游标不跳过,上报;可整会话重同步 |
 | ERR_RATE_LIMITED | 429 | 分项限速命中(登录/发消息/上传/连接;agent 按 agent_id 计) | 按 `after_ms` 退避重试(retryable) |
 | ERR_QUEUE_FULL | 429 | 每用户 in-flight bulk >3 且队列(≤20)已满 | 展示队列位置;预估排队>10min 引导改走云盘(retryable) |
@@ -324,7 +327,7 @@ initiate ──▶ uploading ──(complete+sha256 校验通过)──▶ ready
 
 未列码:客户端必须按 retryable=false 处理并透传 message(向前兼容:未知 ERR_* 不 crash)。
 
-retryable=true(默认)码清单:`ERR_RATE_LIMITED`、`ERR_QUEUE_FULL`、`ERR_NODE_OFFLINE`、`ERR_HASH_MISMATCH`、`ERR_FILE_NOT_READY`(仅一次)、`ERR_INTERNAL`(≤3 次);其余一律 false。断连清单:`ERR_BAD_FRAME`、`ERR_FRAME_TOO_LARGE`、`ERR_VERSION_MISMATCH`、`ERR_QUEUE_FULL`(发送队列超限收尾)、`ERR_STREAM_TIMEOUT`(随 CLOSE 后拆连接)、`ERR_SESSION_SUPERSEDED`(旧会话)。
+retryable=true(默认)码清单:`ERR_RATE_LIMITED`、`ERR_QUEUE_FULL`、`ERR_NODE_OFFLINE`、`ERR_HASH_MISMATCH`、`ERR_FILE_NOT_READY`(仅一次)、`ERR_INTERNAL`(≤3 次);其余一律 false。断连清单:`ERR_BAD_FRAME`、`ERR_FRAME_TOO_LARGE`、`ERR_VERSION_MISMATCH`、`ERR_QUEUE_FULL`(发送队列超限收尾)、`ERR_STREAM_TIMEOUT`(随 CLOSE 后拆连接)、`ERR_SESSION_SUPERSEDED`(旧会话)。**分层口径(勘误 2026-10-17)**:`ERR_HASH_MISMATCH`/`ERR_FILE_NOT_READY`/文件类码属 HTTP 数据面,retryable 由 HTTP 信封字段给定;帧层 `retryableFor` 仅覆盖帧层码(RATE_LIMITED/QUEUE_FULL/NODE_OFFLINE/INTERNAL),两层不互相约束。
 
 ## 8. 测试向量(协议一致性;实现期 CI 必跑,全过为验收标准 #1)
 
@@ -351,7 +354,7 @@ retryable=true(默认)码清单:`ERR_RATE_LIMITED`、`ERR_QUEUE_FULL`、`ERR_NOD
 - 判定:ACK seq 排序去重后为连续区间且长度 100;messages 表 count==100。
 
 ### TV-05 流复用交错
-- 输入:一条控制连接上并发 8 条 STREAM_OPEN(stream_id=S1..S8,service 各自回显);随后在 8 条数据流上以 1KB 块随机交错发 DATA,内容按流打标签 `S<n>:<seq>`。
+- 输入:一条控制连接上**交错**开 8 条 STREAM_OPEN(stream_id=S1..S8,service 各自回显;并发闸「in-flight ≤3+队列」生效时 ACK 错峰到达,客户端逐条放行——语义=8 流**交错**无串流,非「8 流同时在飞」,与 PARAMS 并发闸口径一致);随后在 8 条数据流上以 1KB 块随机交错发 DATA,内容按流打标签 `S<n>:<seq>`。
 - 期望:各流回显字节序完好、标签无串流;CLOSE(S3) 不影响 S1/S2/S4-S8 继续收发。
 - 判定:每流校验自身序列连续完整;其余 7 流零扰动(单流事件计数不变)。
 

@@ -362,10 +362,21 @@ type SvcEntry struct {
 	Desc          string         `json:"desc,omitempty"` // 人类描述,永不参与鉴权
 }
 
+// SvcShare SVC_REG 可选共享目录声明(只增字段,不改既有语义)。
+// 落库为 shares 行(mode='dir'):node_id=所属节点, bind_conv 非空=ACL 绑定该会话
+// (仅该会话成员可挂载/连接);缺省(空数组/字段缺省)=节点未声明共享,不落行。
+type SvcShare struct {
+	Name     string `json:"name"`                // 挂载发现展示名(必填)
+	Path     string `json:"path,omitempty"`      // 节点上宿主路径
+	BindConv string `json:"bind_conv,omitempty"` // 绑定的会话 id(空=未挂载)
+}
+
 // SvcRegPayload node→S 全量覆盖式注册(§6.1;幂等)。
 type SvcRegPayload struct {
 	NodeID   *string    `json:"node_id"` // *
 	Services []SvcEntry `json:"services"`
+	// Shares 可选(只增字段):节点声明的共享目录;缺省=不落 shares 行。
+	Shares []SvcShare `json:"shares,omitempty"`
 }
 
 // Validate 必填校验。

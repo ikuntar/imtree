@@ -180,6 +180,13 @@ func (srv *Server) dispatch(sess *Session, f *frame.Frame) {
 		// v1 会话帧形态的 DATA 以「载荷前不含任何网关可解释结构」处理:
 		// 归属由 handleStreamOpen 记入 sess.curDataKey(见 stream.go 申报)。
 		srv.handleData(sess, f)
+	case frame.TypeAck, frame.TypeErr:
+		// 提供方会话回的 ACK/ERR:命中「网关内部拨号」(HTTP 七层代理)的开流
+		// 等待者则交给拨号方(见 stream.go routeProviderAck / httpproxy.go);
+		// 其余(客户端发起流的应答等,v1 无回投递路径)沿用未知帧容忍语义。
+		if !srv.routeProviderAck(sess, f) {
+			sess.countUnknown()
+		}
 	default:
 		sess.countUnknown()
 	}
@@ -257,7 +264,7 @@ func (srv *Server) handleAuth(sess *Session, f *frame.Frame) {
 	}
 	srv.auditLogin(auditActor(&p), ActionLoginOk)
 
-	sess.markAuthed(res.UserID, *p.DeviceID)
+	sess.markAuthed(res.UserID, *p.DeviceID, res.DevicePubkey)
 	srv.registry.Add(sess)
 	if old := srv.registry.attachDevice(*p.DeviceID, sess); old != nil {
 		// 顶号:旧连接收 ERR_SESSION_SUPERSEDED 后被服务端关闭(§3.4;

@@ -62,6 +62,7 @@ type Handler struct {
 	kicker  SessionKicker
 	ownerOf ServiceOwnerLookup // 资源属主查询(grants 校验;见 options.go)
 	grants  GrantsStore        // 授权持久面(nil=回退 h.users 断言)
+	shares  SharesStore        // 共享目录数据面(nil=回退 h.users 断言;见 options.go)
 }
 
 // NewHandler 装配;cred 为 *auth.Service(或其方法子集实现),users 为 *store.DB;

@@ -71,6 +71,13 @@ func Open(ctx context.Context, cfg *config.Config) (*DB, error) {
 		_ = r.Close()
 		return nil, err
 	}
+	// 幂等窗迁移(Q12)必须对新库与存量库都执行:initSchema 对已有库(user_version>0)
+	// 早退,而旧库仍带永久 UNIQUE 索引,窗口外同 cmid 的插入会被误拒。
+	if err := migrateIdempotencyWindow(w); err != nil {
+		_ = w.Close()
+		_ = r.Close()
+		return nil, err
+	}
 
 	d := &DB{writer: w, reader: r,
 		tasks: make(chan *task, 256),
@@ -176,6 +183,33 @@ func initSchema(w *sql.DB, cfg *config.Config) error {
 	}
 	if jm != "wal" {
 		return fmt.Errorf("store: journal_mode 期望 wal,实际 %s(Q8)", jm)
+	}
+	return nil
+}
+
+// migrateIdempotencyWindow 把 messages 的 client_msg_id **永久唯一索引**放宽为
+// 普通索引。
+//
+// 背景(Q12 拍板):幂等判定是「30 天窗口」——窗口内同 (conv_id,client_msg_id)
+// 视为同一消息(回原 seq + duplicate),窗口外同 cmid 视为新消息(取新 seq)。
+// db/schema.sql 的 ux_messages_client_msg 是永久 UNIQUE,窗口外的正常插入会被
+// 约束误拒,故启动时统一放宽(存量库同样执行:initSchema 对已有库早退,旧索引
+// 仍在)。去重职责移交给 InsertMessage/AttachFilesToMessage 在单写事务内
+// 「先查窗内同 cmid 再插」——Q8 单 writer 串行化即无竞态。
+//
+// 只放宽「判定」,不动数据:幂等窗 ≠ 消息删除,messages 行永久保留
+// (撤回/编辑仍走原地墓碑,不物理删行)。
+//
+// 幂等:两条语句均可重复执行(IF EXISTS / IF NOT EXISTS),每次启动安全。
+func migrateIdempotencyWindow(w *sql.DB) error {
+	stmts := []string{
+		`DROP INDEX IF EXISTS ux_messages_client_msg`,
+		`CREATE INDEX IF NOT EXISTS ix_messages_client_msg ON messages(conv_id, client_msg_id)`,
+	}
+	for _, s := range stmts {
+		if _, err := w.Exec(s); err != nil {
+			return fmt.Errorf("store: 迁移 client_msg_id 幂等窗索引: %w", err)
+		}
 	}
 	return nil
 }

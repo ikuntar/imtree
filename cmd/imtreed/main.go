@@ -293,7 +293,19 @@ func run() error {
 		}
 	}()
 
-	// ---- 4. HTTP/WS/TCP 监听 ----
+	// ---- 4. HTTP/WS/TCP 监听(含 §5.2 网页七层代理挂载)----
+	// §5.2 网页 HTTP 七层代理:/proxy/<service_id>/<path> → 服务流(DATA 通道)
+	// → 隧道后的服务。鉴权=Bearer L2(VerifyAccess,失败 fail-closed 401);
+	// 连接授权与 STREAM_OPEN 共用 canConnect(owner/grant/成员),拒绝与不存在
+	// 同码同体 404;响应流式透传,每请求一条流(不池化)。
+	httpProxy := api.NewHTTPProxy(apiSrv)
+	httpProxy.SetTokenVerifier(func(tok string) (string, error) {
+		cl, err := authSvc.VerifyAccess(context.Background(), tok)
+		if err != nil {
+			return "", err
+		}
+		return cl.Sub, nil // 已是 "user:<id>" principal(与 services.Entry.Owner 同形态)
+	})
 	tlsCfg, err := serverTLS(ca)
 	if err != nil {
 		return err
@@ -303,8 +315,9 @@ func run() error {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-	filesH.Register(mux)                   // 云盘数据面(/files,PROTOCOL §5)
-	wsSrv := transport.NewWSServer(apiSrv) // WS 帧通道(/ws,PROTOCOL §2.1)
+	filesH.Register(mux)                       // 云盘数据面(/files,PROTOCOL §5)
+	mux.Handle("/proxy/", httpProxy.Handler()) // §5.2 网页 HTTP 七层代理
+	wsSrv := transport.NewWSServer(apiSrv)     // WS 帧通道(/ws,PROTOCOL §2.1)
 	wsSrv.SetLimiter(lim)
 	wsSrv.SetConnLimits(cfg.MaxConns, cfg.PerIPConns) // 并发连接上限(config 拍板)
 	mux.Handle("/ws", wsSrv.Handler())
@@ -319,6 +332,7 @@ func run() error {
 			return ent.Owner, true
 		}),
 		adminapi.WithGrants(db),
+		adminapi.WithAudit(auditor), // Q9:管理面操作落审计 + GET /v1/admin/audit 查询面
 	))
 
 	srv := &http.Server{

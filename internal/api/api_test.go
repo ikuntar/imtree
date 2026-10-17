@@ -4,8 +4,10 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -133,7 +135,8 @@ func (a *stubAuth) Authenticate(method string, p *frame.AuthPayload) (*Authentic
 	ok := &frame.AuthOKPayload{}
 	return &AuthenticateResult{
 		AuthResult: AuthResult{UserID: "u1", SessionID: "sess-" + *p.DeviceID,
-			ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)},
+			ExpiresAt:    time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			DevicePubkey: "devpub-" + *p.DeviceID}, // 桩:cnf 绑定测试用确定性设备公钥
 		OK: ok,
 	}, nil
 }
@@ -147,15 +150,22 @@ type stubStore struct {
 
 	// 编辑/已读水位桩(§4.3/§2.3 新接口):edits 按 seq 预置目标消息,
 	// readSeq 记 last_read_seq(key=convID+"/"+userID)。
-	edits   map[uint64]*editRec
-	readSeq map[string]uint64
-	grants  map[string]bool // 授权桩:principal|resource|perm → 放行
+	edits    map[uint64]*editRec
+	readSeq  map[string]uint64
+	grants   map[string]bool   // 授权桩:principal|resource|perm → 放行(不限设备)
+	grantCnf map[string]string // cnf 绑定桩:同键 → 绑定设备公钥(仅该设备放行)
 
 	// 群成员管理/附件桩(缺口补齐):types=conv 类型(p2p|grp),roles=角色
 	// (key=convID+"/"+userID),files=附件与状态(file_id→{owner,status})。
 	types map[string]string
 	roles map[string]string
 	files map[string]*stubFile
+
+	// nodes/shares 桩(挂载发现与 ACL=会话):nodes=节点 id→状态(up|down);
+	// shares=服务键(nodeID+"/"+服务名或短名)→ 共享行。
+	nodes      map[string]string
+	shares     map[string]ShareInfo
+	nodeShares map[string][]ShareDecl
 }
 
 // stubFile 文件桩(附件挂接:属主 + 状态)。
@@ -175,9 +185,62 @@ func newStubStore() *stubStore {
 	return &stubStore{members: map[string][]string{"c1": {"u1", "u2"}},
 		seq: map[string]uint64{}, byCmid: map[string]uint64{},
 		edits: map[uint64]*editRec{}, readSeq: map[string]uint64{},
-		grants: map[string]bool{},
-		types:  map[string]string{}, roles: map[string]string{},
-		files: map[string]*stubFile{}}
+		grants: map[string]bool{}, grantCnf: map[string]string{},
+		types: map[string]string{}, roles: map[string]string{},
+		files: map[string]*stubFile{},
+		nodes: map[string]string{}, shares: map[string]ShareInfo{},
+		nodeShares: map[string][]ShareDecl{}}
+}
+
+// ------------------------------------------------- nodes/shares 桩
+
+// UpsertNode 节点注册桩(nodes 表消费)。
+func (s *stubStore) UpsertNode(_ context.Context, id, name, addr string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nodes[id] = "up"
+	return nil
+}
+
+// UpsertNodeShares 共享目录批量落桩。
+func (s *stubStore) UpsertNodeShares(_ context.Context, nodeID string, shares []ShareDecl) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nodeShares[nodeID] = append([]ShareDecl(nil), shares...)
+	return nil
+}
+
+// SetNodeOffline 会话拆除置离线桩。
+func (s *stubStore) SetNodeOffline(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nodes[id] = "down"
+	return nil
+}
+
+// ShareByService 服务→共享行桩:候选 = 服务 id / 服务 name / 去前缀短名,
+// 键形如 "<nodeID>/<候选>"(与生产 store.ShareByService 的匹配规则同构)。
+func (s *stubStore) ShareByService(_ context.Context, nodeID, serviceID, serviceName string) (ShareInfo, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range shareCandidates(serviceID, serviceName) {
+		if c == "" {
+			continue
+		}
+		if sh, ok := s.shares[nodeID+"/"+c]; ok {
+			return sh, true, nil
+		}
+	}
+	return ShareInfo{}, false, nil
+}
+
+// shareCandidates 测试侧候选生成(与 store.shareMatchCandidates 同规则)。
+func shareCandidates(serviceID, serviceName string) []string {
+	short := ""
+	if i := strings.IndexByte(serviceID, ':'); i > 0 && i+1 < len(serviceID) {
+		short = serviceID[i+1:]
+	}
+	return []string{serviceID, serviceName, short}
 }
 
 func (s *stubStore) InsertMessage(convID, senderID, clientMsgID, kind, body, attachments, head string, createdAt int64) (uint64, bool, error) {
@@ -230,11 +293,16 @@ func (s *stubStore) LastReadSeq(convID, userID string) (uint64, error) {
 	return s.readSeq[convID+"/"+userID], nil
 }
 
-// CheckGrant 授权桩:grants map 预置(user+resource+perm)→放行。
-func (s *stubStore) CheckGrant(principal, resource, perm string, now int64) (bool, error) {
+// CheckGrant 授权桩:grants map 预置(user+resource+perm)→任何设备放行;
+// grantCnf 同键→仅绑定设备放行(cnf 空=不绑定;devicePubkey 空不匹配,与生产同语义)。
+func (s *stubStore) CheckGrant(principal, resource, perm, devicePubkey string, now int64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.grants[principal+"|"+resource+"|"+perm], nil
+	k := principal + "|" + resource + "|" + perm
+	if cnf, ok := s.grantCnf[k]; ok {
+		return cnf != "" && devicePubkey != "" && cnf == devicePubkey, nil
+	}
+	return s.grants[k], nil
 }
 
 func (s *stubStore) ConvExists(convID string) (bool, error) {
@@ -243,6 +311,8 @@ func (s *stubStore) ConvExists(convID string) (bool, error) {
 }
 
 func (s *stubStore) IsMember(convID, userID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, u := range s.members[convID] {
 		if u == userID {
 			return true, nil

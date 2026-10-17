@@ -59,6 +59,9 @@ type Client struct {
 	// 仅 DirectHint=lan 且 lan 非空入表。directMu 保护(serveMappings 各连接 goroutine 并发读写)。
 	directMu  sync.Mutex
 	directLAN map[string]string
+	// directFails 最近一次直传降级的原因(service_id → reason;ERR_DIRECT_FAILED
+	// 可观测面:运维/测试可查询回落原因,不改变连接行为)。
+	directFails map[string]string
 }
 
 // logger 返回配置日志器,nil 兜底 slog.Default。

@@ -26,6 +26,7 @@ import (
 type sess struct {
 	conn     net.Conn
 	deviceID string
+	userID   string // AUTH_OK 回填(§2.3;直传降级日志的 user 维度)
 
 	wmu sync.Mutex
 	rid uint32
@@ -162,6 +163,9 @@ func (c *Client) auth(s *sess) error {
 	if ok.RefreshToken != "" {
 		c.refresh = ok.RefreshToken // 保续期凭证(§3.1)
 	}
+	if ok.UserID != "" {
+		s.userID = ok.UserID // 直传降级日志的 user 维度(§2.3 AUTH_OK.user_id)
+	}
 	fmt.Fprintf(c.out(), "登录成功 user=%s 到期=%s\n", ok.UserID, ok.ExpiresAt)
 	return nil
 }
@@ -231,12 +235,42 @@ func (c *Client) directLANGet(svcID string) (string, bool) {
 	return addr, ok
 }
 
-// directLANFail 直传失败降级:本会话内该服务摘出候选表,后续连接一律走 relay
-// (§6.2 失败即走云端;云端转发永久可用)。
-func (c *Client) directLANFail(svcID string) {
+// directLANFail 直传失败降级:本会话内该服务摘出候选表并记录原因,后续连接一律走
+// relay(§6.2 失败即走云端;云端转发永久可用)。
+func (c *Client) directLANFail(svcID, reason string) {
 	c.directMu.Lock()
 	delete(c.directLAN, svcID)
+	if c.directFails == nil {
+		c.directFails = map[string]string{}
+	}
+	c.directFails[svcID] = reason
 	c.directMu.Unlock()
+}
+
+// DirectFailure 查询某服务最近一次直传降级原因(可观测面;无记录返回 false)。
+// 不改变连接行为,供运维/测试断言 ERR_DIRECT_FAILED 路径确实被走过。
+func (c *Client) DirectFailure(svcID string) (string, bool) {
+	c.directMu.Lock()
+	defer c.directMu.Unlock()
+	r, ok := c.directFails[svcID]
+	return r, ok
+}
+
+// directFallback 直传降级统一出口(§7 ERR_DIRECT_FAILED=502):
+//
+//	① 结构化 warn 日志(service/user/code/reason——云中转接已接管,连接不中断);
+//	② 提示回给本地调用方:映射口是裸 TCP,无法加 HTTP 头/JSON 字段,最小侵入=
+//	   带码的人读输出行(调用方可展示/grep),与日志同码;
+//	③ 本会话摘出候选表并记下原因(后续该服务直连 relay,不再重复探测)。
+func (c *Client) directFallback(svcID, userID string, cause error) {
+	reason := "unknown"
+	if cause != nil {
+		reason = cause.Error()
+	}
+	c.directLANFail(svcID, reason)
+	c.logger().Warn("clid: 直传失败,已自动降级云端中继",
+		"code", frame.ErrDirectFailed, "service", svcID, "user", userID, "reason", reason)
+	fmt.Fprintf(c.out(), "回落 relay %s (%s): %s\n", svcID, frame.ErrDirectFailed, reason)
 }
 
 // tryDirect 直传探测 + 本地↔lan 双向对拷(io 双向 Copy)。used=false:探测未建立
@@ -377,12 +411,12 @@ func (c *Client) handleLocal(ctx context.Context, s *sess, p *pending,
 			if derr == nil {
 				return // 直传对拷正常收尾
 			}
-			fmt.Fprintf(c.out(), "回落 relay %s %v\n", svcID, derr)
-			c.directLANFail(svcID)
+			// 对拷中错:ERR_DIRECT_FAILED 可观测(告警日志+本地提示)+ 摘候选表。
+			c.directFallback(svcID, s.userID, derr)
 			return
 		}
-		fmt.Fprintf(c.out(), "回落 relay %s %v\n", svcID, derr)
-		c.directLANFail(svcID)
+		// 探测未建立:同上,立即降级 relay,同连接续走云端流(永久兜底)。
+		c.directFallback(svcID, s.userID, derr)
 	}
 	defer local.Close()
 

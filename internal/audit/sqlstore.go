@@ -15,6 +15,9 @@ type sqlStore struct{ db *sql.DB }
 // 独立句柄;审计写入建议经 store 单写队列串行化,待主会话接线时裁决)。
 func NewSQLStore(db *sql.DB) Store { return &sqlStore{db: db} }
 
+// 编译期断言:SQL 后端同时满足写入链(Store)与查询面(Querier)。
+var _ Querier = (*sqlStore)(nil)
+
 func (s *sqlStore) Append(ctx context.Context, r Row) error {
 	var prev any
 	if r.PrevHash != "" {
@@ -78,6 +81,51 @@ func (s *sqlStore) Chain(ctx context.Context) ([]ChainRow, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// queryEntriesQuery 查询面 SQL(deleted=0 过滤:软删行是轮转后的墓碑,只参与链
+// 校验、不再出现在「发生过什么」的查询结果里;链完整性由 Chain 全量读校验)。
+const queryEntriesBase = `SELECT seq,ts,actor,action,COALESCE(target,''),is_security_event
+ FROM audit_log WHERE deleted=0 AND ts>=?`
+
+// QueryEntries 按 since_ts/action 过滤取审计行,新→旧(seq DESC)取前 limit 行。
+// action 走参数绑定(非拼串),注入面为零;索引 idx_audit_action / idx_audit_ts 支撑。
+func (s *sqlStore) QueryEntries(ctx context.Context, f QueryFilter) ([]Entry, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = DefaultQueryLimit
+	}
+	if limit > MaxQueryLimit {
+		limit = MaxQueryLimit
+	}
+	q := queryEntriesBase
+	args := []any{f.SinceTs}
+	if f.Action != "" {
+		q += ` AND action=?`
+		args = append(args, f.Action)
+	}
+	q += ` ORDER BY seq DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("audit/sql: 查询: %w", err)
+	}
+	defer rows.Close()
+	out := make([]Entry, 0, limit)
+	for rows.Next() {
+		var e Entry
+		var sec int
+		if err := rows.Scan(&e.Seq, &e.Ts, &e.Actor, &e.Action, &e.Target, &sec); err != nil {
+			return nil, fmt.Errorf("audit/sql: 查询扫描: %w", err)
+		}
+		e.IsSecurity = sec != 0
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("audit/sql: 查询迭代: %w", err)
+	}
+	return out, nil
 }
 
 // MarkDeleted 置软删位;安全事件直接应用层拒绝(schema 另有硬 CHECK)。

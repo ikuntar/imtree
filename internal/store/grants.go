@@ -2,11 +2,19 @@
 // 授权模型拍板1:服务属主永远可连自己的服务;非属主需显式授权(本文件)。
 // principal/资源格式与 DDL 注释一致(principal='user:<id>'/'agent:<id>',
 // resource='svc:<service_id>');判定侧接受裸 uid 并自动补 user: 前缀双候选。
+//
+// cnf 设备绑定(可选):grants.cnf_pubkey 为空=任何设备可用;非空=仅绑定设备
+// 可用(委托凭证 §6 的 cnf 语义在授权行的落地)。比对口径见 deviceKeyMatch:
+// 同时接受 base64url 裸 32B 公钥与 kid 指纹(sha256 hex)两种表示,便于授权侧
+// 填公钥、会话侧拿指纹时仍能匹配。
 package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"strings"
 )
@@ -20,6 +28,8 @@ type GrantRow struct {
 	Exp       int64  `json:"exp"`
 	JTI       string `json:"jti"`
 	Revoked   bool   `json:"revoked"`
+	// CnfPubkey 设备绑定公钥(空=未绑定任何设备,任何设备可用)。
+	CnfPubkey string `json:"cnf_pubkey,omitempty"`
 }
 
 // grantPerms grants.perm 白名单(与 DDL CHECK 一致)。
@@ -34,20 +44,96 @@ func principalCandidates(p string) (string, string) {
 	return p, norm
 }
 
-// InsertGrant 写授权(exp=过期 unix 秒;jti 撤销键;issuedBy 可空)。
+// ------------------------------------------------------------ cnf 设备密钥口径
+
+// NormalizeCnfPubkey 校验并归一设备公钥文本(授权签发入口用)。
+// 接受两种等价表示(§6 cnf):
+//   - base64url 裸 32B Ed25519 公钥(客户端临时公钥原样;带不带填充均可);
+//   - 64 位 hex(SHA-256(裸公钥)=auth.KidFingerprint 口径;大小写不限)。
+//
+// 返回规范形(公钥→无填充 base64url;指纹→小写 hex),其余形态一律报错
+// (不静默写入不可比对的垃圾值)。
+func NormalizeCnfPubkey(s string) (string, error) {
+	k := strings.TrimSpace(s)
+	if k == "" {
+		return "", nil // 空=不绑定设备
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(k)
+	if err != nil {
+		raw, err = base64.URLEncoding.DecodeString(k) // 容忍带 '=' 填充的写法
+	}
+	if err == nil && len(raw) == 32 {
+		return base64.RawURLEncoding.EncodeToString(raw), nil
+	}
+	if len(k) == 64 {
+		if _, err := hex.DecodeString(k); err == nil {
+			return strings.ToLower(k), nil
+		}
+	}
+	return "", errors.New("store: device_pubkey 须为 base64url 32B 公钥或 64 位 hex 指纹")
+}
+
+// deviceKeyFingerprint 把任意合法表示归一为 kid 指纹(sha256 hex);非法返回 ""。
+func deviceKeyFingerprint(s string) string {
+	k := strings.TrimSpace(s)
+	if k == "" {
+		return ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(k)
+	if err != nil {
+		raw, err = base64.URLEncoding.DecodeString(k)
+	}
+	if err == nil && len(raw) == 32 {
+		sum := sha256.Sum256(raw)
+		return hex.EncodeToString(sum[:])
+	}
+	if len(k) == 64 {
+		if _, err := hex.DecodeString(k); err == nil {
+			return strings.ToLower(k)
+		}
+	}
+	return ""
+}
+
+// deviceKeyMatch 判定授权绑定值 cnf 与会话设备公钥 device 是否同一设备。
+// 两侧都接受「裸公钥 / 指纹」,按指纹比对(等价表示可互通);任一侧无法解析即不匹配
+// (安全方向:宁拒不放)。
+func deviceKeyMatch(cnf, device string) bool {
+	fp := deviceKeyFingerprint(cnf)
+	if fp == "" {
+		return false
+	}
+	return fp == deviceKeyFingerprint(device)
+}
+
+// InsertGrant 写授权(exp=过期 unix 秒;jti 撤销键;issuedBy 可空;不绑定设备)。
 // perm 不在白名单直接拒(与 DDL CHECK 双保险)。
 func (d *DB) InsertGrant(ctx context.Context, id, principal, resource, perm, jti, issuedBy string, exp int64) error {
+	return d.InsertGrantBound(ctx, id, principal, resource, perm, jti, issuedBy, "", exp)
+}
+
+// InsertGrantBound 写授权并可选绑定设备公钥(cnfPubkey 空=不绑定,任何设备可用)。
+// 非空时先归一/校验(见 NormalizeCnfPubkey),不可比对的值不入库。
+func (d *DB) InsertGrantBound(ctx context.Context, id, principal, resource, perm, jti, issuedBy, cnfPubkey string, exp int64) error {
 	if !grantPerms[perm] {
 		return errors.New("store: grant perm 不在白名单: " + perm)
 	}
 	if principal == "" || resource == "" || id == "" {
 		return errors.New("store: grant 主键/主体/资源不能为空")
 	}
+	cnf, err := NormalizeCnfPubkey(cnfPubkey)
+	if err != nil {
+		return err
+	}
 	return d.InTx(ctx, func(tx *sql.Tx) error {
+		var bound any // 空=写 NULL(DDL 语义:NULL/空=未绑定)
+		if cnf != "" {
+			bound = cnf
+		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO grants
-			(id,principal,resource,perm,exp,jti,issued_by,issued_at,revoked)
-			VALUES (?,?,?,?,?,?,?,strftime('%s','now'),0)`,
-			id, principal, resource, perm, exp, jti, issuedBy)
+			(id,principal,resource,perm,exp,jti,issued_by,issued_at,revoked,cnf_pubkey)
+			VALUES (?,?,?,?,?,?,?,strftime('%s','now'),0,?)`,
+			id, principal, resource, perm, exp, jti, issuedBy, bound)
 		return err
 	})
 }
@@ -73,7 +159,8 @@ func (d *DB) RevokeGrant(ctx context.Context, id, issuedBy string) (bool, error)
 // ListGrantsByPrincipal 列某主体的授权(含已撤,供 UI 展示)。
 func (d *DB) ListGrantsByPrincipal(ctx context.Context, principal string) ([]GrantRow, error) {
 	p, norm := principalCandidates(principal)
-	rows, err := d.Query(ctx, `SELECT id,principal,resource,perm,exp,jti,revoked
+	rows, err := d.Query(ctx, `SELECT id,principal,resource,perm,exp,jti,revoked,
+		COALESCE(cnf_pubkey,'')
 		FROM grants WHERE principal IN (?,?) ORDER BY exp DESC`, p, norm)
 	if err != nil {
 		return nil, err
@@ -84,7 +171,8 @@ func (d *DB) ListGrantsByPrincipal(ctx context.Context, principal string) ([]Gra
 
 // ListGrantsByResource 列某资源上的授权(属主管理面)。
 func (d *DB) ListGrantsByResource(ctx context.Context, resource string) ([]GrantRow, error) {
-	rows, err := d.Query(ctx, `SELECT id,principal,resource,perm,exp,jti,revoked
+	rows, err := d.Query(ctx, `SELECT id,principal,resource,perm,exp,jti,revoked,
+		COALESCE(cnf_pubkey,'')
 		FROM grants WHERE resource=? ORDER BY exp DESC`, resource)
 	if err != nil {
 		return nil, err
@@ -98,7 +186,8 @@ func scanGrantRows(rows *sql.Rows) ([]GrantRow, error) {
 	for rows.Next() {
 		var g GrantRow
 		var rev int
-		if err := rows.Scan(&g.ID, &g.Principal, &g.Resource, &g.Perm, &g.Exp, &g.JTI, &rev); err != nil {
+		if err := rows.Scan(&g.ID, &g.Principal, &g.Resource, &g.Perm, &g.Exp, &g.JTI, &rev,
+			&g.CnfPubkey); err != nil {
 			return nil, err
 		}
 		g.Revoked = rev != 0
@@ -107,19 +196,35 @@ func scanGrantRows(rows *sql.Rows) ([]GrantRow, error) {
 	return out, rows.Err()
 }
 
-// CheckGrant 判定:未撤销且未过期的授权存在即 true(principal 裸/前缀双候选)。
-func (d *DB) CheckGrant(ctx context.Context, principal, resource, perm string, now int64) (bool, error) {
+// CheckGrant 判定:存在一条「未撤销且未过期」且**设备相符**的授权即 true
+// (principal 裸/前缀双候选)。设备语义(拍板):
+//   - cnf_pubkey 为空 → 任何设备可用(旧行为,向后兼容);
+//   - cnf_pubkey 非空 → 仅绑定设备可用:devicePubkey 须与绑定值同一公钥
+//     (裸公钥/指纹两种表示互通,见 deviceKeyMatch);devicePubkey 为空
+//     (会话设备公钥未接通)一律不匹配 → 拒(安全方向)。
+//
+// 同一 (principal,resource,perm) 可有多行(如一条不绑定 + 一条绑定),逐行判定,
+// 任一行放行即 true。
+func (d *DB) CheckGrant(ctx context.Context, principal, resource, perm, devicePubkey string, now int64) (bool, error) {
 	p, norm := principalCandidates(principal)
-	var one int
-	err := d.QueryRow(ctx, `SELECT 1 FROM grants
-		WHERE principal IN (?,?) AND resource=? AND perm=? AND revoked=0 AND exp>?
-		LIMIT 1`, p, norm, resource, perm, now).Scan(&one)
-	switch {
-	case err == nil:
-		return true, nil
-	case errors.Is(err, sql.ErrNoRows):
-		return false, nil
-	default:
+	rows, err := d.Query(ctx, `SELECT COALESCE(cnf_pubkey,'') FROM grants
+		WHERE principal IN (?,?) AND resource=? AND perm=? AND revoked=0 AND exp>?`,
+		p, norm, resource, perm, now)
+	if err != nil {
 		return false, err
 	}
+	defer rows.Close()
+	for rows.Next() {
+		var cnf string
+		if err := rows.Scan(&cnf); err != nil {
+			return false, err
+		}
+		if cnf == "" {
+			return true, nil // 未绑定设备:任何设备可用
+		}
+		if devicePubkey != "" && deviceKeyMatch(cnf, devicePubkey) {
+			return true, nil // 绑定设备命中
+		}
+	}
+	return false, rows.Err()
 }

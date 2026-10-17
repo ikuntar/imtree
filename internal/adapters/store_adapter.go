@@ -64,8 +64,9 @@ func principalOf(id string) string {
 }
 
 // InsertMessage 直通 store.DB.InsertMessage(seq 事务内递增 + client_msg_id
-// 幂等,§4.1/§4.2);seq int64→uint64、duplicate 原样透传。sender_id 剥前缀
-// 后进库(schema messages.sender_id FK→users.id 存裸 id)。
+// 幂等**限 30 天窗**,§4.1/§4.2/Q12:窗内同 cmid 回原 seq,窗外视为新消息);
+// seq int64→uint64、duplicate 原样透传。sender_id 剥前缀后进库
+// (schema messages.sender_id FK→users.id 存裸 id)。
 func (a *StoreAdapter) InsertMessage(convID, senderID, clientMsgID, kind, body,
 	attachments, head string, createdAt int64) (uint64, bool, error) {
 
@@ -111,8 +112,14 @@ func (a *StoreAdapter) LastReadSeq(convID, userID string) (uint64, error) {
 }
 
 // CheckGrant 显式授权判定(grants;store 层自带裸/前缀双候选,这里原样透传)。
-func (a *StoreAdapter) CheckGrant(principal, resource, perm string, now int64) (bool, error) {
-	return a.DB.CheckGrant(context.Background(), principal, resource, perm, now)
+// devicePubkey=会话设备公钥(base64url 32B 文本);grant 带 cnf 时仅绑定设备可用。
+func (a *StoreAdapter) CheckGrant(principal, resource, perm, devicePubkey string, now int64) (bool, error) {
+	return a.DB.CheckGrant(context.Background(), principal, resource, perm, devicePubkey, now)
+}
+
+// InsertGrantBound 写带可选 cnf 设备绑定的授权(devicePubkey 空=不绑定设备)。
+func (a *StoreAdapter) InsertGrantBound(ctx context.Context, id, principal, resource, perm, jti, issuedBy, cnfPubkey string, exp int64) error {
+	return a.DB.InsertGrantBound(ctx, id, principal, resource, perm, jti, issuedBy, cnfPubkey, exp)
 }
 
 // ConvExists conversations 表存在性判定(ERR_CONV_NOT_FOUND)。
@@ -302,4 +309,38 @@ func (a *StoreAdapter) AttachMessage(convID, senderID, clientMsgID, kind, body,
 		return 0, api.AttachOK, unwrapConv(err)
 	}
 	return uint64(seq), api.AttachResult(res), nil
+}
+
+// ------------------------------------------------- nodes/shares 两表消费面
+
+// UpsertNode 节点注册落库(api.handleSvcReg → nodes 表;幂等 upsert 语义)。
+func (a *StoreAdapter) UpsertNode(ctx context.Context, id, name, addr string) error {
+	return a.DB.UpsertNode(ctx, id, name, addr)
+}
+
+// SetNodeOffline 节点会话拆除 → nodes.tunnel_status='down'(幂等)。
+func (a *StoreAdapter) SetNodeOffline(ctx context.Context, id string) error {
+	return a.DB.SetNodeOffline(ctx, id)
+}
+
+// UpsertNodeShares 节点注册声明的共享目录批量 upsert(api.ShareDecl →
+// store.ShareSpec;两包类型有意分离,见 api/shares.go)。
+func (a *StoreAdapter) UpsertNodeShares(ctx context.Context, nodeID string, shares []api.ShareDecl) error {
+	specs := make([]store.ShareSpec, 0, len(shares))
+	for _, s := range shares {
+		specs = append(specs, store.ShareSpec{Name: s.Name, Path: s.Path, BindConv: s.BindConv})
+	}
+	return a.DB.UpsertNodeShares(ctx, nodeID, specs)
+}
+
+// ShareByService 按服务条目定位共享目录行(STREAM_OPEN ACL=会话第三条的取数面)。
+func (a *StoreAdapter) ShareByService(ctx context.Context, nodeID, serviceID, serviceName string) (api.ShareInfo, bool, error) {
+	sh, ok, err := a.DB.ShareByService(ctx, nodeID, serviceID, serviceName)
+	if err != nil || !ok {
+		return api.ShareInfo{}, ok, err
+	}
+	return api.ShareInfo{
+		ID: sh.ID, NodeID: sh.NodeID, Name: sh.Name, Path: sh.Path,
+		BindConv: sh.BindConv, Online: sh.Online,
+	}, true, nil
 }

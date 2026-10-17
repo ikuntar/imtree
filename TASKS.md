@@ -63,8 +63,8 @@
 - [ ] 遗留小项(从阶段3顺延):魔法数字收敛进 config(holdDays/uploadGraceS/readyGraceS/gcTickS/备份周期等)并同步 PARAMS;MustJSONFrame 序列化失败 recover 兜底
 
 ## 终审缺口(docs/audit-20261017/AUDIT-20261017.md,2026-10-17)
-- [ ] shares/nodes 表消费:挂载发现(资源→节点定位)+共享目录 ACL=会话(bind_conv)——设计承诺未落
-- [ ] §5.2 网页 HTTP 七层代理(现仅四层字节中继)
-- [ ] 审计查询 HTTP 端点+node_register/stream_open 事件落审计;幂等窗 30 天服务端裁剪任务
-- [ ] grant 委托凭证签名+cnf 首用绑定(§6 两段式补全);ERR_DIRECT_FAILED 可观测
-- [ ] 小项:ver 不符处理对齐勘误、§7 码表回填 28 码正名、retryable 分层口径注明、handlePong 死代码清理、TV-05 描述改「交错」、store 边角补测
+- [x] shares/nodes 表消费:挂载发现(GET /v1/shares)+共享目录 ACL=会话(bind_conv 成员第三放行路径)+node_register/stream_open 落审计——2026-10-17
+- [x] §5.2 网页 HTTP 七层代理(/proxy/ 反代+流式拨号,Bearer L2+canConnect,404 不泄露/502 离线)——2026-10-17
+- [x] 审计查询端点(GET /v1/admin/audit+chain_ok);幂等窗 30 天服务端判定(created_at 限窗,ux 索引放宽迁移)——2026-10-17
+- [x] grant cnf 设备绑定(可选 device_pubkey,指纹归一比对;会话公钥接通后自动启用)+ERR_DIRECT_FAILED 可观测(clid 降级出口)——2026-10-17
+- [ ] 小项:ver 不符处理对齐勘误、handlePong 死代码清理、魔法数字收敛进 config、MustJSONFrame recover 兜底、store 边角补测(§7 码表回填/retryable 分层/TV-05 描述已修)

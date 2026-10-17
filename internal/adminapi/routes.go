@@ -25,7 +25,7 @@ func (h *Handler) Register(mux *http.ServeMux) { mux.Handle("/v1/", h) }
 //   - 无需登录:POST /v1/invites/redeem(邀请码即凭证,§8/Q10);
 //   - 用户自助面(仅需有效 L2 token,任意角色):GET /v1/devices、
 //     DELETE /v1/devices/{id}、POST /v1/password(§3.1/§3.4);
-//   - 管理面(requireAdmin):auth/l1、admin/users|convs|invites。
+//   - 管理面(requireAdmin):auth/l1、admin/users|convs|invites|audit。
 //
 // 路由解析手解路径(仿 internal/files)。
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -43,7 +43,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// ② 用户自助面:自己的 L2 token 即可,不要求 admin 角色。
 	if rest == "devices" || strings.HasPrefix(rest, "devices/") || rest == "password" ||
-		rest == "grants" || strings.HasPrefix(rest, "grants/") {
+		rest == "grants" || strings.HasPrefix(rest, "grants/") || rest == "shares" {
 		uid, deviceID, e := h.requireUser(r)
 		if e != nil {
 			writeErr(w, e)
@@ -65,6 +65,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.revokeDevice(w, r, uid, deviceID, id)
 		case rest == "grants" || strings.HasPrefix(rest, "grants/"):
 			h.handleGrants(w, r, uid, strings.TrimPrefix(rest, "grants"))
+		case rest == "shares":
+			h.listShares(w, r, uid)
 		default: // rest == "password"
 			h.changePassword(w, r, uid, deviceID)
 		}
@@ -91,6 +93,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.createConv(w, r, uid)
 	case rest == "admin/invites":
 		h.createInvite(w, r, uid)
+	case rest == "admin/audit":
+		h.listAudit(w, r) // Q9 审计可查:审计行 + 链完整性(见 audit.go)
 	case strings.HasPrefix(rest, "admin/invites/"):
 		id := strings.TrimPrefix(rest, "admin/invites/")
 		if !validID(id) || strings.Contains(id, "/") {

@@ -49,15 +49,29 @@ func WithServiceOwnerLookup(f ServiceOwnerLookup) Option {
 // GrantsStore 授权持久面(生产=store.DB;测试注入桩)。
 type GrantsStore interface {
 	InsertGrant(ctx context.Context, id, principal, resource, perm, jti, issuedBy string, exp int64) error
+	// InsertGrantBound 同 InsertGrant,额外写可选 cnf 设备绑定(空=任何设备可用)。
+	InsertGrantBound(ctx context.Context, id, principal, resource, perm, jti, issuedBy, cnfPubkey string, exp int64) error
 	RevokeGrant(ctx context.Context, id, issuedBy string) (bool, error)
 	ListGrantsByPrincipal(ctx context.Context, principal string) ([]store.GrantRow, error)
 	ListGrantsByResource(ctx context.Context, resource string) ([]store.GrantRow, error)
-	CheckGrant(ctx context.Context, principal, resource, perm string, now int64) (bool, error)
+	// CheckGrant devicePubkey=会话设备公钥(空=未知);cnf 绑定的授权仅匹配设备放行。
+	CheckGrant(ctx context.Context, principal, resource, perm, devicePubkey string, now int64) (bool, error)
 }
 
 // WithGrants 注入授权持久面(nil=grants 端点拒绝)。
 func WithGrants(g GrantsStore) Option {
 	return func(h *Handler) { h.grants = g }
+}
+
+// SharesStore 挂载发现数据面(生产=store.DB;测试注入桩)。
+// 只读:按 bind_conv 为空或请求者为该会话成员过滤(mode='dir')。
+type SharesStore interface {
+	ListSharesForUser(ctx context.Context, userID string) ([]store.ShareRow, error)
+}
+
+// WithShares 注入共享目录数据面(nil=回退断言 users;生产 *store.DB 天然满足)。
+func WithShares(s SharesStore) Option {
+	return func(h *Handler) { h.shares = s }
 }
 
 // auditOp 统一落审计(nil 安全;审计失败不阻断业务,记入响应外日志由上层看)。

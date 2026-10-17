@@ -26,6 +26,11 @@ type AuthResult struct {
 	UserID    string // user:<id> / agent:<id>(§2.3)
 	SessionID string // 会话标识(§2.3 AUTH_OK.session_id)
 	ExpiresAt string // RFC3339 UTC(§2.3)
+	// DevicePubkey 会话设备公钥(§6 cnf;base64url 裸 32B 或 64 位 hex 指纹)。
+	// auth 实现能取到「首用绑定公钥」时填入(L1 验签通过的公钥/设备绑定指纹);
+	// 取不到留空——此时 grant 带 cnf 绑定的放行路径一律拒(安全方向,见
+	// Server.canConnect)。字段只增,旧实现不填不影响既有语义。
+	DevicePubkey string
 }
 
 // AuthenticateResult S→C 的 AUTH_OK 载荷 + 身份,一次返回。
@@ -87,8 +92,10 @@ type Store interface {
 
 	// CheckGrant 显式授权判定(grants 表;授权模型拍板1的共享入口):
 	// principal 裸 uid 或 user:<id> 均可(实现内双候选);命中未撤销未过期
-	// 授权=true。流经平面 STREAM_OPEN 的非属主放行路径消费此判定。
-	CheckGrant(principal, resource, perm string, now int64) (bool, error)
+	// 授权=true。devicePubkey=会话设备公钥(base64url 32B 或 kid 指纹;空=未知):
+	// 授权行 cnf_pubkey 为空=任何设备可用;非空=仅同公钥设备可用,空 devicePubkey
+	// 不匹配(安全方向)。流经平面 STREAM_OPEN 的非属主放行路径消费此判定。
+	CheckGrant(principal, resource, perm, devicePubkey string, now int64) (bool, error)
 
 	// ConvExists 会话存在性(ERR_CONV_NOT_FOUND 判定)。
 	ConvExists(convID string) (bool, error)

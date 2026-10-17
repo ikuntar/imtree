@@ -44,6 +44,10 @@ const (
 	// ERR_QUEUE_FULL 并发闸拒绝(§7;429,retryable=true):每用户 in-flight bulk
 	// 流 >3 且等待队列满(≥20)、或排队 10min 超时。载荷带 queue_pos(见 ErrPayload)。
 	ErrQueueFullCode = "ERR_QUEUE_FULL"
+	// ErrDirectFailedCode 直传短路探测/传输失败、自动降级云端中继(§7 502)。
+	// 降级是成功路径(云端中继永久兜底);该码只用于可观测(客户端 warn 日志/
+	// 本地提示),服务端不主动发此 ERR 帧。码值与 frame.ErrDirectFailed 同源。
+	ErrDirectFailedCode = frame.ErrDirectFailed
 )
 
 // 消息体上限(§4.3:body ≤4000 rune、整条 ≤64KB,超限拒收不拆分)。

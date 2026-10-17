@@ -63,6 +63,9 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 		Principal  string `json:"principal"`
 		Perm       string `json:"perm"`
 		ExpSeconds int64  `json:"exp_seconds"`
+		// DevicePubkey 可选 cnf 设备绑定(§6):客户端临时公钥 base64url 裸 32B
+		// (亦接受 64 位 hex kid 指纹)。省略/空=不绑定,任何设备可用。
+		DevicePubkey string `json:"device_pubkey"`
 	}
 	if e := decode(r, &req); e != nil {
 		writeErr(w, e)
@@ -92,18 +95,29 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 	if !strings.Contains(principal, ":") {
 		principal = "user:" + principal
 	}
+	// 可选 cnf 设备绑定:归一/校验先行,非法值 400(不静默降级为「不绑定」,
+	// 否则调用方以为已绑定、实际任何设备可用)。
+	cnf, cerr := store.NormalizeCnfPubkey(req.DevicePubkey)
+	if cerr != nil {
+		writeErr(w, newErr(CodeBadRequest, "device_pubkey 非法: %v", cerr))
+		return
+	}
 	id, err := newID()
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "生成 id: %v", err))
 		return
 	}
 	exp := h.now().Unix() + req.ExpSeconds
-	if err := gs.InsertGrant(r.Context(), id, principal, req.Resource, req.Perm, id, uid, exp); err != nil {
+	if err := gs.InsertGrantBound(r.Context(), id, principal, req.Resource, req.Perm, id, uid, cnf, exp); err != nil {
 		writeErr(w, newErr(ErrInternal, "写授权: %v", err))
 		return
 	}
 	h.auditOp(uid, audit.ActionAdminOp, "grant:"+req.Resource+":"+principal, true)
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "exp": exp, "principal": principal})
+	resp := map[string]any{"id": id, "exp": exp, "principal": principal}
+	if cnf != "" {
+		resp["cnf_pubkey"] = cnf // 回显绑定值(观测:确认按设备绑定生效)
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // listGrants GET /v1/grants → 本人持有的授权。

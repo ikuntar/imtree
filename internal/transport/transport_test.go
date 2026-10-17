@@ -41,7 +41,7 @@ func (stubStore) EditMessage(_, _ string, _ uint64, _, _ string, _ int64) (bool,
 }
 func (stubStore) AdvanceReadSeq(_, _ string, _ uint64) error { return nil }
 func (stubStore) LastReadSeq(_, _ string) (uint64, error)    { return 0, nil }
-func (stubStore) CheckGrant(_, _, _ string, _ int64) (bool, error) {
+func (stubStore) CheckGrant(_, _, _, _ string, _ int64) (bool, error) {
 	return false, nil
 }
 func (stubStore) IsMember(_, _ string) (bool, error)   { return true, nil }

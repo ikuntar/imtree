@@ -425,6 +425,16 @@ func TestDirectFallbackRelay(t *testing.T) {
 	if !strings.Contains(buf.String(), "回落 relay node:echo") {
 		t.Fatalf("stdout 应含回落行,实际 %q", buf.String())
 	}
+	// ERR_DIRECT_FAILED 可观测(§7 502):提示行带码、降级原因可查、候选已摘除。
+	if !strings.Contains(buf.String(), "ERR_DIRECT_FAILED") {
+		t.Fatalf("回落提示应带 ERR_DIRECT_FAILED 码,实际 %q", buf.String())
+	}
+	if reason, ok := c.DirectFailure("node:echo"); !ok || reason == "" {
+		t.Fatalf("应记录直传降级原因:ok=%v reason=%q", ok, reason)
+	}
+	if _, ok := c.directLANGet("node:echo"); ok {
+		t.Fatal("降级后该服务应摘出直传候选表(后续连接直接 relay)")
+	}
 }
 
 // TestMultiStreamConcurrent:同一映射口上同时开 6 条本地连接,各发带唯一标签的

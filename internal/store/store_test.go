@@ -125,6 +125,70 @@ func TestClientMsgIDIdempotent(t *testing.T) {
 	}
 }
 
+// TestClientMsgIDIdempotentWindow30d —— Q12 拍板:幂等判定限窗 30 天,
+// 窗口内同 cmid = 同一消息(同 seq);窗口外同 cmid = 新消息(新 seq、新行),
+// 历史消息永不删除(幂等窗 ≠ 消息删除)。
+func TestClientMsgIDIdempotentWindow30d(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	const day = int64(24 * 3600)
+	t0 := int64(1_700_000_000) // 拨表基准:2023-11-14T22:13:20Z
+
+	seq1, dup1, err := db.InsertMessage(ctx, "c1", "u1", "cm-win", "text", "首发", "", "", t0)
+	if err != nil || dup1 || seq1 != 1 {
+		t.Fatalf("首次插入: seq=%d dup=%v err=%v", seq1, dup1, err)
+	}
+
+	// ① 窗内(第 29 天)重发 → 同 seq、duplicate=true、不占号。
+	seq2, dup2, err := db.InsertMessage(ctx, "c1", "u1", "cm-win", "text", "窗内重发", "", "", t0+29*day)
+	if err != nil {
+		t.Fatalf("窗内重发: %v", err)
+	}
+	if !dup2 || seq2 != seq1 {
+		t.Fatalf("窗内应命中幂等:期望 seq=%d dup=true,实际 seq=%d dup=%v", seq1, seq2, dup2)
+	}
+
+	// ② 窗口边界(恰 30 天)仍算窗内(条件为 created_at >= now-30d)。
+	seqB, dupB, err := db.InsertMessage(ctx, "c1", "u1", "cm-win", "text", "边界重发", "", "", t0+30*day)
+	if err != nil || !dupB || seqB != seq1 {
+		t.Fatalf("边界(30 天)应仍命中: seq=%d dup=%v err=%v", seqB, dupB, err)
+	}
+
+	// ③ 超窗(第 31 天) → 视为新消息:新 seq、duplicate=false、新增一行。
+	seq3, dup3, err := db.InsertMessage(ctx, "c1", "u1", "cm-win", "text", "超窗重发", "", "", t0+31*day)
+	if err != nil {
+		t.Fatalf("超窗插入: %v", err)
+	}
+	if dup3 || seq3 != seq1+1 {
+		t.Fatalf("超窗应为新消息:期望 seq=%d dup=false,实际 seq=%d dup=%v", seq1+1, seq3, dup3)
+	}
+
+	// ④ 历史消息保留:两行都在(原行未被删/改),conv.seq=2。
+	var cnt, cur int64
+	if err := db.reader.QueryRow(`SELECT COUNT(*) FROM messages WHERE conv_id='c1' AND client_msg_id='cm-win'`).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.reader.QueryRow(`SELECT seq FROM conversations WHERE id='c1'`).Scan(&cur); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 2 || cur != 2 {
+		t.Fatalf("超窗应新增一行且保留原行:行数=%d conv.seq=%d(期望 2/2)", cnt, cur)
+	}
+	var oldBody string
+	if err := db.reader.QueryRow(`SELECT body FROM messages WHERE conv_id='c1' AND seq=?`, seq1).Scan(&oldBody); err != nil {
+		t.Fatal(err)
+	}
+	if oldBody != "首发" {
+		t.Fatalf("历史消息 body 被改动: %q", oldBody)
+	}
+
+	// ⑤ 超窗新行成为新的幂等锚点:其后 29 天内同 cmid → 命中 seq3。
+	seq4, dup4, err := db.InsertMessage(ctx, "c1", "u1", "cm-win", "text", "新锚点重发", "", "", t0+40*day)
+	if err != nil || !dup4 || seq4 != seq3 {
+		t.Fatalf("窗口以新行为锚:期望 seq=%d dup=true,实际 seq=%d dup=%v err=%v", seq3, seq4, dup4, err)
+	}
+}
+
 // TestRollbackDoesNotConsumeSeq —— §4.1「分配失败(事务回滚)不消耗号」:
 // fn 报错→回滚→conv.seq 回退;下一次成功插入拿到的 seq 紧接上一个成功值。
 func TestRollbackDoesNotConsumeSeq(t *testing.T) {

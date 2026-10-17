@@ -31,15 +31,18 @@ var errAttachAbort = errors.New("store: 附件挂接中止")
 // AttachFilesToMessage 多附件原子挂接:fileIDs 内每个文件须 owner_id=msg.SenderID
 // 且 status='ready'(条件 UPDATE:ready→linked、ref_count+1、linked_at),与消息
 // INSERT 同一事务(Q13「单库红利」)。任一文件失败整体回滚(无消息行、无 linked 置位)。
-// client_msg_id 幂等命中 → AttachDuplicate(不新增行、不重复挂接)。fileIDs 为空时
-// 等价普通 InsertMessage 语义。
+// client_msg_id 幂等命中(同 InsertMessage:**30 天窗内**同 conv 同 cmid)
+// → AttachDuplicate(不新增行、不重复挂接);窗外的同 cmid 视为新消息(Q12),
+// 此时附件的 ready 前置条件由文件侧状态机自然裁决(已 linked 的文件→NotReady)。
+// fileIDs 为空时等价普通 InsertMessage 语义。
 func (d *DB) AttachFilesToMessage(ctx context.Context, msg *MessageDraft, fileIDs []string) (seq int64, res AttachResult, err error) {
 	err = d.InTx(ctx, func(tx *sql.Tx) error {
-		// 幂等前置探测(同 InsertMessage;命中即整事务只读,零副作用)
+		// 幂等前置探测(同 InsertMessage:带 30 天幂等窗条件;命中即整事务只读)
 		if msg.ClientMsgID != "" {
 			var dup int64
-			e := tx.QueryRow(`SELECT seq FROM messages WHERE conv_id=? AND client_msg_id=?`,
-				msg.ConvID, msg.ClientMsgID).Scan(&dup)
+			e := tx.QueryRow(`SELECT seq FROM messages WHERE conv_id=? AND client_msg_id=? AND created_at>=?
+				ORDER BY seq DESC LIMIT 1`,
+				msg.ConvID, msg.ClientMsgID, msg.CreatedAt-IdempotencyWindowSecs).Scan(&dup)
 			if e == nil {
 				seq, res = dup, AttachDuplicate
 				return nil

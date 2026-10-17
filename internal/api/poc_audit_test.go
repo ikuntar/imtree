@@ -20,7 +20,8 @@ func (userAuth) Authenticate(method string, p *frame.AuthPayload) (*Authenticate
 	}
 	return &AuthenticateResult{
 		AuthResult: AuthResult{UserID: uid, SessionID: "sess-" + *p.DeviceID,
-			ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)},
+			ExpiresAt:    time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			DevicePubkey: "devpub-" + *p.DeviceID},
 		OK: &frame.AuthOKPayload{},
 	}, nil
 }
