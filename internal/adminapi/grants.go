@@ -2,14 +2,20 @@
 // 非属主需显式授权——本组端点=授权的写路径/管理面)。
 //
 //	POST   /v1/grants        → 签发 {resource,principal,perm,exp_seconds}(仅资源属主)
-//	GET    /v1/grants        → 列本人持有的授权
+//	GET    /v1/grants        → 列本人持有的授权 + 本人签发的授权
 //	DELETE /v1/grants/<id>   → 撤销(仅签发者,SQL 条件下沉)
+//
+// principal 三形态:user:<id> / agent:<id> / conv:<conv_id>。conv 型=「服务分享到
+// 会话」:该会话全体成员可用(成员资格在使用时由 store.CheckGrant 动态判定,入群
+// 即生效/退群即失效);签发者须先是该会话成员,时效默认 3650 天(「直到我撤销」),
+// 不套 user/agent 型的 2h 上限。
 //
 // 资源属主判定:注入 ServiceOwnerLookup(服务注册表 Entry.Owner);未注入
 // 即拒绝(不开放无属主校验的授权面)。
 package adminapi
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
@@ -18,7 +24,41 @@ import (
 )
 
 // grantMaxExpSeconds 授权时效上限(拍板:L2 授权 2h,与委托凭证窗一致)。
+// 仅适用于 user/agent 型主体;conv 型见 grantConvDefaultExpSeconds。
 const grantMaxExpSeconds = 7200
+
+// grantConvDefaultExpSeconds conv 型(服务分享到会话)默认时效=3650 天:
+// 产品语义「直到我撤销」;显式给正数按正数,0/负数回落到本默认值,不设上限。
+const grantConvDefaultExpSeconds = 3650 * 24 * 60 * 60
+
+// convMemberStore 会话成员判定面(生产=*store.DB.IsMember;测试桩实现同签名)。
+// 用于签发 conv 型授权时校验「签发者是该会话成员」。
+type convMemberStore interface {
+	IsMember(ctx context.Context, convID, userID string) (bool, error)
+}
+
+// isConvPrincipal 判定 principal 是否 conv: 形态(会议话 id 由调用方剥离)。
+func isConvPrincipal(principal string) bool {
+	return strings.HasPrefix(principal, "conv:")
+}
+
+// convMembership 会话成员判定(签发 conv 型授权前的校验):
+//   - 优先 ctx 版(生产 *store.DB.IsMember,签名见 convMemberStore);
+//   - 兼容无 ctx 版适配器(*adapters.StoreAdapter.IsMember);
+//   - 两者都未装配 → wired=false(调用方按「判定面未装配」拒签发)。
+func (h *Handler) convMembership(ctx context.Context, convID, uid string) (member, wired bool, err error) {
+	if mc, ok := h.users.(convMemberStore); ok {
+		m, e := mc.IsMember(ctx, convID, uid)
+		return m, true, e
+	}
+	if mc, ok := h.users.(interface {
+		IsMember(convID, userID string) (bool, error)
+	}); ok {
+		m, e := mc.IsMember(convID, uid)
+		return m, true, e
+	}
+	return false, false, nil
+}
 
 // grantsStore 解析授权持久面:显式注入优先,否则断言 users(生产=*store.DB)。
 func (h *Handler) grantsStore() GrantsStore {
@@ -82,7 +122,19 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 		writeErr(w, newErr(CodeBadRequest, "perm 仅支持 svc:connect"))
 		return
 	}
-	if req.ExpSeconds <= 0 || req.ExpSeconds > grantMaxExpSeconds {
+	// principal 形态与时效:conv: 型=服务分享到会话(不套 2h 上限),user/agent 型
+	// 保持原样(≤2h 夹取,0/负数=上限)。
+	conv := isConvPrincipal(req.Principal)
+	convID := strings.TrimPrefix(req.Principal, "conv:")
+	if conv {
+		if strings.TrimSpace(convID) == "" {
+			writeErr(w, newErr(CodeBadRequest, "conv 型 principal 须为 conv:<会话 id>"))
+			return
+		}
+		if req.ExpSeconds <= 0 {
+			req.ExpSeconds = grantConvDefaultExpSeconds // 「直到我撤销」默认 3650 天
+		}
+	} else if req.ExpSeconds <= 0 || req.ExpSeconds > grantMaxExpSeconds {
 		req.ExpSeconds = grantMaxExpSeconds // 越界夹取(≤2h)
 	}
 	// 资源属主校验:只有服务属主能授权他人。
@@ -90,6 +142,23 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 	if !ok || !sameIdentity(owner, uid) {
 		writeErr(w, newErr(CodeBadRequest, "仅资源属主可签发授权"))
 		return
+	}
+	// conv 型额外校验:签发者必须是该会话成员(不能把服务分享进自己不在的群;
+	// 成员资格实时查库,授权行写入后成员变动不影响该行本身)。
+	if conv {
+		member, wired, err := h.convMembership(r.Context(), convID, uid)
+		if !wired {
+			writeErr(w, newErr(ErrInternal, "会话成员判定面未装配"))
+			return
+		}
+		if err != nil {
+			writeErr(w, newErr(ErrInternal, "会话成员判定: %v", err))
+			return
+		}
+		if !member {
+			writeErr(w, newErr(CodeBadRequest, "仅会话成员可将服务分享到该会话"))
+			return
+		}
 	}
 	principal := req.Principal
 	if !strings.Contains(principal, ":") {
@@ -120,7 +189,10 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// listGrants GET /v1/grants → 本人持有的授权。
+// listGrants GET /v1/grants → 本人持有的授权 + 本人签发的授权。
+// 视角说明(实现取简单者):grants=principal 命中我(我持有的,含他人分享给我的
+// conv: 行需先入群再逐行判定——此处仍按 principal 列出,不展开群成员身份);
+// issued=issued_by=我(我签发的,含我分享到会话的 conv: 行,供撤销)。
 func (h *Handler) listGrants(w http.ResponseWriter, r *http.Request, uid string) {
 	gs := h.grantsStore()
 	if gs == nil {
@@ -135,7 +207,15 @@ func (h *Handler) listGrants(w http.ResponseWriter, r *http.Request, uid string)
 	if list == nil {
 		list = []store.GrantRow{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"grants": list})
+	issued, err := gs.ListGrantsIssuedBy(r.Context(), uid)
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "列签发授权: %v", err))
+		return
+	}
+	if issued == nil {
+		issued = []store.GrantRow{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"grants": list, "issued": issued})
 }
 
 // revokeGrant DELETE /v1/grants/<id>(仅签发者可撤:issued_by 条件下沉 SQL;

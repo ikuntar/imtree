@@ -54,6 +54,8 @@ type GrantsStore interface {
 	RevokeGrant(ctx context.Context, id, issuedBy string) (bool, error)
 	ListGrantsByPrincipal(ctx context.Context, principal string) ([]store.GrantRow, error)
 	ListGrantsByResource(ctx context.Context, resource string) ([]store.GrantRow, error)
+	// ListGrantsIssuedBy 列某用户签发的授权(「我签发的」视角,含 conv: 分享行)。
+	ListGrantsIssuedBy(ctx context.Context, issuedBy string) ([]store.GrantRow, error)
 	// CheckGrant devicePubkey=会话设备公钥(空=未知);cnf 绑定的授权仅匹配设备放行。
 	CheckGrant(ctx context.Context, principal, resource, perm, devicePubkey string, now int64) (bool, error)
 }

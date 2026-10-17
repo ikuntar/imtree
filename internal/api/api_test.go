@@ -154,6 +154,9 @@ type stubStore struct {
 	readSeq  map[string]uint64
 	grants   map[string]bool   // 授权桩:principal|resource|perm → 放行(不限设备)
 	grantCnf map[string]string // cnf 绑定桩:同键 → 绑定设备公钥(仅该设备放行)
+	// convGrants conv 型分享桩:resource|perm → convID(成员资格按 members 动态判定;
+	// 测试里改 members 即可模拟入群/退群)。
+	convGrants map[string]string
 
 	// 群成员管理/附件桩(缺口补齐):types=conv 类型(p2p|grp),roles=角色
 	// (key=convID+"/"+userID),files=附件与状态(file_id→{owner,status})。
@@ -185,7 +188,7 @@ func newStubStore() *stubStore {
 	return &stubStore{members: map[string][]string{"c1": {"u1", "u2"}},
 		seq: map[string]uint64{}, byCmid: map[string]uint64{},
 		edits: map[uint64]*editRec{}, readSeq: map[string]uint64{},
-		grants: map[string]bool{}, grantCnf: map[string]string{},
+		grants: map[string]bool{}, grantCnf: map[string]string{}, convGrants: map[string]string{},
 		types: map[string]string{}, roles: map[string]string{},
 		files: map[string]*stubFile{},
 		nodes: map[string]string{}, shares: map[string]ShareInfo{},
@@ -295,6 +298,8 @@ func (s *stubStore) LastReadSeq(convID, userID string) (uint64, error) {
 
 // CheckGrant 授权桩:grants map 预置(user+resource+perm)→任何设备放行;
 // grantCnf 同键→仅绑定设备放行(cnf 空=不绑定;devicePubkey 空不匹配,与生产同语义)。
+// convGrants 命中时按 members 动态判定成员(与生产 CheckGrant 的 conv 分支同义:
+// 改 members 即模拟入群/退群,授权行不变)。
 func (s *stubStore) CheckGrant(principal, resource, perm, devicePubkey string, now int64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -302,7 +307,18 @@ func (s *stubStore) CheckGrant(principal, resource, perm, devicePubkey string, n
 	if cnf, ok := s.grantCnf[k]; ok {
 		return cnf != "" && devicePubkey != "" && cnf == devicePubkey, nil
 	}
-	return s.grants[k], nil
+	if s.grants[k] {
+		return true, nil
+	}
+	if convID, ok := s.convGrants[resource+"|"+perm]; ok {
+		uid := strings.TrimPrefix(principal, "user:")
+		for _, u := range s.members[convID] {
+			if u == uid {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func (s *stubStore) ConvExists(convID string) (bool, error) {

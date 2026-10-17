@@ -101,6 +101,21 @@ func (s sqlStore) QueryRow(ctx context.Context, query string, args ...any) *sql.
 	return s.DB.QueryRowContext(ctx, query, args...)
 }
 
+// IsMember 会话成员判定(生产 *store.DB 同签名;conv 型授权签发前的成员校验用)。
+func (s sqlStore) IsMember(ctx context.Context, convID, userID string) (bool, error) {
+	var one int
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT 1 FROM conversation_members WHERE conv_id=? AND user_id=?`,
+		convID, userID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // newTestHandler:内存库(users 表按 schema.sql 最小列)+stub 凭证面。
 func newTestHandler(t *testing.T) (*Handler, *stubCred, *sql.DB) {
 	t.Helper()

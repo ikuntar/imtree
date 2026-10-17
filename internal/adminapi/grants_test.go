@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+	"time"
 
 	"imtree/internal/store"
 )
@@ -53,6 +54,16 @@ func (s *stubGrants) ListGrantsByPrincipal(_ context.Context, principal string) 
 }
 func (s *stubGrants) ListGrantsByResource(_ context.Context, resource string) ([]store.GrantRow, error) {
 	return nil, nil
+}
+func (s *stubGrants) ListGrantsIssuedBy(_ context.Context, issuedBy string) ([]store.GrantRow, error) {
+	var out []store.GrantRow
+	for id, r := range s.rows {
+		if r[3] == issuedBy {
+			out = append(out, store.GrantRow{ID: id, Principal: r[0], Resource: r[1], Perm: r[2],
+				Exp: s.expiry[id], Revoked: s.revoked[id], CnfPubkey: s.cnf[id]})
+		}
+	}
+	return out, nil
 }
 
 // CheckGrant cnf 语义:绑定行的设备公钥须相符(空 devicePubkey 不匹配)。
@@ -140,5 +151,109 @@ func TestGrantsEndpoints(t *testing.T) {
 	rec = doReq(h, http.MethodGet, "/v1/grants", "", "u-bob")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("列表应 200,实际 %d", rec.Code)
+	}
+}
+
+// TestConvGrantSharingEndpoints conv 型(服务分享到会话)签发/时效/撤销:
+//   - 签发者非该会话成员 → 400;入群后可签发;
+//   - 默认时效 3650 天(不套 user/agent 的 2h 上限),显式正数原样生效;
+//   - 非资源属主一律拒;user 型 2h 夹取不回归;
+//   - 撤销后 GET 的「我签发的」列表标 revoked=true。
+func TestConvGrantSharingEndpoints(t *testing.T) {
+	h, _, db := newTestHandler(t)
+	gs := newStubGrants()
+	h.grants = gs
+	h.ownerOf = func(string) (string, bool) { return "u-alice", true }
+	now := time.Unix(1_700_000_000, 0)
+	h.Now = func() time.Time { return now }
+
+	post := func(body string) (int, map[string]any) {
+		rec := doReq(h, http.MethodPost, "/v1/grants", body, "u-alice")
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	// ① 签发者不在会话 → 400(不能把服务分享进自己不在的群)。
+	code, _ := post(`{"resource":"svc:node:echo","principal":"conv:c9"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("非会话成员签发 conv 分享应 400,实际 %d", code)
+	}
+	// ② 入群后签发成功:默认 3650 天(315360000s),不套 2h。
+	if _, err := db.Exec(`INSERT INTO conversation_members
+		(conv_id,user_id,role,last_read_seq,joined_at) VALUES('c9','u-alice','member',0,1)`); err != nil {
+		t.Fatalf("种会话成员: %v", err)
+	}
+	code, out := post(`{"resource":"svc:node:echo","principal":"conv:c9"}`)
+	if code != http.StatusOK {
+		t.Fatalf("会话成员签发 conv 分享应 200,实际 %d %+v", code, out)
+	}
+	id, _ := out["id"].(string)
+	exp, _ := out["exp"].(float64)
+	if want := float64(now.Unix() + 3650*24*3600); exp != want {
+		t.Fatalf("conv 默认时效应 %v(3650 天),实际 %v", want, exp)
+	}
+	if gs.rows[id][0] != "conv:c9" {
+		t.Fatalf("授权行 principal 应 conv:c9,实际 %q", gs.rows[id][0])
+	}
+	// ③ 显式正数原样生效(超过 2h 也不夹取)。
+	code, out = post(`{"resource":"svc:node:echo","principal":"conv:c9","exp_seconds":2592000}`)
+	if code != http.StatusOK {
+		t.Fatalf("显式 exp 的 conv 分享应 200,实际 %d", code)
+	}
+	convID2, _ := out["id"].(string)
+	if got, want := gs.expiry[convID2], now.Unix()+2592000; got != want {
+		t.Fatalf("显式 exp 应原样生效:%d != %d", got, want)
+	}
+	// ④ 非资源属主拒(即使签发者是会话成员)。
+	h.ownerOf = func(string) (string, bool) { return "u-carol", true }
+	if code, _ := post(`{"resource":"svc:node:echo","principal":"conv:c9"}`); code != http.StatusBadRequest {
+		t.Fatalf("非属主签发 conv 分享应 400,实际 %d", code)
+	}
+	h.ownerOf = func(string) (string, bool) { return "u-alice", true }
+	// ⑤ user 型 2h 夹取不回归。
+	code, out = post(`{"resource":"svc:node:echo","principal":"u-bob","exp_seconds":999999}`)
+	if code != http.StatusOK {
+		t.Fatalf("user 型签发应 200,实际 %d", code)
+	}
+	if got, want := gs.expiry[out["id"].(string)], now.Unix()+7200; got != want {
+		t.Fatalf("user 型时效应夹取到 2h:%d != %d", got, want)
+	}
+	// ⑥ 撤销 conv 行(仅签发者),GET 的「我签发的」列表反映 revoked。
+	rec := doReq(h, http.MethodDelete, "/v1/grants/"+id, "", "u-bob")
+	var rv struct {
+		Revoked bool `json:"revoked"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &rv)
+	if rv.Revoked {
+		t.Fatal("非签发者撤销 conv 分享应 revoked:false")
+	}
+	rec = doReq(h, http.MethodDelete, "/v1/grants/"+id, "", "u-alice")
+	_ = json.Unmarshal(rec.Body.Bytes(), &rv)
+	if !rv.Revoked {
+		t.Fatal("签发者撤销 conv 分享应 revoked:true")
+	}
+	rec = doReq(h, http.MethodGet, "/v1/grants", "", "u-alice")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("列表应 200,实际 %d", rec.Code)
+	}
+	var list struct {
+		Issued []struct {
+			ID        string `json:"id"`
+			Principal string `json:"principal"`
+			Revoked   bool   `json:"revoked"`
+		} `json:"issued"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("解析签发列表: %v", err)
+	}
+	var found bool
+	for _, g := range list.Issued {
+		if g.ID == id && g.Principal == "conv:c9" && g.Revoked {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("「我签发的」应含已撤 conv 行:%s", rec.Body.String())
 	}
 }

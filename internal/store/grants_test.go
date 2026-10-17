@@ -109,3 +109,118 @@ func TestGrantCnfDeviceBinding(t *testing.T) {
 		t.Fatal("非法 device_pubkey 应拒")
 	}
 }
+
+// TestConvGrantSharing conv 型主体(服务分享到会话)判定:
+//   - 会话成员命中、非成员不命中;
+//   - 成员资格动态:入群即生效、退群/被踢即失效(授权行不改);
+//   - cnf 设备绑定对 conv 行同样生效;
+//   - 过期/撤销语义与直授行一致;conv: 空会话 id 拒入库。
+func TestConvGrantSharing(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	seedUsers(t, db, "u-bob", "u-carol")
+	now := int64(1_700_000_000)
+	const svc = "svc:node:echo"
+
+	if _, err := db.AddMembers(ctx, "c1", []string{"u-bob"}, now); err != nil {
+		t.Fatalf("加成员: %v", err)
+	}
+	// conv: 空会话 id 拒(无法做成员判定)。
+	if err := db.InsertGrant(ctx, "g-bad", "conv:", svc, "svc:connect", "j-bad", "u1", now+60); err == nil {
+		t.Fatal("conv: 空会话 id 应拒")
+	}
+	if err := db.InsertGrant(ctx, "g-conv", "conv:c1", svc, "svc:connect", "j-conv", "u1", now+3600); err != nil {
+		t.Fatalf("写 conv 授权: %v", err)
+	}
+
+	// ① 成员过(裸/前缀双候选),非成员拒。
+	if ok, err := db.CheckGrant(ctx, "u-bob", svc, "svc:connect", "", now); err != nil || !ok {
+		t.Fatalf("会话成员应命中:ok=%v err=%v", ok, err)
+	}
+	if ok, _ := db.CheckGrant(ctx, "user:u-bob", svc, "svc:connect", "", now); !ok {
+		t.Fatal("user: 前缀形态的成员应命中")
+	}
+	if ok, _ := db.CheckGrant(ctx, "u-carol", svc, "svc:connect", "", now); ok {
+		t.Fatal("非成员不应命中 conv 授权")
+	}
+	// ② 动态入群:立即生效(授权行未改)。
+	if _, err := db.AddMembers(ctx, "c1", []string{"u-carol"}, now); err != nil {
+		t.Fatalf("加成员: %v", err)
+	}
+	if ok, _ := db.CheckGrant(ctx, "u-carol", svc, "svc:connect", "", now); !ok {
+		t.Fatal("入群后应立即命中 conv 授权")
+	}
+	// ③ 动态退群/被踢:立即失效。
+	if err := db.RemoveMember(ctx, "c1", "u-bob"); err != nil {
+		t.Fatalf("踢人: %v", err)
+	}
+	if ok, _ := db.CheckGrant(ctx, "u-bob", svc, "svc:connect", "", now); ok {
+		t.Fatal("被踢后不应再命中 conv 授权")
+	}
+	if err := db.LeaveConv(ctx, "c1", "u-carol"); err != nil {
+		t.Fatalf("退出: %v", err)
+	}
+	if ok, _ := db.CheckGrant(ctx, "u-carol", svc, "svc:connect", "", now); ok {
+		t.Fatal("退群后不应再命中 conv 授权")
+	}
+
+	// ④ 过期(成员资格先恢复,隔离时间维度)。
+	if _, err := db.AddMembers(ctx, "c1", []string{"u-bob"}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.InsertGrant(ctx, "g-conv-exp", "conv:c1", "svc:node:ttl", "svc:connect", "j-exp", "u1", now+5); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := db.CheckGrant(ctx, "u-bob", "svc:node:ttl", "svc:connect", "", now); !ok {
+		t.Fatal("未过期的 conv 授权应命中")
+	}
+	if ok, _ := db.CheckGrant(ctx, "u-bob", "svc:node:ttl", "svc:connect", "", now+6); ok {
+		t.Fatal("过期 conv 授权不应命中")
+	}
+
+	// ⑤ cnf 设备绑定:conv 行同样适用。
+	pub := make([]byte, 32)
+	for i := range pub {
+		pub[i] = byte(i + 7)
+	}
+	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
+	boundSvc := "svc:node:bound"
+	if err := db.InsertGrantBound(ctx, "g-conv-cnf", "conv:c1", boundSvc, "svc:connect", "j-cnf", "u1", pubB64, now+3600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := db.CheckGrant(ctx, "u-bob", boundSvc, "svc:connect", "", now); ok {
+		t.Fatal("devicePubkey 为空不应命中绑定设备的 conv 授权")
+	}
+	if ok, _ := db.CheckGrant(ctx, "u-bob", boundSvc, "svc:connect", pubB64, now); !ok {
+		t.Fatal("绑定设备应命中 conv 授权")
+	}
+	if ok, _ := db.CheckGrant(ctx, "u-bob", boundSvc, "svc:connect",
+		base64.RawURLEncoding.EncodeToString(make([]byte, 32)), now); ok {
+		t.Fatal("非绑定设备不应命中 conv 授权")
+	}
+
+	// ⑥ 撤销:仅签发者,撤销后成员亦拒。
+	if done, err := db.RevokeGrant(ctx, "g-conv", "u-carol"); err != nil || done {
+		t.Fatalf("非签发者撤销应 false:done=%v err=%v", done, err)
+	}
+	if done, err := db.RevokeGrant(ctx, "g-conv", "u1"); err != nil || !done {
+		t.Fatalf("签发者撤销应 true:done=%v err=%v", done, err)
+	}
+	if ok, _ := db.CheckGrant(ctx, "u-bob", svc, "svc:connect", "", now); ok {
+		t.Fatal("已撤 conv 授权不应命中")
+	}
+	// ⑦ 「我签发的」视角(含 conv 行,供撤销)。
+	list, err := db.ListGrantsIssuedBy(ctx, "u1")
+	if err != nil || len(list) == 0 {
+		t.Fatalf("签发列表应非空:%+v err=%v", list, err)
+	}
+	var sawConv bool
+	for _, g := range list {
+		if g.Principal == "conv:c1" {
+			sawConv = true
+		}
+	}
+	if !sawConv {
+		t.Fatalf("签发列表应含 conv:c1 行:%+v", list)
+	}
+}

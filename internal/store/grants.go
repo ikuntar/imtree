@@ -3,6 +3,11 @@
 // principal/资源格式与 DDL 注释一致(principal='user:<id>'/'agent:<id>',
 // resource='svc:<service_id>');判定侧接受裸 uid 并自动补 user: 前缀双候选。
 //
+// conv 型主体(2026-10-17 拍板「服务分享到会话」):principal='conv:<conv_id>' 表示
+// 该会话全体成员可用该授权。成员资格在**判定时**动态解析(conversation_members
+// 命中即成员):入群即生效、退群即失效,授权行本身不随成员变动改写;行持久直到
+// 签发者撤销。故检查路径 = 直授行 ∪ conv 行(调用者是该会话成员)。
+//
 // cnf 设备绑定(可选):grants.cnf_pubkey 为空=任何设备可用;非空=仅绑定设备
 // 可用(委托凭证 §6 的 cnf 语义在授权行的落地)。比对口径见 deviceKeyMatch:
 // 同时接受 base64url 裸 32B 公钥与 kid 指纹(sha256 hex)两种表示,便于授权侧
@@ -121,6 +126,10 @@ func (d *DB) InsertGrantBound(ctx context.Context, id, principal, resource, perm
 	if principal == "" || resource == "" || id == "" {
 		return errors.New("store: grant 主键/主体/资源不能为空")
 	}
+	// conv 型主体必须带会话 id(空 id 无法做成员判定,拒绝入库)。
+	if strings.HasPrefix(principal, "conv:") && strings.TrimPrefix(principal, "conv:") == "" {
+		return errors.New("store: conv 型 principal 缺会话 id")
+	}
 	cnf, err := NormalizeCnfPubkey(cnfPubkey)
 	if err != nil {
 		return err
@@ -181,6 +190,19 @@ func (d *DB) ListGrantsByResource(ctx context.Context, resource string) ([]Grant
 	return scanGrantRows(rows)
 }
 
+// ListGrantsIssuedBy 列某用户签发的授权(含已撤;GET /v1/grants 的「我签发的」视角,
+// 含分享到会话的 conv: 行——签发者据此撤销,成员变动无需改行)。
+func (d *DB) ListGrantsIssuedBy(ctx context.Context, issuedBy string) ([]GrantRow, error) {
+	rows, err := d.Query(ctx, `SELECT id,principal,resource,perm,exp,jti,revoked,
+		COALESCE(cnf_pubkey,'')
+		FROM grants WHERE issued_by=? ORDER BY exp DESC`, issuedBy)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanGrantRows(rows)
+}
+
 func scanGrantRows(rows *sql.Rows) ([]GrantRow, error) {
 	var out []GrantRow
 	for rows.Next() {
@@ -197,19 +219,30 @@ func scanGrantRows(rows *sql.Rows) ([]GrantRow, error) {
 }
 
 // CheckGrant 判定:存在一条「未撤销且未过期」且**设备相符**的授权即 true
-// (principal 裸/前缀双候选)。设备语义(拍板):
+// (principal 裸/前缀双候选)。放行来源两类,同一查询逐行判定:
+//   - 直授行:principal 命中调用者(user/agent 形态,裸/前缀双候选);
+//   - conv 行:principal='conv:<conv_id>' 且调用者当前是该会话成员
+//     (EXISTS conversation_members;入群即生效/退群即失效,判定时动态求值)。
+//
+// 设备语义(拍板):
 //   - cnf_pubkey 为空 → 任何设备可用(旧行为,向后兼容);
 //   - cnf_pubkey 非空 → 仅绑定设备可用:devicePubkey 须与绑定值同一公钥
 //     (裸公钥/指纹两种表示互通,见 deviceKeyMatch);devicePubkey 为空
 //     (会话设备公钥未接通)一律不匹配 → 拒(安全方向)。
 //
-// 同一 (principal,resource,perm) 可有多行(如一条不绑定 + 一条绑定),逐行判定,
-// 任一行放行即 true。
+// cnf 与时间语义对两类行一致。同一 (principal,resource,perm) 可有多行(如一条
+// 不绑定 + 一条绑定),逐行判定,任一行放行即 true。
 func (d *DB) CheckGrant(ctx context.Context, principal, resource, perm, devicePubkey string, now int64) (bool, error) {
 	p, norm := principalCandidates(principal)
-	rows, err := d.Query(ctx, `SELECT COALESCE(cnf_pubkey,'') FROM grants
-		WHERE principal IN (?,?) AND resource=? AND perm=? AND revoked=0 AND exp>?`,
-		p, norm, resource, perm, now)
+	// 成员判定的候选 uid:规范候选去 user: 前缀(conversation_members 存裸 uid)。
+	uid := strings.TrimPrefix(norm, "user:")
+	rows, err := d.Query(ctx, `SELECT COALESCE(g.cnf_pubkey,'') FROM grants g
+		WHERE g.resource=? AND g.perm=? AND g.revoked=0 AND g.exp>?
+		  AND (g.principal IN (?,?)
+		       OR (g.principal LIKE 'conv:%' AND EXISTS (
+		            SELECT 1 FROM conversation_members m
+		            WHERE m.conv_id=substr(g.principal,6) AND m.user_id=?)))`,
+		resource, perm, now, p, norm, uid)
 	if err != nil {
 		return false, err
 	}
