@@ -61,3 +61,10 @@
 - [x] 阶段5 批次3 设计缺口:群组成员管理(GRP_ADD/KICK/LEAVE 0x21-0x23+owner 闸+50 上限)、附件挂接(ERR_FILE_NOT_READY)、设备列表/撤销/改密(除当前全端下线)、邀请核销入口、agent 登录(Q11 scope)、缩略图两档(Q12)、下载鉴权=会话成员(§5.4)、水位四档监控、审计轮转+WAL 定时接线、节点掉线 CLOSE(ERR_NODE_OFFLINE)、UDP 伪连接转发(Q6)、Q7 默认回环——2026-10-17 全量 21 包+7 包 -race 绿
 - [x] 阶段5 追加:服务 grant 客户端接口(grants 写路径+POST/GET/DELETE /v1/grants,仅资源属主签发/仅签发者撤销;STREAM_OPEN 消费=属主 OR grant 命中)——2026-10-17 落地;大文件分流 50MB 引导=前端项目职责(后端裁决已在 DESIGN §4)
 - [ ] 遗留小项(从阶段3顺延):魔法数字收敛进 config(holdDays/uploadGraceS/readyGraceS/gcTickS/备份周期等)并同步 PARAMS;MustJSONFrame 序列化失败 recover 兜底
+
+## 终审缺口(docs/review-20261016/AUDIT-20261017.md,2026-10-17)
+- [ ] shares/nodes 表消费:挂载发现(资源→节点定位)+共享目录 ACL=会话(bind_conv)——设计承诺未落
+- [ ] §5.2 网页 HTTP 七层代理(现仅四层字节中继)
+- [ ] 审计查询 HTTP 端点+node_register/stream_open 事件落审计;幂等窗 30 天服务端裁剪任务
+- [ ] grant 委托凭证签名+cnf 首用绑定(§6 两段式补全);ERR_DIRECT_FAILED 可观测
+- [ ] 小项:ver 不符处理对齐勘误、§7 码表回填 28 码正名、retryable 分层口径注明、handlePong 死代码清理、TV-05 描述改「交错」、store 边角补测
