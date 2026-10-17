@@ -62,7 +62,7 @@
 - [x] 阶段5 追加:服务 grant 客户端接口(grants 写路径+POST/GET/DELETE /v1/grants,仅资源属主签发/仅签发者撤销;STREAM_OPEN 消费=属主 OR grant 命中)——2026-10-17 落地;大文件分流 50MB 引导=前端项目职责(后端裁决已在 DESIGN §4)
 - [ ] 遗留小项(从阶段3顺延):魔法数字收敛进 config(holdDays/uploadGraceS/readyGraceS/gcTickS/备份周期等)并同步 PARAMS;MustJSONFrame 序列化失败 recover 兜底
 
-## 终审缺口(docs/review-20261016/AUDIT-20261017.md,2026-10-17)
+## 终审缺口(docs/audit-20261017/AUDIT-20261017.md,2026-10-17)
 - [ ] shares/nodes 表消费:挂载发现(资源→节点定位)+共享目录 ACL=会话(bind_conv)——设计承诺未落
 - [ ] §5.2 网页 HTTP 七层代理(现仅四层字节中继)
 - [ ] 审计查询 HTTP 端点+node_register/stream_open 事件落审计;幂等窗 30 天服务端裁剪任务
