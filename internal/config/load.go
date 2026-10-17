@@ -43,6 +43,10 @@ func Default() *Config {
 		GCReadyGrace:       Duration{48 * time.Hour},      // Q13:ready∧引用0 超 48h
 		GCHoldDuration:     Duration{30 * 24 * time.Hour}, // Q13:hold=30 天,对齐幂等窗
 		TombstoneRetention: Duration{30 * 24 * time.Hour}, // Q13:tombstone 30 天后物理删
+		// E-5C 收敛:与收敛前代码硬编码逐字一致;须同步 PARAMS.md。
+		UploadGraceHours: 24,   // §5.2/Q13:uploading 超 24h 归 GC
+		ReadyGraceHours:  48,   // §5.2/Q13:ready∧引用0 超 48h(整数小时写法,gc_ready_grace 为主)
+		GCTickSeconds:    3600, // §5.2:GC 扫描周期 1h
 	}
 
 	// ---- 凭证 TTL(PARAMS 凭证与 PKI 节 / PROTOCOL §3.1/§3.2/§3、Q10、§4.2) ----
@@ -86,6 +90,13 @@ func Default() *Config {
 	// ---- Q15 三层字节限速:L3 节点档出口速率(= 出口标称 × 80%,默认 100Mbps 示例)----
 	c.BWLimit = BWLimit{
 		NodeBulkBps: 10 * MiB, // 10MB/s 占位 = 100Mbps 出口 × 80% 示例;须按实际出口重算并同步 PARAMS.md
+	}
+
+	// ---- 运维:定时冷备(E-5C 收敛:原 main.go 硬编码 24h / Prune 7 份)----
+	// 需同步 PARAMS.md。
+	c.Backup = Backup{
+		EveryHours: 24, // 冷备周期 24h 一档
+		KeepCopies: 7,  // 滚动保留 7 份
 	}
 	return c
 }
@@ -190,6 +201,16 @@ func (c *Config) Validate() error {
 	// 负值语义含混,直接拒)。
 	if c.BWLimit.NodeBulkBps < 0 {
 		return fmt.Errorf("config: node_bulk_bps %d 非法(Q15 须 ≥0,0=不限)", c.BWLimit.NodeBulkBps)
+	}
+	// E-5C 收敛字段:0=用默认(使用点回落 PARAMS 拍板值),负值非法(与 node_bulk_bps
+	// 同风格:0 是「未配置」的合法表达,负数只可能是笔误)。
+	if c.Files.UploadGraceHours < 0 || c.Files.ReadyGraceHours < 0 || c.Files.GCTickSeconds < 0 {
+		return fmt.Errorf("config: upload_grace_hours/ready_grace_hours/gc_tick_seconds 须 ≥0(0=默认),实际 %d/%d/%d",
+			c.Files.UploadGraceHours, c.Files.ReadyGraceHours, c.Files.GCTickSeconds)
+	}
+	if c.Backup.EveryHours < 0 || c.Backup.KeepCopies < 0 {
+		return fmt.Errorf("config: backup.every_hours/keep_copies 须 ≥0(0=默认),实际 %d/%d",
+			c.Backup.EveryHours, c.Backup.KeepCopies)
 	}
 	return nil
 }

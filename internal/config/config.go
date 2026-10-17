@@ -50,6 +50,7 @@ type Config struct {
 	PKI        PKI      `json:"pki"`          // PARAMS「凭证与 PKI 节」
 	DB         DB       `json:"db"`           // PARAMS Q8
 	BWLimit    BWLimit  `json:"bw_limit"`     // PARAMS Q15 三层字节限速(节点档出口)
+	Backup     Backup   `json:"backup"`       // PARAMS 运维节:定时冷备周期/保留份数
 	Shutdown   Duration `json:"shutdown_timeout"`
 }
 
@@ -74,9 +75,32 @@ type Files struct {
 	HardCapBytes       int64    `json:"hard_cap_bytes"`      // 4GB 硬顶
 	UserQuotaBytes     int64    `json:"user_quota_bytes"`    // 2GiB/人
 	ChunkSizeBytes     int64    `json:"chunk_size_bytes"`    // 8MiB/片(PARAMS Q4)
-	GCReadyGrace       Duration `json:"gc_ready_grace"`      // 168h?不——48h:ready∧引用0 超此时长 GC(Q13)
-	GCHoldDuration     Duration `json:"gc_hold_duration"`    // 720h=30 天 hold,对齐幂等窗(Q13)
+	GCReadyGrace       Duration `json:"gc_ready_grace"`      // 48h:ready∧引用0 超此时长 GC(Q13);GC 实际读它(主)
+	GCHoldDuration     Duration `json:"gc_hold_duration"`    // 720h=30 天 hold,对齐幂等窗(Q13);hold/expect_message 共用
 	TombstoneRetention Duration `json:"tombstone_retention"` // 30 天删除墓碑期(Q13)
+
+	// 需同步 PARAMS.md:以下三项由审计 E-5C 从代码硬编码收敛而来(原
+	// handlers.go uploadGraceS、gc.go readyGraceS/gcTickS),默认值与收敛前逐字一致。
+	// 0=用默认(装配/GC 侧回落),负值被 Validate 拒。
+	//
+	// PARAMS 锚点:§5.2/Q13「uploading 超 24h 未 complete → GC 回收」。
+	UploadGraceHours int `json:"upload_grace_hours"`
+	// PARAMS 锚点:§5.2/Q13「ready∧引用 0 超 48h → GC 回收」的整数小时写法。
+	// 生效优先级:gc_ready_grace(时长写法,主)> 本字段;两者默认同为 48h。
+	// 需同步 PARAMS.md。
+	ReadyGraceHours int `json:"ready_grace_hours"`
+	// PARAMS 锚点:§5.2 GC 扫描周期 1h(3600s)。需同步 PARAMS.md。
+	GCTickSeconds int `json:"gc_tick_seconds"`
+}
+
+// Backup —— PARAMS 运维节:VACUUM INTO 冷备快照的调度与滚动保留。
+// 由审计 E-5C 从 cmd/imtreed/main.go 硬编码(24h 周期 / Prune 保留 7 份)收敛而来,
+// 默认值与收敛前逐字一致;0=用默认,负值被 Validate 拒。需同步 PARAMS.md。
+type Backup struct {
+	// PARAMS 锚点:冷备周期 24h 一档。需同步 PARAMS.md。
+	EveryHours int `json:"every_hours"`
+	// PARAMS 锚点:滚动保留 7 份(backup.Prune keep)。需同步 PARAMS.md。
+	KeepCopies int `json:"keep_copies"`
 }
 
 // Tokens —— PARAMS「凭证与 PKI 参数」+ PROTOCOL §3.1/§3.2:

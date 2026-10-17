@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime/debug"
 	"sync"
 
 	"imtree/internal/frame"
@@ -346,6 +347,16 @@ func (n *NodeCore) handleData(s *session, f *frame.Frame) {
 // pumpLocalToCloud 本地连接 → 云:循环读块并写 DATA 帧,帧头 RID 用该桥的 prid
 // (云端按此归属回流);读 EOF/错误 = 本地侧收敛,关桥并尽力通告 CLOSE。
 func (n *NodeCore) pumpLocalToCloud(s *session, b *bridge) {
+	// goroutine 入口 recover 纵深:单条服务流的泵 panic(MustJSONFrame/
+	// NewDataFrame 构造或本地连接异常)只收敛该桥,不许杀节点进程。
+	defer func() {
+		if r := recover(); r != nil {
+			n.logger().Error("noded: 上行泵 panic,收敛桥", "prid", b.prid,
+				"stream", b.streamID, "panic", r, "stack", string(debug.Stack()))
+			s.removeBridge(b)
+			b.shutdown()
+		}
+	}()
 	buf := make([]byte, bridgeChunk)
 	for {
 		select {

@@ -258,3 +258,46 @@ func TestConfigValidateLowerBoundsMatrix(t *testing.T) {
 		})
 	}
 }
+
+// TestE5CParamsDefaults 审计 E-5C:从代码硬编码收敛进 config 的参数,默认值必须
+// 与收敛前逐字一致(24h uploading / 48h ready / 1h tick / 24h 备份 / 7 份),
+// 且 0=用默认(合法)、负数被拒(与 node_bulk_bps 同风格)。
+func TestE5CParamsDefaults(t *testing.T) {
+	c := Default()
+	if c.Files.UploadGraceHours != 24 {
+		t.Errorf("upload_grace_hours = %d,期望 24(E-5C 原 uploadGraceS=24*3600)", c.Files.UploadGraceHours)
+	}
+	if c.Files.ReadyGraceHours != 48 || c.Files.GCReadyGrace.Duration != 48*time.Hour {
+		t.Errorf("ready 宽限 = %dh / %v,期望 48(原 readyGraceS=48*3600)",
+			c.Files.ReadyGraceHours, c.Files.GCReadyGrace.Duration)
+	}
+	if c.Files.GCTickSeconds != 3600 {
+		t.Errorf("gc_tick_seconds = %d,期望 3600(原 gcTickS)", c.Files.GCTickSeconds)
+	}
+	if c.Backup.EveryHours != 24 || c.Backup.KeepCopies != 7 {
+		t.Errorf("backup = %dh/%d 份,期望 24/7(原 main.go 硬编码)", c.Backup.EveryHours, c.Backup.KeepCopies)
+	}
+
+	// 0=用默认:合法(使用点回落)。
+	zero := Default()
+	zero.Files.UploadGraceHours, zero.Files.ReadyGraceHours, zero.Files.GCTickSeconds = 0, 0, 0
+	zero.Backup.EveryHours, zero.Backup.KeepCopies = 0, 0
+	if err := zero.Validate(); err != nil {
+		t.Errorf("0 应表示「用默认」而非非法: %v", err)
+	}
+
+	// 负值:笔误,必须拒。
+	for name, mutate := range map[string]func(*Config){
+		"upload_grace_hours 负": func(c *Config) { c.Files.UploadGraceHours = -1 },
+		"ready_grace_hours 负":  func(c *Config) { c.Files.ReadyGraceHours = -1 },
+		"gc_tick_seconds 负":    func(c *Config) { c.Files.GCTickSeconds = -1 },
+		"backup.every_hours 负": func(c *Config) { c.Backup.EveryHours = -1 },
+		"backup.keep_copies 负": func(c *Config) { c.Backup.KeepCopies = -1 },
+	} {
+		bad := Default()
+		mutate(bad)
+		if err := bad.Validate(); err == nil {
+			t.Errorf("%s: 期望 Validate 拒绝负值,实际通过", name)
+		}
+	}
+}

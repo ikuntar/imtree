@@ -60,11 +60,11 @@
 - [x] 阶段4 批次4:D2 top15 测试全落地(auth proof/argon2/并发双花/refresh 重用、files hold/分片边界、store GC 判据矩阵/Checkpoint/IntegrityCheck、api 非成员闸/STREAM_OPEN 授权/队列契约、audit SQL 链篡改检出、pki KeyRing 轮换、frame Validate 全覆盖+Fuzz)+PoC 转正式回归+PROTOCOL 对齐(码段/rid 生命周期/帧边界/重放声明/并发背压/版本协商/未知 enum/心跳唯一化/重连语义/§7 retryable+断连清单/ERR_PROTOCOL_STATE 拆码)——2026-10-16 全量 21 包+8 包 -race 绿
 - [x] 阶段5 批次3 设计缺口:群组成员管理(GRP_ADD/KICK/LEAVE 0x21-0x23+owner 闸+50 上限)、附件挂接(ERR_FILE_NOT_READY)、设备列表/撤销/改密(除当前全端下线)、邀请核销入口、agent 登录(Q11 scope)、缩略图两档(Q12)、下载鉴权=会话成员(§5.4)、水位四档监控、审计轮转+WAL 定时接线、节点掉线 CLOSE(ERR_NODE_OFFLINE)、UDP 伪连接转发(Q6)、Q7 默认回环——2026-10-17 全量 21 包+7 包 -race 绿
 - [x] 阶段5 追加:服务 grant 客户端接口(grants 写路径+POST/GET/DELETE /v1/grants,仅资源属主签发/仅签发者撤销;STREAM_OPEN 消费=属主 OR grant 命中)——2026-10-17 落地;大文件分流 50MB 引导=前端项目职责(后端裁决已在 DESIGN §4)
-- [ ] 遗留小项(从阶段3顺延):魔法数字收敛进 config(holdDays/uploadGraceS/readyGraceS/gcTickS/备份周期等)并同步 PARAMS;MustJSONFrame 序列化失败 recover 兜底
+- [x] 遗留小项(从阶段3顺延):魔法数字收敛进 config、MustJSONFrame recover 兜底——已随 2026-10-17 小项收口
 
 ## 终审缺口(docs/audit-20261017/AUDIT-20261017.md,2026-10-17)
 - [x] shares/nodes 表消费:挂载发现(GET /v1/shares)+共享目录 ACL=会话(bind_conv 成员第三放行路径)+node_register/stream_open 落审计——2026-10-17
 - [x] §5.2 网页 HTTP 七层代理(/proxy/ 反代+流式拨号,Bearer L2+canConnect,404 不泄露/502 离线)——2026-10-17
 - [x] 审计查询端点(GET /v1/admin/audit+chain_ok);幂等窗 30 天服务端判定(created_at 限窗,ux 索引放宽迁移)——2026-10-17
 - [x] grant cnf 设备绑定(可选 device_pubkey,指纹归一比对;会话公钥接通后自动启用)+ERR_DIRECT_FAILED 可观测(clid 降级出口)——2026-10-17
-- [ ] 小项:ver 不符处理对齐勘误、handlePong 死代码清理、魔法数字收敛进 config、MustJSONFrame recover 兜底、store 边角补测(§7 码表回填/retryable 分层/TV-05 描述已修)
+- [x] 小项:ver 不符处理对齐勘误(不发 ERR 直接断连)、handlePong 死代码清理、魔法数字收敛进 config(HoldDays/UploadGraceHours/ReadyGraceHours/GCTickSeconds/Backup 节,PARAMS 已同步)、MustJSONFrame recover 兜底(goroutine 入口)、store 边角补测——2026-10-17 全量 22 包+5 包 -race 绿

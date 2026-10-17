@@ -164,7 +164,8 @@ func run() error {
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
-		files.NewGCer(filesH).Run(ctx) // GC 循环(PROTOCOL §5.2/Q13)
+		// GC 扫描周期读 config(Files.GCTickSeconds,默认 3600s;E-5C 前为包内常量)。
+		files.NewGCer(filesH, time.Duration(cfg.Files.GCTickSeconds)*time.Second).Run(ctx)
 	}()
 
 	// 横切装配:限速器(分项令牌桶,档位可配)+审计哈希链(nil 语义的对立面)
@@ -200,7 +201,9 @@ func run() error {
 	ps, pu, _ := bwlimit.DefaultQ15()
 	const bwBurst = 64 << 10 // 统一突发上限 64KiB(PARAMS Q15 拍板值)
 	apiSrv.SetBWLimit(bwlimit.New(ps, pu, cfg.BWLimit.NodeBulkBps, bwBurst))
-	// 定时冷备:VACUUM INTO 快照,滚动保留 7 份(运维节/PARAMS;24h 一档)。
+	// 定时冷备:VACUUM INTO 快照,滚动保留 cfg.Backup.KeepCopies 份(默认 7),
+	// 周期 cfg.Backup.EveryHours(默认 24h)。两者 E-5C 前硬编码在 main,现读 config
+	// (0=用默认,负值 Validate 已拒)。
 	// 经 bgWG 纳管,关停时同 GC 一起被同步等待。
 	bgWG.Add(1)
 	go func() {
@@ -210,6 +213,14 @@ func run() error {
 			return err
 		}
 		dest := filepath.Join(cfg.DataDir, "backups")
+		every := time.Duration(cfg.Backup.EveryHours) * time.Hour
+		if every <= 0 {
+			every = 24 * time.Hour // PARAMS 默认 24h 一档
+		}
+		keep := cfg.Backup.KeepCopies
+		if keep <= 0 {
+			keep = 7 // PARAMS 默认保留 7 份
+		}
 		run := func() {
 			p, err := backup.Do(ctx, exec, dest, time.Now())
 			if err != nil {
@@ -222,11 +233,11 @@ func run() error {
 			} else if werr := backup.WriteManifest(p+".manifest.json", m); werr != nil {
 				logger.Warn("manifest 写入失败", "err", werr)
 			}
-			n, _ := backup.Prune(dest, 7)
+			n, _ := backup.Prune(dest, keep)
 			logger.Info("备份完成", "path", p, "pruned", n)
 		}
 		run() // 启动即首备
-		t := time.NewTicker(24 * time.Hour)
+		t := time.NewTicker(every)
 		defer t.Stop()
 		for {
 			select {

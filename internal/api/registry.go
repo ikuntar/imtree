@@ -12,6 +12,8 @@ package api
 
 import (
 	"errors"
+	"log"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -244,6 +246,14 @@ func frameWireSize(f *frame.Frame) int {
 
 // writeLoop 消费队列写线上;写失败/写超时=对端已断,关会话。
 func (s *Session) writeLoop() {
+	// goroutine 入口 recover 纵深(与 dispatchSafe 互补):frame.WriteFrame /
+	// MustJSONFrame 构造路径若 panic,只收尾本连接(Close 幂等),不许杀进程。
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("api: writer goroutine panic,已关闭会话: %v\n%s", r, debug.Stack())
+			s.Close()
+		}
+	}()
 	for {
 		select {
 		case <-s.closed:

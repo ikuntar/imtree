@@ -80,7 +80,9 @@ func (srv *Server) ServeConn(conn Conn) *Session {
 		f, err := frame.ReadFrame(conn)
 		if err != nil {
 			if err != io.EOF {
-				srv.failFrame(sess, f, err) // §7:坏帧/超限/版本不符 → ERR 后断连
+				// §7:坏帧/超限 → 回 ERR 后断连;帧头版本不符 → 只断连不回 ERR
+				// (2026-10-16 勘误,见 failFrame 注释)。
+				srv.failFrame(sess, f, err)
 			}
 			return sess // 帧边界干净 EOF=正常关闭
 		}
@@ -111,12 +113,20 @@ func negotiateTransport(conn Conn) error {
 }
 
 // failFrame 读帧错误的 §7 映射:错误串已含断连语义,回完 ERR 即返回断连。
+//
+// 例外(2026-10-16 协议勘误·主版本协商失败):帧头 ver≠Version 时**不发 ERR**,
+// 只记日志后直接断连——对端发来的正是本端不支持的 ver,它大概率也无法解析
+// 本端组帧,回帧只是把无意义字节塞给一个即将失同步的连接。策略与 transport
+// 首字节协商失败一致(server.go negotiateTransport:只 log 后返回=连接关闭)。
+// ERR_VERSION_MISMATCH 帧的适用范围收窄为 AUTH.proto_version 超窗(握手层
+// 协商失败,对端已是能解析本端帧的合法版本,见 errors.go authErrToCode)。
 func (srv *Server) failFrame(sess *Session, f *frame.Frame, err error) {
+	if errors.Is(err, frame.ErrVersionMismatch) {
+		log.Printf("api: 帧头主版本不支持,按勘误直接断连(不发 ERR): %v", err)
+		return
+	}
 	code := ErrBadFrameCode
-	switch {
-	case errors.Is(err, frame.ErrVersionMismatch):
-		code = ErrVersionMismatchCode
-	case errors.Is(err, frame.ErrFrameTooLarge):
+	if errors.Is(err, frame.ErrFrameTooLarge) {
 		code = ErrFrameTooLargeCode
 	}
 	rid := uint32(0)

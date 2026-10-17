@@ -10,6 +10,7 @@
   L1 单 bulk 流 1MB/s;L2 单用户 bulk 聚合 2MB/s(key=user,防多分片绕过);L3 全节点 bulk 总额=出口标称×80%(留 20% 给交互+ACK;落地=config.BWLimit.NodeBulkBps,默认 10MB/s 占位,部署须按出口标称 80% 配);交互面(消息/控制)不限字节
 - 并发:每用户 in-flight bulk ≤3(FIFO 排队,队列≤20,满拒并回队列位置);每节点中继流 ≤8;预估排队 >10min 提示改走云盘
 - 连接生命周期(2026-10-16 整改批次2 拍板):会话发送队列上限 256 帧或 8MiB(先到者,超限回 ERR_QUEUE_FULL 后真断连);写 deadline 30s/帧;服务端主动心跳 interval 15s,连续 3 周期无入站/无 PONG → 先 CLOSE(ERR_STREAM_TIMEOUT) 再拆连接;读 deadline=3×interval(防 slowloris);并发连接上限 MaxConns 1024 / PerIPConns 64(0=不限,config 可调)
+- 文件 GC/备份参数(2026-10-17 魔法数字收敛):Files.HoldDays 30(幂等 hold)/UploadGraceHours 24/ReadyGraceHours 48/GCTickSeconds 3600;Backup.EveryHours 24/KeepCopies 7(均为 config 字段,0=默认)
 - 体验锚点:10Mbps 独享 100MB≈1.8min;3 并发各≈4.9min 且消息延迟不受影响
 
 ## 网络判定与 UDP(Q5/Q6)

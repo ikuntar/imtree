@@ -4,7 +4,7 @@
 //	POST /files                     initiate(预检:大小/配额/水位)
 //	PUT  /files/{id}/chunks/{idx}   分片上传(同 idx 覆盖=断点续传,§5.1)
 //	POST /files/{id}/complete       整体 sha256 校验→ready;失败回 bad_chunks
-//	POST /files/{id}/hold           outbox 续命 30 天(Q13)
+//	POST /files/{id}/hold           outbox 续命 GCHoldDuration(默认 30 天,Q13)
 //	POST /files/{id}/release        主动解 hold(Q13)
 //	GET  /files/{id}                下载(鉴权=属主或已挂接文件的会话成员,§5.4)
 //	GET  /files/{id}/thumb?size=256|1024  服务端缩略图(Q12,鉴权同下载)
@@ -38,11 +38,12 @@ import (
 )
 
 // 协议常量(§5.1/§7;PARAMS 未给配置项的钉死值,注释锚点)。
+// 宽限/周期类参数已收敛进 config(E-5C):见 config.Files.UploadGraceHours /
+// ReadyGraceHours / GCTickSeconds / GCHoldDuration,此处不再保留同名常量。
 const (
 	// headerUser    = "X-Imtree-User" // [已废弃]旧占位头;红线①后走 Bearer token,勿再用
-	uploadGraceS  = 24 * 3600 // uploading 超 24h 归 GC(Q13/§5.1;config 暂无此参)
-	bodyLimitJSON = 64 << 10  // initiate/complete JSON 体上限(防御)
-	hex64         = 64        // sha256 hex 长度
+	bodyLimitJSON = 64 << 10 // initiate/complete JSON 体上限(防御)
+	hex64         = 64       // sha256 hex 长度
 )
 
 // InitiateRequest POST /files 请求体(§5.1;mime 为 v1 扩展字段,缺省 octet-stream)。
@@ -207,7 +208,7 @@ func validFileID(id string) bool {
 // ERR_FILE_TOO_LARGE/413,见 errors.go 注) → ③ 磁盘水位 ≥90% 或剩余 <2G
 // → ERR_STORAGE_FULL/507(Q14:按 Content-Length 即声明 size 预检,不足不落 uploading,
 // §5.1 状态机图) → ④ 用户配额(默认 2G)→ ERR_QUOTA_EXCEEDED/507(§7 区分个人 vs 全局)。
-// expect_message=true → 自动 hold 30 天(config.Files.GCHoldDuration,Q13)。
+// expect_message=true → 自动 hold config.Files.GCHoldDuration(默认 30 天,Q13)。
 func (h *Handler) initiate(w http.ResponseWriter, r *http.Request) {
 	uid, e := h.user(r)
 	if e != nil {
@@ -587,9 +588,9 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
 
 // --------------------------------------------------------- hold/release/download
 
-const holdDays = 30 // outbox 续命 30 天(Q13,对齐 client_msg_id 幂等窗)
-
-// hold POST /files/{id}/hold:续命 30 天,GC 免疫(TV-09);重复 hold 顺延(幂等)。
+// hold POST /files/{id}/hold:续命 config.Files.GCHoldDuration(默认 30 天,对齐
+// client_msg_id 幂等窗 Q13),GC 免疫(TV-09);重复 hold 顺延(幂等)。
+// E-5C:原 holdDays=30 与 initiate 的 cfg.Files.GCHoldDuration 双源,已统一。
 func (h *Handler) hold(w http.ResponseWriter, r *http.Request, id string) {
 	uid, e := h.user(r)
 	if e != nil {
@@ -609,7 +610,9 @@ func (h *Handler) hold(w http.ResponseWriter, r *http.Request, id string) {
 		writeErr(w, newErr(ErrFileRecycled, "文件已回收,hold 无效(§5.2;引导重传)"))
 		return
 	}
-	until := h.clock().Add(holdDays * 24 * time.Hour).Unix()
+	// 续命量读 config.Files.GCHoldDuration(与 initiate 的 expect_message hold 同源;
+	// 0 会在 Validate 被拒,故此处直接用)。
+	until := h.clock().Add(h.cfg.Files.GCHoldDuration.Duration).Unix()
 	// reason=manual(用户主动 hold):store.HoldFile 枚举只认 manual|expect_message,
 	// 原传 "outbox" 不在枚举内 → HoldFile 恒返错 → hold 端点 500(修复)。
 	if err := h.db.HoldFile(r.Context(), id, until, "manual"); err != nil {

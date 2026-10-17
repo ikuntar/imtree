@@ -8,6 +8,8 @@ package api
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"log"
+	"runtime/debug"
 	"sync/atomic"
 	"time"
 
@@ -49,6 +51,14 @@ func (s *Session) startHeartbeat() {
 // 个周期无任何入站帧 → 心跳失联收尾。入站活动(含客户端 PONG)由读循环
 // noteInbound 打点。
 func (s *Session) heartbeatLoop(interval time.Duration) {
+	// goroutine 入口 recover 纵深(与 dispatchSafe 互补):serverPingFrame/
+	// Enqueue 内的 MustJSONFrame 序列化若 panic,只收尾本会话,不许杀进程。
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("api: heartbeat goroutine panic,已关闭会话: %v\n%s", r, debug.Stack())
+			s.Close()
+		}
+	}()
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	misses := 0
@@ -91,11 +101,9 @@ func (s *Session) onHeartbeatTimeout() {
 	s.Close()
 }
 
-// handlePong 客户端 PONG(§2.3;rid 回填)。入站活动已在读循环计数;此处显式
-// 触碰一次覆盖直调路径,不回帧、不断连。
-func (srv *Server) handlePong(sess *Session, f *frame.Frame) {
-	sess.noteInbound()
-}
+// PONG(0x03)没有专用 handler:入站活动计数已由读循环逐帧 noteInbound 覆盖
+// (见 server.go ServeConn),这里不留 dead code(此前 handlePong 无分发调用点)。
+// PONG 因此落 dispatch default 的未知帧容忍面(只计数、不回帧、不断连)。
 
 // lastInboundAt / noteInbound 入站活动时间戳(纳秒;原子读写)。
 func (s *Session) lastInboundAt() int64 { return s.lastInbound.Load() }

@@ -264,7 +264,7 @@ func TestTV09HoldGCImmune(t *testing.T) {
 	}
 	// 拨钟 49h(超 48h 宽限)后跑一轮 GC
 	*now = now.Add(49 * time.Hour)
-	gc := NewGCer(h)
+	gc := NewGCer(h, 0) // tick=0 → 兜底 1h(测试只调 Once,不用 ticker)
 	gc.logf = func(string, ...any) {}
 	if n := gc.Once(context.Background()); n != 1 {
 		t.Fatalf("GC 应回收恰 1 个(F2),实际 %d", n)
@@ -298,7 +298,7 @@ func TestDownloadStateGuards(t *testing.T) {
 	}
 	now := clockOf(t, h)
 	*now = now.Add(49 * time.Hour)
-	gc := NewGCer(h)
+	gc := NewGCer(h, 0) // tick=0 → 兜底 1h(测试只调 Once,不用 ticker)
 	gc.logf = func(string, ...any) {}
 	gc.Once(context.Background())
 	code, body = do(t, h, http.MethodGet, "/files/"+id, "u1", nil)
@@ -395,7 +395,7 @@ func TestGCCompleteRaceKeepsMain(t *testing.T) {
 		t.Fatalf("分片: %d %s", code, body)
 	}
 	*now = now.Add(25 * time.Hour) // 造龄:令其成为 uploading 超 24h 的 GC 候选
-	gc := NewGCer(h)
+	gc := NewGCer(h, 0)            // tick=0 → 兜底 1h(测试只调 Once,不用 ticker)
 	gc.logf = func(string, ...any) {}
 	// 候选快照后、抢占前,complete 抢先完成(模拟并发会话恰在 GC 本轮完成合并)。
 	gc.beforeDelete = func(gid string) {
@@ -439,7 +439,7 @@ func TestGCReapsExpiredUploading(t *testing.T) {
 		t.Fatalf("分片: %d %s", code, body)
 	}
 	*now = now.Add(25 * time.Hour)
-	gc := NewGCer(h)
+	gc := NewGCer(h, 0) // tick=0 → 兜底 1h(测试只调 Once,不用 ticker)
 	gc.logf = func(string, ...any) {}
 	if n := gc.Once(context.Background()); n != 1 {
 		t.Fatalf("超 24h 未完成的 uploading 应被回收 1 个,实际 %d", n)
