@@ -181,6 +181,11 @@ func (h *Handler) thumb(w http.ResponseWriter, r *http.Request, id string) {
 		writeErr(w, e)
 		return
 	}
+	// 限速闸(补线):与 download 同一 KindHTTP 档(缩略图常被列表页大批拉取,
+	// 但仍是逐请求端点;审计不重复记——权限同 download,派生读由下载事件覆盖)。
+	if !h.gate(w, uid, h.allowIn) {
+		return
+	}
 	if !validFileID(id) {
 		writeErr(w, newErr(ErrFileNotFound, "file_id 非法"))
 		return

@@ -53,7 +53,7 @@
 残余攻击面(防不住,明示):凭证被偷后时效内被用、网关/后端 0day、云主机被入侵、
 七层代理处明文可见、元数据(谁/何时/多大)不防护。
 
-## 7. 数据模型(12 表)
+## 7. 数据模型(12 表 + 运行期 2 表:auth 层 l1_codes/issued_tokens,共 14,见 db/schema.sql)
 users(id,name,pass_hash) · devices(id,user_id,token_hash,last_seen,ua) ·
 conversations(id,type[p2p|grp],seq) · conversation_members(conv_id,user_id,role,last_read_seq) ·
 messages(conv_id,seq,sender_id,client_msg_id,body,head) PK(conv_id,seq) ·

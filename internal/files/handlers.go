@@ -87,20 +87,62 @@ type Handler struct {
 	diskLogf  func(format string, args ...any)
 }
 
-// SetLimiter 注入分项限速器(nil=不启用;initiate/分片 PUT 入口用 KindUpload)。
+// 审计动作词表扩展(注意:schema 注释约定词表由应用层枚举;audit 包只导出
+// 登录/授权/邀请/管理/节点/流 通用集)。上传=资源进入服务端、下载=资源离开
+// 服务端,两者都是 Q9 安全事件,故落 security=true(必录,不受非安全开关影响)。
+const (
+	ActionFileUpload   = "file_upload"
+	ActionFileDownload = "file_download"
+)
+
+// SetLimiter 注入分项限速器(nil=不启用)。档位:
+//   - KindUpload(操作者维度 10/min):上传写路径 initiate/分片 PUT;
+//   - KindHTTP  (操作者维度 240/min):其余逐请求端点 complete/hold/release/
+//     download/thumb(见 allowIn)。
 func (h *Handler) SetLimiter(l *ratelimit.Limiter) { h.limiter = l }
 
-// SetAudit 注入审计日志器(nil=不启用;hold/release 落 admin_op)。
+// SetAudit 注入审计日志器(nil=不启用;initiate/download 落安全事件,
+// hold/release 落 admin_op)。
 func (h *Handler) SetAudit(a *audit.Logger) { h.auditor = a }
 
-// auditOp 落一条管理员/资源操作审计(security=false;失败只记日志不影响响应)。
-func (h *Handler) auditOp(actor, action, target string) {
+// auditOp 落一条资源操作审计(security=true 时必录;失败只记日志不影响响应)。
+func (h *Handler) auditOp(actor, action, target string, security bool) {
 	if h.auditor == nil {
 		return
 	}
-	if err := h.auditor.Log(actor, action, target, false); err != nil {
+	if err := h.auditor.Log(actor, action, target, security); err != nil {
 		log.Printf("files: 审计写入失败(%s): %v", action, err)
 	}
+}
+
+// allowKind 按档位取令牌(nil 安全:未注入限速器=放行)。
+func (h *Handler) allowKind(uid, kind string) (bool, int64) {
+	if h.limiter == nil {
+		return true, 0
+	}
+	return h.limiter.Allow(kind, uid)
+}
+
+// allowIn 逐请求端点防刷(KindHTTP,操作者维度;与 adminapi.allowIn 同模式)。
+// 适用:complete/hold/release/download/thumb。
+func (h *Handler) allowIn(uid string) (bool, int64) {
+	return h.allowKind(uid, ratelimit.KindHTTP)
+}
+
+// allowUpload 上传写路径限速(KindUpload,操作者维度;initiate 与分片 PUT 共用
+// 同一配额,一次上传会话的多片写不会各自独立放大额度)。
+func (h *Handler) allowUpload(uid string) (bool, int64) {
+	return h.allowKind(uid, ratelimit.KindUpload)
+}
+
+// gate 限速闸统一应答:拒绝时已写出 429 + ERR_RATE_LIMITED(after_ms),
+// 调用方直接 return 即可(allowIn/allowUpload 任选其一作为 allow)。
+func (h *Handler) gate(w http.ResponseWriter, uid string, allow func(string) (bool, int64)) bool {
+	ok, afterMs := allow(uid)
+	if !ok {
+		writeErr(w, errRateLimited(afterMs))
+	}
+	return ok
 }
 
 // NewHandler 组装 handler;blobStore 建在 <DataDir>/blobs。
@@ -217,11 +259,8 @@ func (h *Handler) initiate(w http.ResponseWriter, r *http.Request) {
 	}
 	// 限速闸(接线②):入口 Allow(KindUpload, userID);拒绝→429+JSON error
 	// (code=ERR_RATE_LIMITED、after_ms 平铺于 error 对象,retryable=true)。
-	if h.limiter != nil {
-		if ok, afterMs := h.limiter.Allow(ratelimit.KindUpload, uid); !ok {
-			writeErr(w, errRateLimited(afterMs))
-			return
-		}
+	if !h.gate(w, uid, h.allowUpload) {
+		return
 	}
 	var req InitiateRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, bodyLimitJSON)).Decode(&req); err != nil {
@@ -288,6 +327,10 @@ func (h *Handler) initiate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, newErr(ErrInternal, "initiate 落库: "+err.Error()))
 		return
 	}
+	// 审计(Q9:上传=资源进入服务端,安全事件必录)。一次上传会话只记这一行:
+	// 分片 PUT/complete 属同一会话的高频数据面,不重复落审计(否则单片一条、
+	// 审计链被数据面噪声淹没)。
+	h.auditOp(uid, ActionFileUpload, "file:"+fileID, true)
 	chunkTotal := int((req.Size + chunkSize - 1) / chunkSize)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"file_id":     fileID,
@@ -377,11 +420,8 @@ func (h *Handler) putChunk(w http.ResponseWriter, r *http.Request, id, idxStr st
 		return
 	}
 	// 限速闸(接线②):分片 PUT 入口同用 KindUpload 配额(user 维度)。
-	if h.limiter != nil {
-		if ok, afterMs := h.limiter.Allow(ratelimit.KindUpload, uid); !ok {
-			writeErr(w, errRateLimited(afterMs))
-			return
-		}
+	if !h.gate(w, uid, h.allowUpload) {
+		return
 	}
 	if !validFileID(id) {
 		writeErr(w, newErr(ErrFileNotFound, "file_id 非法"))
@@ -467,6 +507,10 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
 	uid, e := h.user(r)
 	if e != nil {
 		writeErr(w, e)
+		return
+	}
+	// 限速闸(补线):complete 是逐请求控制面,按操作者计 KindHTTP 档。
+	if !h.gate(w, uid, h.allowIn) {
 		return
 	}
 	if !validFileID(id) {
@@ -597,6 +641,10 @@ func (h *Handler) hold(w http.ResponseWriter, r *http.Request, id string) {
 		writeErr(w, e)
 		return
 	}
+	// 限速闸(补线):hold 是逐请求控制面,按操作者计 KindHTTP 档。
+	if !h.gate(w, uid, h.allowIn) {
+		return
+	}
 	if !validFileID(id) {
 		writeErr(w, newErr(ErrFileNotFound, "file_id 非法"))
 		return
@@ -620,7 +668,7 @@ func (h *Handler) hold(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	// 审计(接线②):hold=资源操作,admin_op,security=false(非安全事件)。
-	h.auditOp(uid, audit.ActionAdminOp, "file:"+id)
+	h.auditOp(uid, audit.ActionAdminOp, "file:"+id, false)
 	writeJSON(w, http.StatusOK, map[string]any{"file_id": id, "status": row.Status, "hold_until": until})
 }
 
@@ -629,6 +677,10 @@ func (h *Handler) release(w http.ResponseWriter, r *http.Request, id string) {
 	uid, e := h.user(r)
 	if e != nil {
 		writeErr(w, e)
+		return
+	}
+	// 限速闸(补线):release 是逐请求控制面,按操作者计 KindHTTP 档。
+	if !h.gate(w, uid, h.allowIn) {
 		return
 	}
 	if !validFileID(id) {
@@ -644,7 +696,7 @@ func (h *Handler) release(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	// 审计(接线②):release=资源操作,admin_op,security=false。
-	h.auditOp(uid, audit.ActionAdminOp, "file:"+id)
+	h.auditOp(uid, audit.ActionAdminOp, "file:"+id, false)
 	writeJSON(w, http.StatusOK, map[string]any{"file_id": id, "hold_until": nil})
 }
 
@@ -654,6 +706,11 @@ func (h *Handler) download(w http.ResponseWriter, r *http.Request, id string) {
 	uid, e := h.user(r)
 	if e != nil {
 		writeErr(w, e)
+		return
+	}
+	// 限速闸(补线):下载是逐请求数据面,按操作者计 KindHTTP 档(240/min,
+	// 足够覆盖 Range 分段/相册批量,异常批量拉取被令牌桶挡住)。
+	if !h.gate(w, uid, h.allowIn) {
 		return
 	}
 	if !validFileID(id) {
@@ -680,6 +737,9 @@ func (h *Handler) download(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	defer f.Close()
 	w.Header().Set("ETag", `"`+row.SHA256+`"`)
+	// 审计(Q9:下载=资源离开服务端,安全事件必录)。属主与「已挂接文件的会话
+	// 成员」都会落一行,actor=实际请求者(非属主时即是越权可观测面)。
+	h.auditOp(uid, ActionFileDownload, "file:"+id, true)
 	http.ServeContent(w, r, id, time.Time{}, f) // ModTime 置零跳过日期条件
 }
 

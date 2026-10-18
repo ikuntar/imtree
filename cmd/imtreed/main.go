@@ -173,6 +173,7 @@ func run() error {
 	overrideRule(rules, ratelimit.KindConn, os.Getenv("IMTREE_LIMIT_CONN"))
 	overrideRule(rules, ratelimit.KindMsg, os.Getenv("IMTREE_LIMIT_MSG"))
 	overrideRule(rules, ratelimit.KindLogin, os.Getenv("IMTREE_LIMIT_LOGIN"))
+	overrideRule(rules, ratelimit.KindHTTP, os.Getenv("IMTREE_LIMIT_HTTP"))
 	lim := ratelimit.New(rules)
 	auditor, err := audit.New(audit.NewSQLStore(db.RawDB()))
 	if err != nil {
@@ -317,6 +318,7 @@ func run() error {
 		}
 		return cl.Sub, nil // 已是 "user:<id>" principal(与 services.Entry.Owner 同形态)
 	})
+	httpProxy.SetLimiter(lim) // 补线:/proxy/ 请求按操作者限速(KindHTTP)
 	tlsCfg, err := serverTLS(ca)
 	if err != nil {
 		return err
@@ -344,6 +346,7 @@ func run() error {
 		}),
 		adminapi.WithGrants(db),
 		adminapi.WithAudit(auditor), // Q9:管理面操作落审计 + GET /v1/admin/audit 查询面
+		adminapi.WithLimiter(lim),   // 补线:/v1/* 端点防刷(KindHTTP,按操作者)
 	))
 
 	srv := &http.Server{

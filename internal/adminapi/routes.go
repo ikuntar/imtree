@@ -80,7 +80,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, e)
 		return
 	}
-	if ok, afterMs := h.allowIn(uid); !ok { // 端点防刷(KindConn 档,§7 ERR_RATE_LIMITED)
+	if ok, afterMs := h.allowIn(uid); !ok { // 端点防刷(KindHTTP 档,§7 ERR_RATE_LIMITED)
 		writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
 		return
 	}

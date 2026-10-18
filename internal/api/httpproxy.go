@@ -30,12 +30,15 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"imtree/internal/audit"
 	"imtree/internal/frame"
+	"imtree/internal/ratelimit"
 	"imtree/internal/services"
 )
 
@@ -84,8 +87,11 @@ const (
 // HTTPProxy 网关侧 HTTP 七层代理(§5.2)。零值不可用,用 NewHTTPProxy 构造。
 type HTTPProxy struct {
 	srv     *Server
-	verify  func(token string) (principal string, err error) // L2 access token 校验注入
+	verify  func(token string) (string, error) // L2 access token 校验注入
 	timeout time.Duration
+	// 横切接线(补线,nil=不启用):/proxy/ 请求限速按操作者(principal)计。
+	// 复用 Server 注入的同一 Limiter 实例(档位 KindHTTP,240/min),不新造限速器。
+	limiter *ratelimit.Limiter
 	rp      *httputil.ReverseProxy
 }
 
@@ -160,6 +166,10 @@ func NewHTTPProxy(srv *Server) *HTTPProxy {
 // ("user:<id>",与 services.Entry.Owner 同形态)。未注入时代理 fail-closed 503。
 func (p *HTTPProxy) SetTokenVerifier(f func(token string) (string, error)) { p.verify = f }
 
+// SetLimiter 注入请求限速器(装配期;nil=不启用)。与 Server/files/adminapi
+// 共用同一 *ratelimit.Limiter 实例:按 principal(操作者)计 KindHTTP 档。
+func (p *HTTPProxy) SetLimiter(l *ratelimit.Limiter) { p.limiter = l }
+
 // SetTimeout 覆盖单请求总超时(测试/运维;<=0 表示保持默认)。
 func (p *HTTPProxy) SetTimeout(d time.Duration) {
 	if d > 0 {
@@ -188,6 +198,21 @@ func (p *HTTPProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="imtree"`)
 		writeProxyStatus(w, http.StatusUnauthorized)
 		return
+	}
+
+	// 限速闸(补线):按操作者取令牌,超限回 429 + Retry-After(秒,向上取整)。
+	// 位置在鉴权之后、路由/授权判定之前:既不给匿名探测者消耗他人配额的机会,
+	// 也不泄露服务是否存在(429 与 404 是两回事,但都不含服务信息)。
+	if p.limiter != nil {
+		if ok, afterMs := p.limiter.Allow(ratelimit.KindHTTP, principal); !ok {
+			secs := (afterMs + 999) / 1000
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
+			writeProxyStatus(w, http.StatusTooManyRequests)
+			return
+		}
 	}
 
 	svc, rest, ok := splitProxyPath(r.URL.Path)
@@ -330,6 +355,10 @@ func (srv *Server) DialStream(ctx context.Context, serviceID, principal string) 
 			c.Close() // 解绑 + 通知节点关流(节点侧幂等)
 			return nil, fmt.Errorf("httpproxy: 节点拒绝开流 %s(%s)", errCodeOf(f), serviceID)
 		}
+		// 审计(Q9:stream_open 属必录集)。HTTP 七层代理每请求开一条流,与帧面
+		// STREAM_OPEN 共用词表;detail 标注 via=http_proxy 便于区分来源(不含
+		// 请求路径/载荷,避免把浏览内容写进审计)。
+		srv.auditEvent(principal, audit.ActionStreamOpen, serviceID, `{"via":"http_proxy"}`, true)
 		return c, nil
 	case <-ctx.Done():
 		c.Close()

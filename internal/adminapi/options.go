@@ -18,7 +18,7 @@ func WithAudit(a *audit.Logger) Option {
 	return func(h *Handler) { h.auditor = a }
 }
 
-// WithLimiter 注入限速器(端点防刷,复用 KindConn 档按操作者计)。
+// WithLimiter 注入限速器(端点防刷,KindHTTP 档按操作者计;见 allowIn)。
 func WithLimiter(l *ratelimit.Limiter) Option {
 	return func(h *Handler) { h.limiter = l }
 }
@@ -85,9 +85,11 @@ func (h *Handler) auditOp(actor, action, target string, security bool) {
 }
 
 // allowIn 端点防刷(nil 安全;拒绝时 afterMs 可作响应退避)。
+// 档位=KindHTTP(操作者维度,120/min):/v1/* 是逐请求端点,不能套 KindConn
+// (那档语义是「建连」,5/min,会把一次页面加载误伤成 429)。
 func (h *Handler) allowIn(uid string) (bool, int64) {
 	if h.limiter == nil {
 		return true, 0
 	}
-	return h.limiter.Allow(ratelimit.KindConn, uid) // 复用连接档防刷(操作者维度)
+	return h.limiter.Allow(ratelimit.KindHTTP, uid)
 }

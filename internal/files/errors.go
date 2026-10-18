@@ -84,10 +84,11 @@ func (e *APIError) with(kv map[string]any) *APIError {
 	return e
 }
 
-// errRateLimited 限速命中(接线②):429 + after_ms 平铺进 error 对象
+// errRateLimited 限速命中(接线②/补线):429 + after_ms 平铺进 error 对象
 // (writeErr 把 Extra 并入 error,body 含 code=ERR_RATE_LIMITED/after_ms/retryable)。
+// 文案保持通用:同一构造器现在服务上传档(KindUpload)与逐请求档(KindHTTP)。
 func errRateLimited(afterMs int64) *APIError {
-	return newErr(ErrRateLimited, "上传请求超配额,按 after_ms 退避后重试(§7)").
+	return newErr(ErrRateLimited, "请求超配额,按 after_ms 退避后重试(§7)").
 		with(map[string]any{"after_ms": afterMs})
 }
 

@@ -41,7 +41,9 @@
 -- 未建表说明(避免发明,裁决未要求落库):UDP 4-tuple 伪连接表、presence/
 -- typing(内存,DESIGN §7)、限速计数(内存/Redis)、缩略图(files.thumbs_info
 -- 一列承载,Q12 "blurhash 不做(预留 info 字段)"→ blurhash 即预留于该 JSON)、
--- jti 黑名单(grants.revoked 列承载,短时效自愈,Q11/§6)。
+-- jti 黑名单:委托凭证行由 grants.revoked 承载(短时效自愈,Q11/§6);L2 会话
+-- 凭证的 jti 簿记现由 auth 包在运行期建 issued_tokens/l1_codes 承载,尚未收编
+-- 进本文件(2026-10-17 复核,见申报区 A10)——「12 表」口径按 A10 收敛。
 -- ============================================================================
 
 -- ----------------------------------------------------------------------------
@@ -69,7 +71,8 @@ CREATE TABLE users (
 CREATE TABLE devices (
   id                 TEXT PRIMARY KEY,
   user_id            TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  token_hash         TEXT,                    -- refresh token 哈希;吊销=置 NULL
+  token_hash         TEXT,                    -- refresh token 哈希;吊销现行实现=置空串
+                                              -- (auth: UPDATE token_hash=''),NULL/'' 均=无活跃凭证
   bound_pubkey       TEXT,                    -- 首用绑定的临时公钥(cnf);NULL=未首用
   bound_at           INTEGER,                 -- 首用绑定时间
   refresh_rotated_at INTEGER,                 -- 最近一次 refresh 轮换(重用检测辅助)
@@ -137,9 +140,17 @@ CREATE TABLE messages (
   created_at    INTEGER NOT NULL,
   PRIMARY KEY (conv_id, seq)
 );
--- client_msg_id 唯一索引 → 客户端重试去重(§7 判定点);幂等窗 30 天(§8)。
--- 注:SQLite 与 PG 的 UNIQUE INDEX 均忽略 NULL,无需 IS NOT NULL 子句。
-CREATE UNIQUE INDEX ux_messages_client_msg ON messages(conv_id, client_msg_id);
+-- client_msg_id 幂等(§7 判定点):判定口径是「30 天窗」而非永久唯一(§8 幂等
+-- 窗口),故这里必须是**普通(非唯一)索引**——只服务窗内探测:
+--   SELECT seq FROM messages WHERE conv_id=? AND client_msg_id=?
+--     AND created_at >= now-30d ORDER BY seq DESC LIMIT 1
+-- 幂等裁决在单写事务内「先查窗内再插」(store.InsertMessage /
+-- store.AttachFilesToMessage),单 writer 串行化即无竞态,不依赖 UNIQUE 约束。
+-- 命名用 ix_(非 ux_):存量库由 store.migrateIdempotencyWindow 执行
+-- DROP ux_messages_client_msg + CREATE ix_messages_client_msg;新库在此直接建
+-- ix_,迁移对该库是幂等空操作。唯一约束会误拒「窗口外同 cmid 再次插入」,
+-- 不得回退为 UNIQUE(2026-10-17 schema 收口,见 docs/schema-review-20261017.md)。
+CREATE INDEX ix_messages_client_msg ON messages(conv_id, client_msg_id);
 CREATE INDEX idx_messages_sender ON messages(sender_id, conv_id, seq);
 
 -- ----------------------------------------------------------------------------
@@ -215,9 +226,12 @@ CREATE TABLE nodes (
   id             TEXT PRIMARY KEY,
   name           TEXT NOT NULL,
   addr           TEXT,                           -- 公网可达地址(节点自报)
-  lan_addr       TEXT,                           -- LAN 私网通告地址(Q5 三段式候选提示)
+  lan_addr       TEXT,                           -- [兼容保留] 旧全局 LAN 地址;三段式直传
+                                                 -- 候选现按**服务粒度**由节点通告(SVCLan),
+                                                 -- 本列不进 SVC_LIST,per-service LAN 地址
+                                                 -- 尚无落库列(见申报区 A12)
   type           TEXT NOT NULL DEFAULT 'lan'
-                 CHECK (type IN ('cloud','lan')), -- 树根=cloud(全库至多一条,应用层保证)
+                 CHECK (type IN ('cloud','lan')), -- 树根=cloud(全库至多一条,见下方唯一索引)
   tunnel_status  TEXT NOT NULL DEFAULT 'down'
                  CHECK (tunnel_status IN ('up','down')),  -- 出站长连接状态(心跳维护)
   pubkey         TEXT NOT NULL,                  -- 节点证书公钥(Ed25519,PKI 节)
@@ -227,6 +241,9 @@ CREATE TABLE nodes (
   created_at     INTEGER NOT NULL
 );
 CREATE INDEX idx_nodes_status ON nodes(tunnel_status);       -- SVC_LIST 的 online 字段来源(Q11)
+-- 树根唯一:type='cloud' 全库至多一条是结构不变量(上文注释),由 DDL 兜底而非
+-- 只靠应用层保证;partial unique index 两库语法等价(文件头约定 4)。
+CREATE UNIQUE INDEX ux_nodes_single_cloud ON nodes(type) WHERE type='cloud';
 
 -- ----------------------------------------------------------------------------
 -- shares —— 骨架 DESIGN §7(id,node_id,name,path,mode[dir|cloud],bind_conv)。
@@ -290,14 +307,23 @@ CREATE INDEX idx_services_node ON services(node_id) WHERE removed_at IS NULL;   
 -- 扩展依据:§6 委托凭证(签名+首用绑定+可撤销 jti 黑名单)、Q11 agent=L2 的
 -- principal 类型(signed(user, agent_id, scope, exp, jti, cnf)),scope 白名单
 -- {svc:connect,msg:send,file:read,file:write,dav:mount},禁 admin:*;agent TTL≤1h。
--- principal: 'user:<id>' | 'agent:<id>'(Q11 审计 actor=`user:<id>/agent:<id>`)。
+-- principal 三形态:
+--   'user:<id>'   自然人直授(Q11 审计 actor=`user:<id>`)
+--   'agent:<id>'  L2 agent 主体(Q11;审计 actor=`agent:<id>`)
+--   'conv:<id>'   会话型主体 = §8「服务转发到群/会话」(2026-10-17 拍板):该会话
+--                 **全体成员**可用;**成员资格在判定时动态求值**(EXISTS
+--                 conversation_members),入群即生效/退群即失效,授权行本身不随
+--                 成员变动改写,持久至签发者撤销。行内不展开成员名单=单真相。
 -- resource: 'svc:<service_id>' | 'share:<share_id>' | 'file:<file_id>' | 'conv:<id>'
 --   (命名空间由应用统一;§7 判定点"grants 验签→挂载/下载/服务连接放行")。
--- 消费路径:STREAM_OPEN → 网关验 grant(PROTOCOL §6);下载鉴权=grant+会话成员(§5)。
+-- 本表存的是**授权行**,不是凭证本体:签名/格式/首用绑定验签在 auth 层
+-- (issued_tokens + cnf proof)完成;此处"验签"落地为一行判定——
+-- 未撤销 ∧ 未过期 ∧ 设备相符(cnf)。消费路径:STREAM_OPEN → 网关 CheckGrant
+-- (PROTOCOL §6,当前唯一接通的 perm='svc:connect');下载鉴权=grant+会话成员(§5)。
 -- ----------------------------------------------------------------------------
 CREATE TABLE grants (
   id         TEXT PRIMARY KEY,
-  principal  TEXT NOT NULL,                     -- user:<id> / agent:<id>
+  principal  TEXT NOT NULL,                     -- user:<id> / agent:<id> / conv:<id>(三形态,见上)
   resource   TEXT NOT NULL,                     -- 资源标识(svc:/share:/file:/conv:)
   perm       TEXT NOT NULL
              CHECK (perm IN ('svc:connect','msg:send','file:read','file:write','dav:mount')),
@@ -314,6 +340,9 @@ CREATE TABLE grants (
 CREATE INDEX idx_grants_expiry ON grants(exp);              -- 过期清扫(黑名单有界,§6)
 CREATE INDEX idx_grants_principal ON grants(principal, perm, exp);  -- 放行校验主查询
 CREATE INDEX idx_grants_resource ON grants(resource, perm);          -- 资源侧回收
+-- 「我签发的」视图(GET /v1/grants,含 conv: 行以支持签发者撤销)此前无支撑索引,
+-- 走全表扫 + 排序(2026-10-17 复核补,只增)。
+CREATE INDEX idx_grants_issued_by ON grants(issued_by, exp);
 
 -- ----------------------------------------------------------------------------
 -- invites —— PARAMS Q10 逐字段(DESIGN §7 未列;§8"管理员发邀请码":
@@ -390,7 +419,8 @@ CREATE TABLE schema_version (
 --     便于 release 与审计;若只要 hold_until 可删此列。
 -- A3. nodes.lan_addr / cert_serial / cert_expires_at —— Q5 判据"节点通告 LAN
 --     私网地址"必须有处存;证书序列/到期承载 PKI 节"到期前 30 天自动换发、
---     节点吊销=主动不续签"。
+--     节点吊销=主动不续签"。★ lan_addr 已被「按服务粒度通告」取代,现状与
+--     去留见 A12(本列标兼容保留,勿作为三段式候选来源)。
 -- A4. shares 双实体设计(共享目录=node_id+path,云盘共享=file_id)+互斥 CHECK ——
 --     §7 骨架只给一行 shares(node_id,...,mode[dir|cloud]);mode='cloud' 时
 --     node_id 语义空缺,按 §4"云盘下载鉴权=会话成员资格"解释为云盘共享链接。
@@ -408,4 +438,24 @@ CREATE TABLE schema_version (
 -- A8. devices.bound_pubkey / bound_at / refresh_rotated_at / revoked —— 凭证
 --     PKI 节"首用绑设备公钥/旧 refresh 重用检测/吊销"的落库面。
 -- A9. schema_version 表 —— 见头部约定 9。
+-- ----------------------------------------------------------------------------
+-- 以下 A10-A13 为 2026-10-17「12 表 schema 定稿」复核新增(只申报不改裁决,
+-- 逐条见 docs/schema-review-20261017.md):
+-- A10. ★ 表数口径:本文件 12 张产品表 + schema_version(簿记),但 auth 包在
+--     运行期另建 l1_codes / issued_tokens 两表(内部/auth:auth.go Init,
+--     CREATE TABLE IF NOT EXISTS),实为 14 张业务表。二者是 L1 一次性核销码
+--     与 L2 会话 jti 簿记(PARAMS 凭证节/Q11「黑名单共用」的落位面),属产品
+--     定义而非脚手架。建议:在 DESIGN §7 补这两表并给出 14 表口径,或明确
+--     「DDL 分裂(启动期建表)」为既定形态;本文件不擅自并表(并表须先补文档)。
+-- A11. devices.revoked 现为预留位:吊销实现走 token_hash 置空串(auth 侧),
+--      revoked 列无写路径。二者语义重叠,建议二期二选一(推荐保留 token_hash
+--      =单真相,删 revoked 或改为设备禁用位),当前不改列。
+-- A12. ★ 同网三段式的「候选提示」缺落库面:直传 LAN 地址已从 nodes.lan_addr
+--     (全局单地址)迁到**按服务粒度**通告(SVC_REG 的 SVCLan:map[service_id]
+--     addr),而 services 表无 lan_addr 列 → 该权威数据只在内存会话里,重启/
+--     多实例即丢。建议给 services 增 lan_addr TEXT(或 svc_lan_* 列),并把
+--     nodes.lan_addr 标为废弃;因属列变更,本次只提建议不动手。
+-- A13. services 表当前无 store 写/读路径(服务注册表在 internal/services 内存,
+--     流经平面按会话生命周期存在)——本表是 Q11 spec 区的持久化定义,落库面
+--     尚未接通;属实现缺口而非 DDL 漂移,记此备查。
 -- ============================================================================

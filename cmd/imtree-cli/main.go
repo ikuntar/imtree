@@ -18,10 +18,68 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil && !errors.Is(err, context.Canceled) {
+	if err := dispatch(); err != nil && !errors.Is(err, context.Canceled) {
 		slog.Error("imtree-cli 退出", "err", err)
 		os.Exit(1)
 	}
+}
+
+// dispatch 子命令路由:mount / trust-ca 走 Windows 挂载体验(Q1),
+// 其余(含全部旧 flag 形态)保持原会话映射入口不变。
+func dispatch() error {
+	if len(os.Args) > 1 {
+		var err error
+		switch os.Args[1] {
+		case "mount":
+			err = runMount(os.Args[2:])
+		case "trust-ca":
+			err = runTrustCA(os.Args[2:])
+		default:
+			return run()
+		}
+		if errors.Is(err, flag.ErrHelp) {
+			return nil // -h:FlagSet 已打印用法,不算故障
+		}
+		return err
+	}
+	return run()
+}
+
+// runMount:imtree-cli mount --local 127.0.0.1:18080 --drive W:
+func runMount(args []string) error {
+	fs := flag.NewFlagSet("mount", flag.ContinueOnError)
+	svc := fs.String("svc", "", "服务 id(默认 node:webdav)")
+	gateway := fs.String("gateway", "", "网关地址 host[:port] 或 https://host[:port](走 /proxy/<svc>/)")
+	local := fs.String("local", "", "已映射的回环地址 host:port(如 127.0.0.1:18080,推荐)")
+	lan := fs.String("lan", "", "节点 WebDAV 直连地址 host:port(服务表 node.lan)")
+	drive := fs.String("drive", "", "本地盘符(默认 W:)")
+	limit := fs.Int64("limit", 0, "WebClient 上传上限字节数(默认 50MB,硬顶 4GiB-1)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return clid.RunMount(clid.MountOptions{
+		ServiceID: *svc,
+		Gateway:   *gateway,
+		LocalAddr: *local,
+		LANAddr:   *lan,
+		Drive:     *drive,
+		SizeLimit: *limit,
+	}, os.Stdout)
+}
+
+// runTrustCA:imtree-cli trust-ca --ca /path/root_ca.crt
+func runTrustCA(args []string) error {
+	fs := flag.NewFlagSet("trust-ca", flag.ContinueOnError)
+	ca := fs.String("ca", "", "根 CA PEM 路径(或 IMTREE_CA)")
+	printOnly := fs.Bool("print", false, "只打印导入指引,不修改系统")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	path := envOr(*ca, "IMTREE_CA", "")
+	if path == "" {
+		return errors.New("缺必填:ca/IMTREE_CA(根 CA PEM 路径)")
+	}
+	return clid.RunTrustCA(clid.TrustOptions{CAPath: path, PrintOnly: *printOnly}, os.Stdout)
 }
 
 // envOr 环境变量兜底:flag 留空取 IMTREE_*,再留空取 def。

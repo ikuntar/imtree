@@ -16,6 +16,11 @@ const (
 	KindMsg    = "msg"    // user 维度:30/分钟
 	KindUpload = "upload" // user 维度:10/分钟(配额可配)
 	KindConn   = "conn"   // IP 维度:5/分钟
+	// KindHTTP:HTTP 对外端点请求档(操作者维度:240/分钟)。KindConn 的语义是
+	// 「建连」(量级 5/min,按远端 IP),直接套到逐请求的 HTTP 端点会误伤正常
+	// 页面/客户端轮询(一次网页加载就是几十个请求),故 HTTP 面(adminapi /v1/*、
+	// files、/proxy/)统一用本档按操作者防刷;帧面 MSG 仍用 KindMsg。
+	KindHTTP = "http"
 )
 
 // ErrUnknownKind 供上层做严格校验(保留;本包 Allow 对未知 kind 默认放行)。
@@ -60,5 +65,9 @@ func DefaultRules() map[string]Rule {
 		KindMsg:    {Cap: 30, Per: 30, Period: time.Minute},
 		KindUpload: {Cap: 10, Per: 10, Period: time.Minute},
 		KindConn:   {Cap: 5, Per: 5, Period: time.Minute},
+		// HTTP 端点防刷档(操作者维度):240/分钟,突发=240。量级按「正常网页
+		// 加载数十请求 + 相册/目录批量缩略图 + 短时重试」留余量,异常刷取仍被
+		// 令牌桶+退避挡住;运维可用 IMTREE_LIMIT_HTTP 覆盖。
+		KindHTTP: {Cap: 240, Per: 240, Period: time.Minute},
 	}
 }

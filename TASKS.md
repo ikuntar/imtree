@@ -10,8 +10,8 @@
 - [x] 12 表 schema 定稿:db/schema.sql(14 表 25 索引)+db/schema_fts5.sql(FTS5 增量),本地 sqlite3 验证+功能自测通过
 - [ ] 上线前真机 fio 4k randwrite 重估 SQLite 阈值(Q8,云盘 IOPS 可能缩 1-2 个量级)
 - [ ] 安卓 APK 小客户端技术验证:FGS specialUse、ACCESS_LOCAL_NETWORK(targetSdk 37)、息屏 30min 存活(Q7)
-- [x] 备份/恢复流水线(Q14):VACUUM INTO 后伴随 manifest(sha256/表计数/integrity)+scripts/backup/{offsite,restore-drill}.sh+docs/BACKUP.md;**restic 脚本未真仓库验证**(上线前先对测试仓库干跑)
-- [ ] 12 表 schema 定稿(SQLite DDL)、判定点逐条对表复核
+- [x] 备份/恢复流水线(Q14):VACUUM INTO 后伴随 manifest(sha256/表计数/integrity)+scripts/backup/{offsite,restore-drill}.sh+docs/BACKUP.md;restic 真仓库干跑已过(offsite→restore-drill DRILL-OK,RTO=1s,2026-10-18)
+- [x] 12 表 schema 定稿复核(docs/schema-review-20261017.md):幂等索引回写 schema、grants 三形态注释、补 grants.issued_by/nodes 唯一索引;遗留=同网三段式 LAN 候选列待设计(D5)——2026-10-18
 - [x] 命名拍板(2026-10-17):正式定名 imtree,不再改
 
 ## P1 云端内核 + 云盘(已收口 2026-10-13)
@@ -42,10 +42,10 @@
 - [ ] 网页临时口令流程(文本+二维码,首用绑设备;前端另立项目,后端 API 已备)
 - [x] 直传短路(§6.2 三段式,按服务 opt-in):noded 服务粒度 lan 通告+clid 探测直传/失败回落,J4 真链验字节不进云
 - [x] WireGuard 轮廓生成(internal/wgprofile + cmd/imtree-wg + docs/WIREGUARD.md;星型 hub,opt-in;未真机 wg-quick 验证)
-- [ ] 挂载体验(Q1):Windows 小客户端内置挂载 + WebClient fallback 一键 .reg 包;安卓 SAF DocumentsProvider;imtree 根 CA 配对时装入系统信任根
+- [x] 挂载体验(Q1)Windows 侧:imtree-cli mount(内置 net use→UNC→.reg fallback)+trust-ca(TOFU 指纹)+docs/WINDOWS-MOUNT.md——2026-10-18;[ ] 安卓 SAF DocumentsProvider(前端项目)
 
 ## 横切(全程)
-- [ ] 限速/封禁/审计贯穿每个对外端点
+- [x] 限速/审计贯穿对外端点:盘点 34 入口,补 6 族限速(KindHTTP 240/min)+4 处审计;adminapi 限速接线(此前未装配);封禁=fail2ban 兜底不新造——2026-10-18
 - [x] 安全复测(docs/SECURITY-REVIEW.md:三不变量实测过)
 - [x] 三条上线红线修复:管理面/files Bearer token 鉴权、argon2id KDF、节点 mTLS+certgen(2026-10-13 三旅程带加固全 PASS)
 - [x] 每日 push 备份 Gitea(cron 6d96e3671f2d,每日 04:00,看门狗模式;远端 backup=root/imtree)

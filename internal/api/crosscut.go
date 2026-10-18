@@ -1,5 +1,13 @@
 // crosscut.go:ratelimit/audit 横切面接线(api 包侧)。
 // 依赖方向:api → frame/ratelimit/audit,不 import store/auth(解耦精神同 doc.go)。
+//
+// 封禁策略(与限速的分工,本包不新造 IP 黑名单):
+//   - 应用层只做「限速 + 冷却」:AUTH 连续失败 5 次冷却 15 分钟(KindLogin)、
+//     建连档(KindConn)与 HTTP 请求档(KindHTTP)令牌桶退避——效果是临时限制
+//     某个 key(凭证/设备/IP 由调用方决定 key),窗口到期自动恢复;
+//   - 真正的 IP 级封禁(跨进程、跨重启、内核丢包)由部署层 fail2ban/nftables
+//     读日志兜底。应用层再造一份黑名单既无法跨重启持久化,也会与部署规则冲突,
+//     且让封禁事实散落在两处不可观测。
 package api
 
 import (

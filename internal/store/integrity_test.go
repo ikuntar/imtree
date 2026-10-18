@@ -49,6 +49,17 @@ func TestCheckpointAndIntegrityCheck(t *testing.T) {
 			t.Fatalf("写事务 %d: %v", i, err)
 		}
 	}
+	// 大 blob 垫尾:把溢出页堆到文件末尾,使「破坏最后一页」落在数据溢出页
+	// 而非 schema 页(schema 页被破坏会在 Open 阶段就拒,测不到 IntegrityCheck)。
+	if err := db.InTx(ctx, func(tx *sql.Tx) error {
+		if _, e := tx.Exec(`CREATE TABLE IF NOT EXISTS zz_blob(id INTEGER PRIMARY KEY, v BLOB)`); e != nil {
+			return e
+		}
+		_, e := tx.Exec(`INSERT INTO zz_blob(v) VALUES(?)`, make([]byte, 256<<10))
+		return e
+	}); err != nil {
+		t.Fatalf("blob 垫尾: %v", err)
+	}
 
 	// ① Checkpoint 无错
 	if err := db.Checkpoint(); err != nil {

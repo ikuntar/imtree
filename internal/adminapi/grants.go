@@ -231,6 +231,9 @@ func (h *Handler) revokeGrant(w http.ResponseWriter, r *http.Request, uid, id st
 		writeErr(w, newErr(ErrInternal, "撤销授权: %v", err))
 		return
 	}
+	// 审计(Q9:撤销授权=权限回收,安全事件必录)。幂等未命中(revoked=false)也记:
+	// 「谁尝试撤了哪个 id」本身是安全观测面,不因目标已不存在而丢失。
+	h.auditOp(uid, audit.ActionGrantRevoke, "grant:"+id, true)
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "revoked": done})
 }
 
