@@ -12,7 +12,7 @@
 - [ ] 安卓 APK 小客户端技术验证:FGS specialUse、ACCESS_LOCAL_NETWORK(targetSdk 37)、息屏 30min 存活(Q7)
 - [x] 备份/恢复流水线(Q14):VACUUM INTO 后伴随 manifest(sha256/表计数/integrity)+scripts/backup/{offsite,restore-drill}.sh+docs/BACKUP.md;**restic 脚本未真仓库验证**(上线前先对测试仓库干跑)
 - [ ] 12 表 schema 定稿(SQLite DDL)、判定点逐条对表复核
-- [ ] 工作代号/正式命名拍板(可继续沿用 imtree)
+- [x] 命名拍板(2026-10-17):正式定名 imtree,不再改
 
 ## P1 云端内核 + 云盘(已收口 2026-10-13)
 - [x] 账号/邀请制/设备登录(users/devices/grants)
