@@ -68,3 +68,9 @@
 - [x] 审计查询端点(GET /v1/admin/audit+chain_ok);幂等窗 30 天服务端判定(created_at 限窗,ux 索引放宽迁移)——2026-10-17
 - [x] grant cnf 设备绑定(可选 device_pubkey,指纹归一比对;会话公钥接通后自动启用)+ERR_DIRECT_FAILED 可观测(clid 降级出口)——2026-10-17
 - [x] 小项:ver 不符处理对齐勘误(不发 ERR 直接断连)、handlePong 死代码清理、魔法数字收敛进 config(HoldDays/UploadGraceHours/ReadyGraceHours/GCTickSeconds/Backup 节,PARAMS 已同步)、MustJSONFrame recover 兜底(goroutine 入口)、store 边角补测——2026-10-17 全量 22 包+5 包 -race 绿
+
+## 外部审计整改(docs/audit-20261019/AUDIT-20261019.md,2026-10-19)
+- [x] 高危三项:H-1 bootstrap 离线自举、H-2 分片长度落库、H-3 msg_ts 统一毫秒——d666301
+- [x] 中危六项:M-2 登录限速双键(IP+device)、M-3 错误码映射+SQL 串不外泄、M-4 帧协议三违例+DecodeJSON 白名单、M-5 附件≤8、M-6 缩略图治理、M-7 上传限速档、M-9 审计 actor 格式——d666301
+- [x] 文档三件套:README 重写(quickstart/部署布局)、docs/API.md、docs/ERRORS.md、deploy schema 必装注释、PARAMS 对齐——df9eef5
+- [ ] 余项:L-3 REST 语义统一(grant DELETE 404 化/405 独立码/307 穿越改 404);docs 补模块职责导读+运维 runbook;审计「未验证」清单(水位 507 真机/故障注入类)留上线前
