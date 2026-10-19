@@ -13,8 +13,10 @@ import (
 // InitiateFile 写入 uploading 行(initiated_at 起算,超 24h 未 complete 归 GC,B 判据)。
 // 配额/大小预检在调用方(水位 90% 写满保护:不足一律 507,Q14;
 // 单文件 ≤100MB 默认/4GB 硬顶,config.Files 承载)。
+// chunkSize 是本次上传会话的片长(字节,0=用配置):审计 H-2 要求落库,putChunk/
+// complete 按同一值算上界与片数,否则自定义片长上传会与 initiate 的 chunk_total 脱钩。
 func (d *DB) InitiateFile(ctx context.Context, id, ownerID, name, sha256, path, mime string,
-	size, now int64, expectMessage bool, holdUntil int64) error {
+	size, chunkSize, now int64, expectMessage bool, holdUntil int64) error {
 
 	reason := sql.NullString{}
 	if expectMessage {
@@ -22,9 +24,9 @@ func (d *DB) InitiateFile(ctx context.Context, id, ownerID, name, sha256, path, 
 	}
 	return d.InTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec(
-			`INSERT INTO files(id,owner_id,name,size,sha256,path,mime,status,initiated_at,hold_until,hold_reason,created_at)
-			 VALUES(?,?,?,?,?,?,?, 'uploading', ?,?,?,?)`,
-			id, ownerID, name, size, sha256, path, mime, now,
+			`INSERT INTO files(id,owner_id,name,size,sha256,path,mime,chunk_size,status,initiated_at,hold_until,hold_reason,created_at)
+			 VALUES(?,?,?,?,?,?,?,?, 'uploading', ?,?,?,?)`,
+			id, ownerID, name, size, sha256, path, mime, chunkSize, now,
 			nullInt64(holdUntil), reason, now)
 		if err != nil {
 			return fmt.Errorf("store: initiate 文件: %w", err)

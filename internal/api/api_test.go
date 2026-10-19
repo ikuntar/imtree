@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -51,6 +52,22 @@ type side struct {
 func start(t *testing.T, srv *Server) *side {
 	t.Helper()
 	client, server := newConnPair()
+	return startOn(t, srv, client, server)
+}
+
+// ipConn 给假连接补 RemoteAddr(测 AUTH 限速的 IP 键/审计 ip:<addr> actor)。
+// 内嵌 *memConn 仍满足 Conn;net.TCPAddr 只用于取得 String() 形态。
+type ipConn struct {
+	*memConn
+	ip string
+}
+
+func (c *ipConn) RemoteAddr() net.Addr { return &net.TCPAddr{IP: net.ParseIP(c.ip), Port: 443} }
+
+// startOn 用给定连接跑握手+帧泵:client=测试端(*memConn),
+// server=交给 ServeConn 的连接(可用 ipConn 包装注入远端地址)。
+func startOn(t *testing.T, srv *Server, client *memConn, server Conn) *side {
+	t.Helper()
 	go srv.ServeConn(server) // 同步读循环放 goroutine
 	if _, err := client.Write([]byte{frame.TransportID}); err != nil {
 		t.Fatal(err)

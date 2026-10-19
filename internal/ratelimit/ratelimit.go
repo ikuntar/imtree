@@ -12,9 +12,9 @@ import (
 
 // kind 词表:调用方 Allow/ReportFailure 只应使用下列取值(维度约定见注释)。
 const (
-	KindLogin  = "login"  // IP 维度:10/小时,连续失败 5 次冷却 15 分钟(Q10)
+	KindLogin  = "login"  // IP 主键 + device_id 辅键:10/小时,连续失败 5 次冷却 15 分钟(Q10)
 	KindMsg    = "msg"    // user 维度:30/分钟
-	KindUpload = "upload" // user 维度:10/分钟(配额可配)
+	KindUpload = "upload" // user 维度:10/分钟(上传会话建立=initiate;分片走 KindHTTP,M-7)
 	KindConn   = "conn"   // IP 维度:5/分钟
 	// KindHTTP:HTTP 对外端点请求档(操作者维度:240/分钟)。KindConn 的语义是
 	// 「建连」(量级 5/min,按远端 IP),直接套到逐请求的 HTTP 端点会误伤正常

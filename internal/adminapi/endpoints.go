@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"time"
 
@@ -129,7 +130,15 @@ func (h *Handler) createConv(w http.ResponseWriter, r *http.Request, uid string)
 		return nil
 	})
 	if err != nil {
-		writeErr(w, newErr(ErrInternal, "建会话落库: %v", err))
+		// M-3④:重复 conv_id(主键/UNIQUE 冲突)→ 409 + 通用文案;SQL 原始串
+		// (含 "UNIQUE constraint failed")只进日志,绝不进 response。
+		if isUniqueViolation(err) {
+			log.Printf("adminapi: 建会话 %q 冲突: %v", req.ConvID, err)
+			writeErr(w, newErr(ErrConflict, "会话创建冲突(conv_id 或成员重复)"))
+			return
+		}
+		log.Printf("adminapi: 建会话 %q 落库失败: %v", req.ConvID, err)
+		writeErr(w, newErr(ErrInternal, "建会话失败"))
 		return
 	}
 	h.auditOp(uid, audit.ActionAdminOp, "conv:"+req.ConvID, false)

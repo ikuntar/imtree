@@ -47,12 +47,24 @@ type Server struct {
 	services *services.Registry
 	streams  *streamRouter
 	bw       *bwlimit.Limiter // Q15 三层字节限速(nil=不限,SetBWLimit 注入)
+	// attachmentsMax MSG head.attachments 条数上限(M-5;0=回落到协议缺省 8)。
+	// 启动装配期经 SetAttachmentsMax(config.Messages.AttachmentsMax) 注入,
+	// 运行期只读。
+	attachmentsMax int
 }
 
 // NewServer 建会话服务器。store/auth 允许为 nil(只测协商/心跳路径);
 // 走到 MSG/PULL/NOTE 时缺依赖一律回 ERR_INTERNAL,不断连。
 func NewServer(st Store, a Authenticator) *Server {
-	return &Server{registry: NewRegistry(), store: st, auth: a}
+	return &Server{registry: NewRegistry(), store: st, auth: a, attachmentsMax: DefaultAttachmentsMax}
+}
+
+// SetAttachmentsMax 注入 MSG 附件条数上限(M-5;config.Messages.AttachmentsMax)。
+// ≤0 视为未配置,保持协议缺省 8。启动装配期调用,运行期只读。
+func (s *Server) SetAttachmentsMax(n int) {
+	if n > 0 {
+		s.attachmentsMax = n
+	}
 }
 
 // Registry 暴露注册表(观测/接线用;投递路径不依赖此方法)。
@@ -133,7 +145,9 @@ func (srv *Server) failFrame(sess *Session, f *frame.Frame, err error) {
 	if f != nil {
 		rid = f.RID
 	}
-	sess.Enqueue(errFromCode(code, err.Error(), rid))
+	// 必须先尽力写出 ERR 再断连(§2.1/§7):ServeConn 在 failFrame 返回后立刻
+	// 走 defer Close,若只 Enqueue 会 drain 掉刚排入的 ERR(审计 M-4 违例 ③)。
+	sess.closeAfterFlush(errFromCode(code, err.Error(), rid))
 }
 
 // dispatch 分发中枢。顺序钉死:①鉴权前置闸(§3.2/§7:AUTH 前的任何非 AUTH
@@ -248,13 +262,17 @@ func (srv *Server) handleAuth(sess *Session, f *frame.Frame) {
 		sess.Enqueue(errFromCode(code, msg, f.RID))
 		return
 	}
-	// 限速闸(接线①):AUTH 前 Allow(KindLogin, 来源标识);拒绝→ERR_RATE_LIMITED
-	// 帧带 after_ms(§7 retryable=true),不落到 auth(凭证未被尝试,不记失败)。
+	// 限速闸(接线① + M-2 修复):AUTH 前按双键(IP 主 + device_id 辅)Allow;
+	// 任一键超额即回 ERR_RATE_LIMITED(after_ms 取命中键的退避值)。攻击者换
+	// device_id 无法绕过 IP 桶;NAT 下多设备用户则受各自 device 桶约束。
+	authKeys := loginKeys(sess, &p, f.RID)
 	if srv.limiter != nil {
-		if ok, afterMs := srv.limiter.Allow(ratelimit.KindLogin, loginKey(&p, f.RID)); !ok {
-			sess.Enqueue(errFromCodeAfter(ErrRateLimitedCode,
-				"登录尝试超配额,退避后重试(§7)", f.RID, afterMs))
-			return
+		for _, key := range authKeys {
+			if ok, afterMs := srv.limiter.Allow(ratelimit.KindLogin, key); !ok {
+				sess.Enqueue(errFromCodeAfter(ErrRateLimitedCode,
+					"登录尝试超配额,退避后重试(§7)", f.RID, afterMs))
+				return
+			}
 		}
 	}
 	res, err := srv.auth.Authenticate(*p.Method, &p)
@@ -264,15 +282,21 @@ func (srv *Server) handleAuth(sess *Session, f *frame.Frame) {
 		if srv.limiter != nil {
 			// 凭证失败计 strikes(达阈值进冷却);凭证有效但归 auth 侧的错才计,
 			// 帧非法/未配置类(ERR_INTERNAL 且 auth 未调用)已在上面 return。
-			srv.limiter.ReportFailure(ratelimit.KindLogin, loginKey(&p, f.RID))
+			for _, key := range authKeys {
+				srv.limiter.ReportFailure(ratelimit.KindLogin, key)
+			}
 		}
-		srv.auditLogin(auditActor(&p), audit.ActionLoginFail)
+		// 未认证:actor=ip:<addr>(拿不到远端地址时 ip:unknown)。
+		srv.auditLogin(audit.IPActor(sess.RemoteIP()), audit.ActionLoginFail)
 		return
 	}
 	if srv.limiter != nil {
-		srv.limiter.ReportSuccess(ratelimit.KindLogin, loginKey(&p, f.RID))
+		for _, key := range authKeys {
+			srv.limiter.ReportSuccess(ratelimit.KindLogin, key)
+		}
 	}
-	srv.auditLogin(auditActor(&p), ActionLoginOk)
+	// 已认证:actor=user:<uid>(schema 语义,Q9)。
+	srv.auditLogin(audit.UserActor(res.UserID), ActionLoginOk)
 
 	sess.markAuthed(res.UserID, *p.DeviceID, res.DevicePubkey)
 	srv.registry.Add(sess)

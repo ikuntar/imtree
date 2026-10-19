@@ -56,6 +56,15 @@ func overrideRule(rules map[string]ratelimit.Rule, kind, v string) {
 }
 
 func main() {
+	// 子命令前置路由:只认 `imtreed bootstrap`(离线自举首管理员,审计 H-1)。
+	// 其余参数形态一律走原有守护进程启动路径(flag 解析不变,不破坏现有部署)。
+	if len(os.Args) > 1 && os.Args[1] == "bootstrap" {
+		if err := runBootstrap(os.Args[2:]); err != nil {
+			slog.Error("imtreed bootstrap 失败", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		slog.Error("imtreed 退出", "err", err)
 		os.Exit(1)
@@ -99,7 +108,7 @@ func serverTLS(ca *pki.CA) (*tls.Config, error) {
 
 func run() error {
 	// ---- 0. 命令行与日志 ----
-	configPath := flag.String("config", "", "配置文件路径(留空则用数据目录下 config.toml 或默认值)")
+	configPath := flag.String("config", "", "配置文件路径(留空则用数据目录下 config.json 或默认值)")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -116,15 +125,8 @@ func run() error {
 		"quota", cfg.Files.UserQuotaBytes)
 
 	// SchemaDir 兜底:默认相对 "db"(部署约定=二进制旁);CWD 找不到时退到
-	// 可执行文件同目录 db/(systemd/任意 cwd 下可跑)。
-	if _, err := os.Stat(filepath.Join(cfg.SchemaDir, "schema.sql")); err != nil {
-		if exe, e := os.Executable(); e == nil {
-			alt := filepath.Join(filepath.Dir(exe), "db")
-			if _, err := os.Stat(filepath.Join(alt, "schema.sql")); err == nil {
-				cfg.SchemaDir = alt
-			}
-		}
-	}
+	// 可执行文件同目录 db/(systemd/任意 cwd 下可跑)。bootstrap 子命令共用。
+	resolveSchemaDir(cfg)
 
 	// ctx 在收到退出信号后取消,驱动写队列与后台任务收敛
 	ctx, cancel := context.WithCancel(context.Background())
@@ -154,6 +156,8 @@ func run() error {
 		return err
 	}
 	apiSrv := api.NewServer(adapters.NewStoreAdapter(db), adapters.NewAuthAdapter(authSvc, db))
+	// M-5:附件上限读配置(config.Messages.AttachmentsMax,缺省 8),不在 api 层硬编码。
+	apiSrv.SetAttachmentsMax(cfg.Messages.AttachmentsMax)
 	filesH, err := files.NewHandler(cfg, db)
 	if err != nil {
 		return err
@@ -349,10 +353,21 @@ func run() error {
 		adminapi.WithLimiter(lim),   // 补线:/v1/* 端点防刷(KindHTTP,按操作者)
 	))
 
+	// 超时策略(审计 L-4):此前只有 ReadHeaderTimeout,慢速 body/坏客户端可长期
+	// 占用连接与 goroutine。ReadTimeout 覆盖「头+body」总读取时长(客户端上传
+	// 8MiB 分片/JSON 体足够);WriteTimeout 必须兼容 /proxy/ 与 /files 下载的
+	// 流式响应——正常长流(视频/大文件)可能持续数分钟,故给 300s 大值而非按
+	// 小请求收紧;超过 300s 的长流由客户端重连/205 续传兜底。IdleTimeout 管
+	// keep-alive 空转。若后续要「长流不受限」,应在 /proxy/ 与下载 handler 内用
+	// http.NewResponseController 按连接延长 deadline,而不是把全局 WriteTimeout
+	// 设为 0(那等于放弃半开写保护)。
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       120 * time.Second,
+		WriteTimeout:      300 * time.Second,
+		IdleTimeout:       120 * time.Second,
 		TLSConfig:         tlsCfg,
 	}
 
@@ -464,4 +479,21 @@ func run() error {
 	}
 	logger.Info("imtreed 已退出")
 	return nil
+}
+
+// resolveSchemaDir 定位 DDL 目录:cfg.SchemaDir 为空/无效(默认相对 CWD 的 "db")
+// 时,退到可执行文件同目录的 db/。守护进程与 bootstrap 子命令共用同一判定,
+// 避免「systemd/任意 cwd 下能启动却无法自举」的分裂行为。
+func resolveSchemaDir(cfg *config.Config) {
+	if _, err := os.Stat(filepath.Join(cfg.SchemaDir, "schema.sql")); err == nil {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	alt := filepath.Join(filepath.Dir(exe), "db")
+	if _, err := os.Stat(filepath.Join(alt, "schema.sql")); err == nil {
+		cfg.SchemaDir = alt
+	}
 }

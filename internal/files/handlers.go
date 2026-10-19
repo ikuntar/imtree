@@ -96,9 +96,12 @@ const (
 )
 
 // SetLimiter 注入分项限速器(nil=不启用)。档位:
-//   - KindUpload(操作者维度 10/min):上传写路径 initiate/分片 PUT;
-//   - KindHTTP  (操作者维度 240/min):其余逐请求端点 complete/hold/release/
-//     download/thumb(见 allowIn)。
+//   - KindUpload(操作者维度 10/min):只用于 initiate(低频控制面);
+//   - KindHTTP  (操作者维度 240/min):分片 PUT(高频数据面)与其余逐请求端点
+//     complete/hold/release/download/thumb(见 allowIn)。
+//
+// 分片 PUT 不再走 KindUpload:100MB=13 片、并发 2-4 片(Q15)会在一次上传
+// 中途耗尽 10/min 配额而误伤正常上传(审计 M-7)。
 func (h *Handler) SetLimiter(l *ratelimit.Limiter) { h.limiter = l }
 
 // SetAudit 注入审计日志器(nil=不启用;initiate/download 落安全事件,
@@ -106,11 +109,13 @@ func (h *Handler) SetLimiter(l *ratelimit.Limiter) { h.limiter = l }
 func (h *Handler) SetAudit(a *audit.Logger) { h.auditor = a }
 
 // auditOp 落一条资源操作审计(security=true 时必录;失败只记日志不影响响应)。
+// actor 经 audit.NormalizeActor 归一为 schema 语义:user:<uid>(已认证用户)/
+// ip:<addr>(匿名)/system(内部定时),不再写裸 uid。
 func (h *Handler) auditOp(actor, action, target string, security bool) {
 	if h.auditor == nil {
 		return
 	}
-	if err := h.auditor.Log(actor, action, target, security); err != nil {
+	if err := h.auditor.Log(audit.NormalizeActor(actor), action, target, security); err != nil {
 		log.Printf("files: 审计写入失败(%s): %v", action, err)
 	}
 }
@@ -129,8 +134,9 @@ func (h *Handler) allowIn(uid string) (bool, int64) {
 	return h.allowKind(uid, ratelimit.KindHTTP)
 }
 
-// allowUpload 上传写路径限速(KindUpload,操作者维度;initiate 与分片 PUT 共用
-// 同一配额,一次上传会话的多片写不会各自独立放大额度)。
+// allowUpload 上传会话建立限速(KindUpload,操作者维度;仅 initiate 使用)。
+// 分片 PUT 走 allowIn(KindHTTP):一次上传的多片写不该各自消耗低频配额,
+// 也不该把 10/min 当成片速率上限(M-7)。
 func (h *Handler) allowUpload(uid string) (bool, int64) {
 	return h.allowKind(uid, ratelimit.KindUpload)
 }
@@ -323,7 +329,7 @@ func (h *Handler) initiate(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.db.InitiateFile(r.Context(), fileID, uid, req.Name,
 		strings.ToLower(req.SHA256), "blobs/"+fileID, mime,
-		req.Size, now.Unix(), req.ExpectMessage, holdUntil); err != nil {
+		req.Size, req.ChunkSize, now.Unix(), req.ExpectMessage, holdUntil); err != nil {
 		writeErr(w, newErr(ErrInternal, "initiate 落库: "+err.Error()))
 		return
 	}
@@ -409,18 +415,40 @@ func (h *Handler) loadOwnFile(ctx context.Context, id, uid string) (fileRow, *AP
 	return r, nil
 }
 
+// chunkPlan 返回上传会话的片长与片数(审计 H-2)。
+// 片长优先取 files.chunk_size(initiate 时把请求值落库),0=该会话未指定 → 回配置
+// Files.ChunkSizeBytes;chunk_total=ceil(size/chunkSize),与 initiate 响应同一算式。
+// putChunk/complete 必须共用本函数,否则片长契约两处漂移(原缺陷根因)。
+func (h *Handler) chunkPlan(row fileRow) (chunkSize int64, chunkTotal int) {
+	chunkSize = row.ChunkSize
+	if chunkSize <= 0 {
+		chunkSize = h.cfg.Files.ChunkSizeBytes
+	}
+	if chunkSize <= 0 { // 防御:配置非法(Validate 已拒)时不除零
+		chunkSize = 1
+	}
+	chunkTotal = int((row.Size + chunkSize - 1) / chunkSize)
+	if chunkTotal < 1 {
+		chunkTotal = 1
+	}
+	return chunkSize, chunkTotal
+}
+
 // putChunk 分片 PUT /files/{id}/chunks/{idx}(§5.1):
-// 8MiB/片(Q4);同 idx 重传覆盖=断点续传(blob.writeChunk tmp+rename 原子覆盖,
-// store_bridge.recordChunk UPSERT 刷新 received_at);服务端边写边算 sha256,
-// 记入 file_chunks.hash(complete 定位 bad_chunks 的服务侧基准)。
+// 片长取本行 chunk_size(initiate 落库值,0 回配置;审计 H-2),分片边界与
+// chunk_total 由 chunkPlan 统一给出;同 idx 重传覆盖=断点续传(blob.writeChunk
+// tmp+rename 原子覆盖,store_bridge.recordChunk UPSERT 刷新 received_at);
+// 服务端边写边算 sha256,记入 file_chunks.hash(complete 定位 bad_chunks 的基准)。
 func (h *Handler) putChunk(w http.ResponseWriter, r *http.Request, id, idxStr string) {
 	uid, e := h.user(r)
 	if e != nil {
 		writeErr(w, e)
 		return
 	}
-	// 限速闸(接线②):分片 PUT 入口同用 KindUpload 配额(user 维度)。
-	if !h.gate(w, uid, h.allowUpload) {
+	// 限速闸(接线② + M-7 修复):分片 PUT 是高频数据面,走 KindHTTP(240/min);
+	// initiate 仍走 KindUpload(10/min)管「上传会话次数」。100MB=13 片、并发
+	// 2-4 片(Q15)不再中途撞上 10/min 配额而 429。
+	if !h.gate(w, uid, h.allowIn) {
 		return
 	}
 	if !validFileID(id) {
@@ -443,13 +471,14 @@ func (h *Handler) putChunk(w http.ResponseWriter, r *http.Request, id, idxStr st
 		writeErr(w, newErr(ErrBadRequest, "文件状态="+row.Status+",不收分片"))
 		return
 	}
-	// 片数上界(修复):chunk_total = ceil(声明 size / chunk_size)。idx 越界即拒,
-	// 防「任意稀疏 idx」撑爆分片目录、绕过按声明 size 计的配额/总大小上界。
-	chunkSize := h.cfg.Files.ChunkSizeBytes
-	chunkTotal := int((row.Size + chunkSize - 1) / chunkSize)
+	// 片长与片数一律取「本行落库的 chunk_size」(审计 H-2):initiate 接受客户端
+	// 请求更小片(≤8MiB),该值已随 files 行持久化;0=该会话未指定,回配置默认。
+	// 修复前此处固定用配置 8MiB 重算 → 自定义片长(如 1024)的文件在 idx=1 即被
+	// 判越界,上传永久卡死(契约违约)。
+	chunkSize, chunkTotal := h.chunkPlan(row)
 	if idx >= chunkTotal {
 		writeErr(w, newErr(ErrBadRequest,
-			fmt.Sprintf("chunk idx %d 越界(chunk_total=%d,由声明 size 与 chunk_size 算出)", idx, chunkTotal)))
+			fmt.Sprintf("chunk idx %d 越界(chunk_total=%d,由声明 size 与片长 %d 算出)", idx, chunkTotal, chunkSize)))
 		return
 	}
 	// 本片声明上界:非末片=chunk_size,末片=size-(total-1)*chunk_size。先限长读入
@@ -539,7 +568,9 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
 		writeErr(w, newErr(ErrBadRequest, "sha256 须 64 hex"))
 		return
 	}
-	hashes, sizes, sum, err := chunkDigests(r.Context(), h.db, id)
+	// 片长/片数与 putChunk 同源:取 files.chunk_size(0 回配置),审计 H-2。
+	chunkSize, chunkTotal := h.chunkPlan(row)
+	idxs, hashes, sizes, sum, err := chunkDigests(r.Context(), h.db, id)
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "读 file_chunks: "+err.Error()))
 		return
@@ -549,27 +580,31 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
 			with(map[string]any{"bad_chunks": []int{}}))
 		return
 	}
-	// ② 连续性 + 总量对账(缺口/溢出都算 bad_chunks)
-	bad := gapChunks(len(hashes), sizes, row.Size)
-	// ③ 逐片实测 vs 服务侧记录(检出磁盘写坏);同时累加整体哈希
-	per, overall, e := h.digestChunks(id, len(hashes))
+	// ② 覆盖 + 片长对账(缺口/多余/错长都算 bad_chunks):idx 必须恰好覆盖
+	// 0..chunk_total-1,非末片字节数=片长,末片=size-(total-1)*片长。
+	bad := reconcileChunks(idxs, sizes, row.Size, chunkSize, chunkTotal)
+	// ③ 逐片实测 vs 服务侧记录(检出磁盘写坏);同时累加整体哈希。
+	// 实测按物理 idx 0..total-1 读取,故服务侧记录也要按 idx 摆位后再比
+	// (DB 行可能稀疏,按切片位置直接比会错位)。
+	per, overall, e := h.digestChunks(id, chunkTotal)
 	if e != nil {
 		writeErr(w, e)
 		return
 	}
-	for i := range bad { // 缺口片无实测值,其余按下标比对
-		if bad[i] < len(per) && per[bad[i]] != hashes[bad[i]] {
-			continue // 已在缺口表内,保持
+	stored := make([]string, chunkTotal)
+	for i, idx := range idxs {
+		if idx >= 0 && idx < chunkTotal {
+			stored[idx] = hashes[i]
 		}
 	}
-	for i := 0; i < len(per) && i < len(hashes); i++ {
-		if per[i] != hashes[i] && !containsInt(bad, i) {
+	for i := 0; i < chunkTotal; i++ {
+		if per[i] != stored[i] && !containsInt(bad, i) {
 			bad = append(bad, i)
 		}
 	}
 	// 客户端声明优先:req.Chunks[idx].hash ≠ 服务侧实测 → 该片需重传
 	for _, c := range req.Chunks {
-		if c.Idx < 0 || c.Idx >= len(per) {
+		if c.Idx < 0 || c.Idx >= chunkTotal {
 			if !containsInt(bad, c.Idx) {
 				bad = append(bad, c.Idx) // 声明了不存在的片
 			}
@@ -582,7 +617,7 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
 	if sum != row.Size || overall != declared || len(bad) > 0 {
 		if len(bad) == 0 {
 			// 整体不符且逐片一致=差异不可定位(如 initiate 声明错)→ 全片重传(§5.1 可行动语义)
-			for i := 0; i < len(hashes); i++ {
+			for i := 0; i < chunkTotal; i++ {
 				bad = append(bad, i)
 			}
 		}
@@ -592,8 +627,8 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
 		writeErr(w, newErr(ErrHashMismatch, "整体 sha256 校验不符(§5.1);仅重传 bad_chunks 后重试 complete").with(extra))
 		return
 	}
-	// ④ 合并主对象
-	total, err := h.blobs.mergeMain(id, len(hashes))
+	// ④ 合并主对象(按 idx 升序拼 0..chunk_total-1,片长不参与合并)
+	total, err := h.blobs.mergeMain(id, chunkTotal)
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "合并主对象: "+err.Error()))
 		return
@@ -616,10 +651,11 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	// Q12:complete 成功后异步生成两档缩略图(256/1024,仅 image/jpeg|png|gif)。
-	// 失败仅记日志(thumb_status 由类型+存在性推导,不阻塞 complete 响应)。
+	// 失败不阻塞 complete:generateThumbs 自身落终态标记(none/failed),
+	// thumb_status 由 mime+产物+标记推导,不再恒 generating。
 	if thumbableMIME(row.MIME.String) {
 		go func(fid string) {
-			if err := generateThumbs(fid, h.blobs.mainPath(fid), h.cfg.DataDir); err != nil {
+			if err := h.generateThumbs(fid, h.blobs.mainPath(fid)); err != nil {
 				log.Printf("files: 缩略图生成失败(%s): %v", fid, err)
 			}
 		}(id)
@@ -745,29 +781,40 @@ func (h *Handler) download(w http.ResponseWriter, r *http.Request, id string) {
 
 // ---------------------------------------------------------------- 对账辅助
 
-// gapChunks 连续性/总量对账(chunkDigests 按已收片稠密返回;稀疏缺片由
-// digestChunks 读物理片检出):规则=除末片外等长(片长=首片),总和=声明大小;
-// 违规片进 bad;总量不符且等长规则未命中时列末片(重传末片重算,§5.1 bad_chunks 语义)。
-func gapChunks(n int, sizes []int64, declared int64) []int {
+// reconcileChunks 覆盖 + 片长对账(审计 H-2)。规则由 initiate 落库的片长决定:
+//   - idx 必须恰好覆盖 0..chunkTotal-1(缺片/重复/越界都进 bad_chunks);
+//   - 非末片字节数 = chunkSize,末片 = declared-(chunkTotal-1)*chunkSize。
+//
+// 旧实现(gapChunks)拿「首片长度」当片长、且只按位置比对,既无法检出稀疏缺片,
+// 也无法在自定义片长下与 initiate 的 chunk_total 对齐。sum 由调用方另行校验。
+func reconcileChunks(idxs []int, sizes []int64, declared, chunkSize int64, chunkTotal int) []int {
 	bad := make([]int, 0, 2)
-	if n == 0 || len(sizes) < n {
-		return bad // 空/畸形由调用方先行处理
+	if chunkTotal <= 0 {
+		return bad
 	}
-	unit := sizes[0]
-	for i := 0; i < n-1; i++ {
-		if sizes[i] != unit {
-			bad = append(bad, i)
+	seen := make([]bool, chunkTotal)
+	for i, idx := range idxs {
+		if idx < 0 || idx >= chunkTotal { // 落库片号越界(理论上 putChunk 已拦)
+			bad = append(bad, idx)
+			continue
+		}
+		if seen[idx] { // 同 idx 多行(PK 已防,防御性保留)
+			bad = append(bad, idx)
+			continue
+		}
+		seen[idx] = true
+		expect := chunkSize
+		if idx == chunkTotal-1 {
+			expect = declared - int64(chunkTotal-1)*chunkSize
+		}
+		if i < len(sizes) && sizes[i] != expect {
+			bad = append(bad, idx)
 		}
 	}
-	if sizes[n-1] > unit {
-		bad = append(bad, n-1)
-	}
-	var sum int64
-	for _, s := range sizes {
-		sum += s
-	}
-	if sum != declared && len(bad) == 0 {
-		bad = append(bad, n-1)
+	for i := 0; i < chunkTotal; i++ {
+		if !seen[i] {
+			bad = append(bad, i) // 缺口片:客户端只需补传这些 idx
+		}
 	}
 	return bad
 }

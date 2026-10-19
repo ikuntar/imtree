@@ -39,8 +39,8 @@
 --      依据写在各表头注释,超出文档的软性添加在文件末尾"申报区"集中列出。
 --
 -- 未建表说明(避免发明,裁决未要求落库):UDP 4-tuple 伪连接表、presence/
--- typing(内存,DESIGN §7)、限速计数(内存/Redis)、缩略图(files.thumbs_info
--- 一列承载,Q12 "blurhash 不做(预留 info 字段)"→ blurhash 即预留于该 JSON)、
+-- typing(内存,DESIGN §7)、限速计数(内存/Redis)、缩略图(目录 <DataDir>/
+-- thumbs/ + 终态标记文件承载,Q12;files.thumbs_info 仅预留 blurhash 位)、
 -- jti 黑名单:委托凭证行由 grants.revoked 承载(短时效自愈,Q11/§6);L2 会话
 -- 凭证的 jti 簿记现由 auth 包在运行期建 issued_tokens/l1_codes 承载,尚未收编
 -- 进本文件(2026-10-17 复核,见申报区 A10)——「12 表」口径按 A10 收敛。
@@ -166,9 +166,13 @@ CREATE INDEX idx_messages_sender ON messages(sender_id, conv_id, seq);
 -- 删除先 tombstone 30 天再物理删(Q13)→ deleted_at。
 -- 引用计数:ref_count(消息 attachments 挂接 +1、墓碑/删除 -1,应用层维护;
 --   "引用 0"是 GC 判据的硬条件,故落列而非每次扫 messages)。
--- 缩略图(Q12):服务端 complete 后异步生成,仅 image 一期,320/800 两档
---   WebP/JPEG,EXIF 剥离,thumbs/<file_id>/,计入配额 → thumb_status +
---   thumbs_info(JSON,blurhash 预留位)。
+-- 缩略图(Q12):服务端 complete 后异步生成,仅 image/jpeg|png|gif 一期,
+--   256/1024 两档 JPEG(近邻缩放),产物 thumbs/<file_id>_<size>.jpg,
+--   终态标记 thumbs/<file_id>.none|.failed;解码前按头部宽高限 8192/32M 像素
+--   (防解压炸弹)。配额:派生产物不计入用户 2G(只结算主对象 size),
+--   生成前查一次磁盘水位(Q14)。
+--   ★ thumb_status / thumbs_info 两列当前无写路径(预留):运行期状态由
+--   产物+标记推导 ready/none/failed/generating,见 internal/files/thumbs.go。
 -- 单文件默认上限 100MB(§4/§8)= initiate 时应用层校验,DDL 不背。
 -- ----------------------------------------------------------------------------
 CREATE TABLE files (
@@ -180,6 +184,11 @@ CREATE TABLE files (
   sha256         TEXT NOT NULL,                  -- initiate 时声明,complete 时实测校验
   path           TEXT NOT NULL,                  -- 存储相对路径(blobs/<id> 等,布局由应用约定)
   mime           TEXT,
+  chunk_size     INTEGER NOT NULL DEFAULT 0 CHECK (chunk_size >= 0),
+                 -- 上传会话片长(字节,0=用配置 Files.ChunkSizeBytes,Q4)。
+                 -- 审计 H-2:POST /files 允许请求更小片,片长是会话契约的一部分,
+                 -- 必须落库;否则 putChunk/complete 按配置重算上界,自定义片长上传
+                 -- 永远越界(契约违约)。存量库由 store.migrateFilesChunkSize 补列。
   status         TEXT NOT NULL DEFAULT 'uploading'
                  CHECK (status IN ('uploading','ready','linked','deleted')),
   initiated_at   INTEGER NOT NULL,               -- initiate 时间(uploading 超 24h GC 判据)
@@ -192,8 +201,10 @@ CREATE TABLE files (
   deleted_at     INTEGER,                        -- tombstone 起点(30 天后物理删,Q13)
   thumb_status   TEXT
                  CHECK (thumb_status IS NULL OR thumb_status IN ('pending','done','failed','skipped')),
-                 -- complete 后置 pending(仅 image);非 image=skipped
-  thumbs_info    TEXT,                           -- JSON:{档位,格式,像素,大小…;blurhash 预留(Q12)}
+                 -- ★预留列(无写路径,DDL 枚举未启用):运行期状态由
+                 -- thumbs/<id>_<size>.jpg + <id>.none|.failed 推导为
+                 -- ready/none/failed/generating,不落本列(见 internal/files/thumbs.go)。
+  thumbs_info    TEXT,                           -- ★预留列(无写路径):档位/blurhash JSON 位,一期不用
   created_at     INTEGER NOT NULL
 );
 CREATE INDEX idx_files_owner ON files(owner_id, status);      -- 配额结算(求和非 deleted 大小)
@@ -414,7 +425,11 @@ CREATE TABLE schema_version (
 -- ----------------------------------------------------------------------------
 -- A1. files.ref_count / thumb_status / thumbs_info / mime —— Q13 GC 判据含
 --     "引用 0"但未说引用计数落哪;落列避免每次全扫 messages.attachments。
---     thumb_* 承载 Q12 缩略图一期(档位/EXIF 剥离/计入配额)。
+--     thumb_status / thumbs_info 为**预留列**(无写路径):一期缩略图不落库,
+--     由产物 jpg + <id>.none/.failed 标记推导 ready/none/failed/generating
+--     (见 internal/files/thumbs.go);本表 CHECK 的 pending/done/failed/skipped
+--     仅是 DDL 预置,与实现枚举不一致、未启用。两列均可一行删;thumbs_info 的
+--     blurhash 位(Q12)保留未用。
 -- A2. files.hold_reason —— Q13 两种触发(expect_message / 主动 hold)需可区分,
 --     便于 release 与审计;若只要 hold_until 可删此列。
 -- A3. nodes.lan_addr / cert_serial / cert_expires_at —— Q5 判据"节点通告 LAN
@@ -458,4 +473,7 @@ CREATE TABLE schema_version (
 -- A13. services 表当前无 store 写/读路径(服务注册表在 internal/services 内存,
 --     流经平面按会话生命周期存在)——本表是 Q11 spec 区的持久化定义,落库面
 --     尚未接通;属实现缺口而非 DDL 漂移,记此备查。
+-- A14. files.chunk_size —— 审计 H-2 修复新增:initiate 接受自定义片长(≤8MiB),
+--     片长必须随行持久化,putChunk/complete 才有一致上界;0=回配置默认(Q4),
+--     故对既有行与既有调用方语义不变。只增列,不动其他表/索引。
 -- ============================================================================

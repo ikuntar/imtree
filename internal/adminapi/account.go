@@ -52,6 +52,13 @@ func (h *Handler) revokeDevice(w http.ResponseWriter, r *http.Request, uid, curD
 		return
 	}
 	if err := h.cred.RevokeDevice(r.Context(), uid, target); err != nil {
+		// M-3⑤:「设备不存在/非本人」语义=404,不再错报 401(凭证失效)。
+		// auth 层对「不存在」与「他人设备」统一回 NOT_AUTHENTICATED(防枚举),
+		// 管理面在这里翻译成资源不存在。
+		if auth.CodeOf(err) == auth.ErrCodeNotAuthenticated {
+			writeErr(w, newErr(ErrNotFound, "设备不存在"))
+			return
+		}
 		writeErr(w, mapAuthErr(err))
 		return
 	}
@@ -138,7 +145,14 @@ func (h *Handler) redeemInvite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, codeRedeemErr())
 		return
 	}
-	h.auditOp("system", audit.ActionInviteRedeem, "invite:"+inviteID, true)
+	// 审计(Q9:邀请核销=账号创建入口,安全事件必录)。actor 按 schema:
+	// 本次新建账号 → user:<uid>;纯核销(无新号,无法归属用户)→ ip:<addr>。
+	// 「system」只留给内部定时任务,不用于用户请求。
+	actor := audit.IPActor(peerHost(r.RemoteAddr))
+	if newUID != "" {
+		actor = audit.UserActor(newUID)
+	}
+	h.auditOp(actor, audit.ActionInviteRedeem, "invite:"+inviteID, true)
 	resp := map[string]any{
 		"status":     "redeemed",
 		"login_hint": "使用 method=password 以 username/password 登录(§2.3)",

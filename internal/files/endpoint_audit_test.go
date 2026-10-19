@@ -25,7 +25,7 @@
 // ── files(/files,internal/files)────────────────────────────────────────────
 //
 //	POST /files                   限速✓ KindUpload(10/min)              审计 缺→已补 file_upload(sec,一次会话一行)
-//	PUT  /files/{id}/chunks/{idx} 限速✓ KindUpload                       审计— 高频数据面(由 initiate 一行覆盖)
+//	PUT  /files/{id}/chunks/{idx} 限速✓ KindHTTP(240/min,M-7 改档)       审计— 高频数据面(由 initiate 一行覆盖)
 //	POST /files/{id}/complete     限速 缺→已补 KindHTTP(240/min)         审计— 同一上传会话不重复记
 //	POST /files/{id}/hold         限速 缺→已补 KindHTTP                  审计✓ admin_op(非 sec)
 //	POST /files/{id}/release      限速 缺→已补 KindHTTP                  审计✓ admin_op(非 sec)
@@ -61,8 +61,11 @@
 package files
 
 import (
+	"bytes"
 	"database/sql"
+	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -148,6 +151,44 @@ func TestFilesEndpointRateLimit(t *testing.T) {
 	}
 }
 
+// TestUploadChunkBurstNotThrottled M-7:一次 20 片的上传不得中途 429。
+// 分片 PUT 走 KindHTTP(240/min 高频档);initiate 仍走 KindUpload(低频档,
+// 这里压到 Cap=1 断言第二次 initiate 必 429,证明两档位没有一起被放宽)。
+func TestUploadChunkBurstNotThrottled(t *testing.T) {
+	h, _ := newHandler(t, nil)
+	h.SetLimiter(ratelimit.New(map[string]ratelimit.Rule{
+		ratelimit.KindUpload: {Cap: 1, Per: 1, Period: time.Hour},
+		ratelimit.KindHTTP:   {Cap: 240, Per: 240, Period: time.Minute},
+	}))
+
+	const (
+		chunkSize  = 1 << 20 // 1MiB(≤ 协议 8MiB 上限)
+		chunkCount = 20      // 模拟 20 片(100MB 级文件 13 片以上的场景)
+	)
+	size := int64(chunkSize * chunkCount)
+	id := mustInitiate(t, h, "u1", map[string]any{
+		"name": "burst.bin", "size": size, "sha256": strings.Repeat("e", 64),
+		"chunk_size": chunkSize,
+	})
+	for i := 0; i < chunkCount; i++ {
+		code, body := do(t, h, http.MethodPut,
+			fmt.Sprintf("/files/%s/chunks/%d", id, i), "u1",
+			bytes.NewReader(make([]byte, chunkSize)))
+		if code != http.StatusOK {
+			t.Fatalf("第 %d/%d 片不应被限速(KindHTTP 240/min),实际 %d: %s",
+				i+1, chunkCount, code, body)
+		}
+	}
+
+	// initiate 仍受 KindUpload 约束(Cap=1 已耗尽):再开新上传会话 → 429。
+	code, body := doJSON(t, h, http.MethodPost, "/files", "u1", map[string]any{
+		"name": "next.bin", "size": 1, "sha256": strings.Repeat("f", 64),
+	})
+	if code != http.StatusTooManyRequests || errCode(t, body) != ErrRateLimited {
+		t.Fatalf("initiate 应仍走 KindUpload 低频档并 429,实际 %d: %s", code, body)
+	}
+}
+
 // TestFilesAuditUploadAndDownload initiate→(分片)→complete→下载 全链路只落
 // 两条安全审计:file_upload(资源进入)+ file_download(资源离开);分片/complete
 // 不重复落行(防数据面噪声淹没审计链)。
@@ -186,8 +227,8 @@ func TestFilesAuditUploadAndDownload(t *testing.T) {
 	}
 
 	want := []rec{
-		{"u1", ActionFileUpload, "file:" + id, 1},
-		{"u1", ActionFileDownload, "file:" + id, 1},
+		{"user:u1", ActionFileUpload, "file:" + id, 1},
+		{"user:u1", ActionFileDownload, "file:" + id, 1},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("应恰有 %d 条审计(上传一行+下载一行,分片/complete 不记),实际 %d: %+v",

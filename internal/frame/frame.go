@@ -56,10 +56,24 @@ const (
 
 // IsJSONType 判定载荷是否为 JSON 帧。
 // §2.1 文字说 JSON=0x01-0x3F、二进制=0x80-0x9F,但 §2.2 表把 0x90/0x91
-// 明确标 JSON——以逐类型表为准(§2.2 是字段级冻结真相):
-// JSON = 0x01-0x3F ∪ {0x90,0x91};0x80-0x9F 其余位段视为二进制预留。
+// 明确标 JSON,PING(0xF0)/PONG(0xF1) 载荷同样是 JSON 对象——以逐类型表
+// 为准(§2.2 是字段级冻结真相):
+// JSON = 0x01-0x3F(含 GRP 0x21-0x23)∪ {0x90,0x91} ∪ {0xF0,0xF1};
+// 0x80-0x9F 其余位段视为二进制预留(仅 0x80 DATA 已启用)。
+//
+// 审计 M-4 根因:此前漏了 0xF0/0xF1,PONG 载荷 {"nonce":...} 被 DecodeJSON
+// 以「非 JSON 帧」拒绝,调用方吞错后心跳 nonce 永久丢失。新增 JSON 帧型必须
+// 同步本函数与 TestDecodeJSONAllKnownJSONTypes(逐型解码守卫)。
 func IsJSONType(t byte) bool {
-	return (t >= 0x01 && t <= 0x3F) || t == TypeSvcReg || t == TypeSvcList
+	switch {
+	case t >= 0x01 && t <= 0x3F: // AUTH..CLOSE(含 GRP 0x21-0x23)+ 预留 JSON 段
+		return true
+	case t == TypeSvcReg, t == TypeSvcList: // §6.3 信封(表内标 JSON)
+		return true
+	case t == TypePing, t == TypePong: // §2.3 心跳载荷 {"nonce":...}
+		return true
+	}
+	return false
 }
 
 // 帧层哨兵错误;api 层按此映射 §7 错误码。断连语义由调用方看 Close 标志。

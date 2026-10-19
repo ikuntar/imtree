@@ -5,6 +5,7 @@ package auth
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 )
 
@@ -89,7 +90,11 @@ func (s *Service) RedeemInvite(ctx context.Context, code, redeemedBy string) (st
 	return id, nil
 }
 
-// RevokeInvite 一键吊销(Q10 泄露止血);仅 pending 可吊销。
+// RevokeInvite 一键吊销(Q10 泄露止血),幂等:
+//   - pending → 置 revoked,nil;
+//   - 已 revoked → nil(重复撤销=成功,不制造 401);
+//   - 已核销 → ERR_BAD_REQUEST(不可撤销已用邀请);
+//   - 不存在 → ErrInviteNotFound(管理面 404)。
 func (s *Service) RevokeInvite(ctx context.Context, id string) error {
 	return s.store.InTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx,
@@ -97,9 +102,20 @@ func (s *Service) RevokeInvite(ctx context.Context, id string) error {
 		if err != nil {
 			return newErr(ErrCodeInternal, "吊销邀请: %v", err)
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return newErr(ErrCodeTokenRevoked, "邀请不存在或已核销/吊销")
+		if n, _ := res.RowsAffected(); n > 0 {
+			return nil
 		}
-		return nil
+		var status string
+		e := tx.QueryRowContext(ctx, `SELECT status FROM invites WHERE id=?`, id).Scan(&status)
+		switch {
+		case errors.Is(e, sql.ErrNoRows):
+			return ErrInviteNotFound
+		case e != nil:
+			return newErr(ErrCodeInternal, "查邀请状态: %v", e)
+		case status == "revoked":
+			return nil // 幂等:已经是吊销态
+		default:
+			return newErr(ErrCodeBadRequest, "邀请已核销,不可吊销")
+		}
 	})
 }

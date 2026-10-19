@@ -12,6 +12,7 @@ package api
 
 import (
 	"log"
+	"net"
 	"strconv"
 
 	"imtree/internal/audit"
@@ -30,55 +31,66 @@ func (s *Server) SetLimiter(l *ratelimit.Limiter) { s.limiter = l }
 // SetAudit 注入审计日志器(nil=不启用)。仅启动装配期调用,运行期只读。
 func (s *Server) SetAudit(a *audit.Logger) { s.auditor = a }
 
-// loginKey 提取 AUTH 的来源标识(限速 key):device_id > username > 帧 rid。
-// Conn 抽象是 io.ReadWriteCloser、无 RemoteAddr(§2.1 传输无关,来源 IP 属
-// transport 层职责),v1 以凭证维度代替 IP 维度——待主会话裁决:transport
-// 包装 Conn 携带远端地址后改传 IP(KindLogin 规则本按 IP 设计)。
-func loginKey(p *frame.AuthPayload, rid uint32) string {
-	if p != nil && p.DeviceID != nil && *p.DeviceID != "" {
-		return *p.DeviceID
+// peerIP 取连接远端 IP(可选能力:net.Conn/TLS/transport 的 WS 包装都实现
+// RemoteAddr;测试假连接不实现 → 空串,限速退化为纯 device_id 键)。
+// Conn 抽象仍是 io.ReadWriteCloser(§2.1 传输无关),这里只做能力探测,
+// 不强制所有实现带地址。
+func peerIP(conn Conn) string {
+	if ra, ok := conn.(interface{ RemoteAddr() net.Addr }); ok {
+		return hostOnly(ra.RemoteAddr())
 	}
-	if p != nil && p.Username != "" {
-		return p.Username
-	}
-	return "rid:" + strconv.FormatUint(uint64(rid), 10)
+	return ""
 }
 
-// auditLogin 落登录审计(actor=device_id 或 username,target=user)。
+// hostOnly 取 net.Addr 的 IP/host 部分(容错裸 IPv6);nil→空串。
+func hostOnly(a net.Addr) string {
+	if a == nil {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(a.String()); err == nil {
+		return host
+	}
+	return a.String()
+}
+
+// loginKeys AUTH 限速双键(Q10 修复):IP(主,不可由客户端伪造)+ device_id(辅)。
+// 二者任一命中即拒——只按 device_id 计时攻击者换 id 即可绕过;只按 IP 会误伤
+// 同 NAT 下多设备用户,故双键都计、任一超额即拦。key 带类型前缀,避免
+// 「IP 字面量与 device_id 相同」时串桶。
+func loginKeys(sess *Session, p *frame.AuthPayload, rid uint32) []string {
+	keys := make([]string, 0, 2)
+	if ip := sess.RemoteIP(); ip != "" {
+		keys = append(keys, "ip:"+ip)
+	}
+	if p != nil && p.DeviceID != nil && *p.DeviceID != "" {
+		keys = append(keys, "dev:"+*p.DeviceID)
+	} else if p != nil && p.Username != "" {
+		keys = append(keys, "user:"+p.Username) // 无设备密钥场景的凭证维度兜底
+	} else {
+		keys = append(keys, "rid:"+strconv.FormatUint(uint64(rid), 10))
+	}
+	return keys
+}
+
+// auditLogin 落登录审计:成功=user:<uid>(已认证),失败=ip:<addr>(未认证)。
 // 审计失败只记日志不断会话(观测面,不反噬数据面)。
 func (srv *Server) auditLogin(actor, action string) {
 	if srv.auditor == nil {
 		return
 	}
-	if actor == "" {
-		actor = "anonymous"
-	}
-	if err := srv.auditor.Log(actor, action, "user", true); err != nil {
+	if err := srv.auditor.Log(audit.NormalizeActor(actor), action, "user", true); err != nil {
 		log.Printf("api: 登录审计写入失败: %v", err)
 	}
 }
 
-// auditActor 从 AUTH 载荷取审计主体(与 loginKey 同优先级,不含 rid 兜底)。
-func auditActor(p *frame.AuthPayload) string {
-	if p == nil {
-		return ""
-	}
-	if p.DeviceID != nil && *p.DeviceID != "" {
-		return *p.DeviceID
-	}
-	return p.Username
-}
-
 // auditEvent 落一条业务审计(node_register / stream_open 等,Q9:who/what/when)。
-// actor 为空时归 "anonymous";审计失败只记日志不断会话/不失败业务(观测面)。
+// actor 经 NormalizeActor 归一:裸 uid→user:<uid>,已带 user:/agent: 的原样保留;
+// 缺失归 ip:unknown(匿名)。审计失败只记日志不断会话/不失败业务(观测面)。
 func (srv *Server) auditEvent(actor, action, target, detail string, security bool) {
 	if srv.auditor == nil {
 		return
 	}
-	if actor == "" {
-		actor = "anonymous"
-	}
-	if err := srv.auditor.LogDetail(actor, action, target, detail, security); err != nil {
+	if err := srv.auditor.LogDetail(audit.NormalizeActor(actor), action, target, detail, security); err != nil {
 		log.Printf("api: 审计写入失败(%s/%s): %v", action, target, err)
 	}
 }

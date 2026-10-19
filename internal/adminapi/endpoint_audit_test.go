@@ -101,8 +101,8 @@ func TestRevokeGrantAudited(t *testing.T) {
 		audit.ActionGrantRevoke).Scan(&actor, &action, &target, &sec); err != nil {
 		t.Fatalf("应落 %s 审计行: %v", audit.ActionGrantRevoke, err)
 	}
-	if actor != "u-member" || target != "grant:g1" || sec != 1 {
-		t.Fatalf("审计行不符: actor=%q action=%q target=%q sec=%d(期望 u-member/grant:g1/1)",
+	if actor != "user:u-member" || target != "grant:g1" || sec != 1 {
+		t.Fatalf("审计行不符: actor=%q action=%q target=%q sec=%d(期望 user:u-member/grant:g1/1)",
 			actor, action, target, sec)
 	}
 }

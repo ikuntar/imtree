@@ -3,7 +3,6 @@
 package frame
 
 import (
-	"errors"
 	"testing"
 )
 
@@ -20,12 +19,11 @@ func TestGrpPayloadValidate(t *testing.T) {
 	if err := (&GrpAddPayload{ConvID: &cv}).Validate(); err == nil {
 		t.Fatal("GRP_ADD 空 members 应报错")
 	}
+	// L-6:单帧 members 数超上限不属帧非法(帧边界完好),交由 api 层业务拒绝
+	// (ERR_BAD_REQUEST,不断连),帧层 Validate 必须放行。
 	big := make([]string, MaxGroupMembers+1)
-	if err := (&GrpAddPayload{ConvID: &cv, Members: big}).Validate(); err == nil {
-		t.Fatal("GRP_ADD members 超上限应报错")
-	}
-	if err := (&GrpAddPayload{ConvID: &cv, Members: big}).Validate(); !errors.Is(err, ErrBadFrame) {
-		t.Fatalf("校验错误应为 ErrBadFrame,实际 %v", err)
+	if err := (&GrpAddPayload{ConvID: &cv, Members: big}).Validate(); err != nil {
+		t.Fatalf("超上限 members 帧层应放行(业务层拒),实际 %v", err)
 	}
 
 	// GRP_KICK:conv_id + user_id 必填

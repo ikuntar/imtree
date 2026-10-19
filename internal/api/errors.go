@@ -4,6 +4,8 @@
 package api
 
 import (
+	"errors"
+	"log"
 	"strings"
 
 	"imtree/internal/frame"
@@ -27,6 +29,10 @@ const (
 	ErrSeqGap              = "ERR_SEQ_GAP"
 	ErrRateLimitedCode     = "ERR_RATE_LIMITED"
 	ErrInternalCode        = "ERR_INTERNAL"
+	// ErrBadRequestCode 业务层参数拒绝(HTTP 400 语义;§7 无帧面 400 专码,
+	// 与 files/adminapi 的 ERR_BAD_REQUEST 同值)。语义:请求可解析、帧边界完好,
+	// 仅业务前置条件不满足 → 回 ERR 但**不断连**(区别于 ERR_BAD_FRAME)。
+	ErrBadRequestCode = "ERR_BAD_REQUEST"
 	// 附件挂接(§7 文件面码;MSG 路径引用文件时本包直接发)。
 	ErrFileNotFound = "ERR_FILE_NOT_FOUND" // 404 文件不存在/非属主
 	ErrFileNotReady = "ERR_FILE_NOT_READY" // 409 引用非 ready 文件
@@ -104,35 +110,60 @@ func afterMsFor(code string) int64 {
 	return 0
 }
 
+// internalErrMessage 对外统一内部错误文案:M-3 通则——内部错误串(store:/SQL
+// constraint 名/驱动文本)只进日志,不进 ERR.message(防泄露表结构与 SQL 串)。
+const internalErrMessage = "服务端内部错误,请稍后重试(§7)"
+
+// enqueueInternalErr 内部错误统一出口:日志留原始错误串,帧里只回通用文案。
+func (srv *Server) enqueueInternalErr(sess *Session, f *frame.Frame, err error) {
+	rid := uint32(0)
+	typ := byte(0)
+	if f != nil {
+		rid, typ = f.RID, f.Type
+	}
+	log.Printf("api: 帧 0x%02X(rid=%d)内部错误: %v", typ, rid, err)
+	sess.Enqueue(errFromCode(ErrInternalCode, internalErrMessage, rid))
+}
+
 // authErrToCode 把 Authenticator 返回的错误映射为 §7 码:
-// ① *auth.Error 的 Error() 串钉死以 "ERR_" 开头(见 internal/auth/errors.go),
+// ① frame 层哨兵优先按 errors.Is 判定(含 %w 包装):版本超窗 →
+// ERR_VERSION_MISMATCH,AUTH 必填缺失/词表非法 → ERR_BAD_FRAME;
+//
+// ② *auth.Error 的 Error() 串钉死以 "ERR_" 开头(见 internal/auth/errors.go),
 //
 //	取 "ERR_...:" 前缀即码——纯字符串解析,不依赖 auth 包可编译;
 //
-// ② frame 层哨兵(版本不符等)按 §7 对应码;
-// ③ 其余未知错误 → ERR_INTERNAL(§7 未列码默认处理)。
+// ③ 其余未知错误 → ERR_INTERNAL + 通用文案(原始串只进日志,§7 未列码默认)。
 func authErrToCode(err error) (code, message string) {
+	// 顺序钉死:版本哨兵先判(不与 ErrBadFrame 相互包装),再判帧非法。
+	if errors.Is(err, frame.ErrVersionMismatch) {
+		return ErrVersionMismatchCode, "协议版本不受支持(§7)"
+	}
+	if errors.Is(err, frame.ErrBadFrame) {
+		return ErrBadFrameCode, "AUTH 帧必填字段缺失或非法(§2.3)"
+	}
 	msg := err.Error()
 	if strings.HasPrefix(msg, "ERR_") {
 		if i := strings.IndexByte(msg, ':'); i > 0 {
-			return msg[:i], msg[i+1:]
+			// auth.Error.Error() 形如 "ERR_XXX: message";按冒号切后必须 TrimSpace,
+			// 否则 ERR 帧的 message 带一个前导空格(L-8①,客户端展示/断言都难看)。
+			return msg[:i], strings.TrimSpace(msg[i+1:])
 		}
 	}
-	switch {
-	case strings.Contains(msg, "proto_version"):
-		return ErrVersionMismatchCode, msg
-	default:
-		return ErrInternalCode, msg
-	}
+	log.Printf("api: AUTH 未知错误(归 ERR_INTERNAL): %v", err)
+	return ErrInternalCode, internalErrMessage
 }
 
-// storeErrToCode 存储层错误 → §7 码(会话不存在归一化)。
+// storeErrToCode 存储层错误 → §7 码(会话不存在归一化);对外文案一律通用,
+// 原始串仅日志(避免 SQL/表结构外泄)。
 func storeErrToCode(err error, fallback string) (code, message string) {
 	if strings.Contains(err.Error(), errConvMissing.Error()) ||
 		strings.Contains(err.Error(), "store: 未找到") {
-		return ErrConvNotFound, err.Error()
+		log.Printf("api: 存储层未找到(归 %s): %v", ErrConvNotFound, err)
+		return ErrConvNotFound, "会话或目标不存在(§7)"
 	}
-	return fallback, err.Error()
+	log.Printf("api: 存储层错误(归 %s): %v", fallback, err)
+	return fallback, internalErrMessage
 }
 
 // clampPullLimit limit 钳制(§2.3:缺省 200、上限 500;≤0 取默认,>500 封顶)。

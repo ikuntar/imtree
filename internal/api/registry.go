@@ -119,6 +119,10 @@ type Session struct {
 	devicePubkey string // 设备公钥(cnf;可选,来源 AuthResult.DevicePubkey)
 	authed       bool
 
+	// remoteIP 建连时的远端 IP(transport 层连接自带 RemoteAddr;假连接为空)。
+	// AUTH 限速主键与未认证审计 actor(ip:<addr>)都取此值,Q10 要求按 IP 计。
+	remoteIP string
+
 	// 向前兼容计数(§版本化:未知帧型忽略并计数,不断连不回 ERR)。
 	unknownFrames int
 
@@ -135,15 +139,24 @@ type Session struct {
 
 	closeOnce sync.Once
 	closed    chan struct{}
+	// writerDone writer goroutine 退出信号(closeAfterFlush 等待「ERR 已写出」
+	// 用;审计 M-4 违例 ③:读循环返回即 Close 会 drain 掉队列里的 ERR)。
+	writerDone chan struct{}
 }
 
 func newSession(srv *Server, conn Conn) *Session {
-	return &Session{srv: srv, conn: conn, wake: make(chan struct{}, 1), closed: make(chan struct{})}
+	return &Session{srv: srv, conn: conn, wake: make(chan struct{}, 1),
+		closed: make(chan struct{}), writerDone: make(chan struct{}),
+		remoteIP: peerIP(conn)}
 }
 
 // UserID / DeviceID / DevicePubkey / IsAuthenticated 只读快照(供测试与注册表)。
 func (s *Session) UserID() string   { s.mu.RLock(); defer s.mu.RUnlock(); return s.userID }
 func (s *Session) DeviceID() string { s.mu.RLock(); defer s.mu.RUnlock(); return s.deviceID }
+
+// RemoteIP 建连远端 IP(空=连接不提供地址:测试假连接/内部流)。
+// 只读常量字段,无需加锁(构造期写、运行期读)。
+func (s *Session) RemoteIP() string { return s.remoteIP }
 
 // DevicePubkey 会话设备公钥(cnf;§6)。来源=Authenticator 的 AuthResult.DevicePubkey
 // (L1 首用绑定公钥/指纹);鉴权实现未提供时为空——空值不匹配任何 cnf 绑定。
@@ -248,7 +261,9 @@ func frameWireSize(f *frame.Frame) int {
 func (s *Session) writeLoop() {
 	// goroutine 入口 recover 纵深(与 dispatchSafe 互补):frame.WriteFrame /
 	// MustJSONFrame 构造路径若 panic,只收尾本连接(Close 幂等),不许杀进程。
+	// writerDone 必须在退出时关闭,closeAfterFlush 的「先回帧后断连」靠它同步。
 	defer func() {
+		close(s.writerDone)
 		if r := recover(); r != nil {
 			log.Printf("api: writer goroutine panic,已关闭会话: %v\n%s", r, debug.Stack())
 			s.Close()
@@ -329,6 +344,30 @@ func (s *Session) Close() {
 func (s *Session) closeAfter(f *frame.Frame) {
 	s.Enqueue(f)
 	s.Enqueue(closeMarker)
+}
+
+// flushCloseTimeout 「先回 ERR 后断连」的最大等待(防慢连接拖住读循环)。
+const flushCloseTimeout = 2 * time.Second
+
+// closeAfterFlush 尽力写出 f 后断连,并**等待 writer 真正写完**(≤flushCloseTimeout)。
+// 与 closeAfter 的区别=调用方在此同步等 writerDone:因此不会出现「ServeConn
+// 返回 → defer Close 先关连接 → 队列里的 ERR 被 drain 丢弃」的竞态——这正是
+// 审计 M-4 违例 ③(声明 20MiB 超限帧只收到静默 EOF、ERR_FRAME_TOO_LARGE 从未
+// 送达)的根因。写不进(对端不读/写超时/队列满)时仅记日志并强制 Close。
+func (s *Session) closeAfterFlush(f *frame.Frame) {
+	if f != nil {
+		// 用 tryEnqueue 拿到入队结果:写不进(队列满/已关闭)时记日志,继续走关闭。
+		if err := s.tryEnqueue(f); err != nil {
+			log.Printf("api: 断连前 ERR 帧未能入队(%v),按尽力而为继续关闭", err)
+		}
+	}
+	s.Enqueue(closeMarker)
+	select {
+	case <-s.writerDone:
+	case <-time.After(flushCloseTimeout):
+		log.Printf("api: 先回 ERR 后断连等待写超时(%s),强制关闭会话", flushCloseTimeout)
+		s.Close()
+	}
 }
 
 func (s *Session) wakeUp() {

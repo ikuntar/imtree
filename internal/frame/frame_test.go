@@ -134,3 +134,59 @@ func jsonDecode(s string, v any) error {
 }
 
 var _ = strings.TrimSpace // 保留 strings 导入位(后续向量用)
+
+// jsonFrameTypes v1 已定义/预留的 JSON 帧型全集(对照 §2.2 逐类型表)。
+// 审计 M-4 根因守卫:任何新增 JSON 帧型都必须在此登记,否则 DecodeJSON 会把
+// 合法帧判成「非 JSON 帧」(0xF0/0xF1 就是这样被漏掉的)。
+var jsonFrameTypes = []byte{
+	0x01, 0x02, 0x03, // AUTH / AUTH_OK / ERR
+	0x10, 0x11, 0x12, 0x13, // MSG / MSG_ACK / PULL / PULL_RESP
+	0x20, 0x21, 0x22, 0x23, // NOTE / GRP_ADD / GRP_KICK / GRP_LEAVE
+	0x30, 0x31, 0x32, // STREAM_OPEN / CLOSE / ACK
+	0x90, 0x91, // SVC_REG / SVC_LIST
+	0xF0, 0xF1, // PING / PONG
+	// 预留 JSON 段边界(§2.2:0x01-0x3F 均为 JSON 位段)
+	0x04, 0x2F, 0x3F,
+}
+
+// TestDecodeJSONAllKnownJSONTypes 逐型过 DecodeJSON:每个 JSON 帧型都必须能解出
+// 合法 JSON 对象;非 JSON 位段(DATA 0x80、0x92、0xF2)必须回 ErrBadFrame。
+func TestDecodeJSONAllKnownJSONTypes(t *testing.T) {
+	for _, typ := range jsonFrameTypes {
+		if !IsJSONType(typ) {
+			t.Errorf("帧型 0x%02X 应按 §2.2 判为 JSON 帧", typ)
+			continue
+		}
+		f := &Frame{Header: Header{Ver: Version, Type: typ},
+			Payload: []byte(`{"nonce":"x","conv_id":"c1","type":"read"}`)}
+		var m map[string]any
+		if err := f.DecodeJSON(&m); err != nil {
+			t.Errorf("帧型 0x%02X DecodeJSON 失败: %v", typ, err)
+			continue
+		}
+		if m["nonce"] != "x" {
+			t.Errorf("帧型 0x%02X 解码字段丢失: %+v", typ, m)
+		}
+	}
+
+	// 心跳两型是本次根因定点回归
+	for _, typ := range []byte{TypePing, TypePong} {
+		var p PingPayload
+		f := &Frame{Header: Header{Ver: Version, Type: typ}, Payload: []byte(`{"nonce":"n-1"}`)}
+		if err := f.DecodeJSON(&p); err != nil || p.Nonce != "n-1" {
+			t.Errorf("帧型 0x%02X 应解出 nonce=n-1: nonce=%q err=%v", typ, p.Nonce, err)
+		}
+	}
+
+	// 非 JSON 位段:二进制 DATA 与未定义位段必须拒解码
+	for _, typ := range []byte{0x00, TypeData, 0x92, 0xF2, 0xFF} {
+		if IsJSONType(typ) {
+			t.Errorf("帧型 0x%02X 不应判为 JSON 帧", typ)
+		}
+		f := &Frame{Header: Header{Ver: Version, Type: typ}, Payload: []byte(`{}`)}
+		var m map[string]any
+		if err := f.DecodeJSON(&m); !errors.Is(err, ErrBadFrame) {
+			t.Errorf("帧型 0x%02X 应 ErrBadFrame,得到 %v", typ, err)
+		}
+	}
+}

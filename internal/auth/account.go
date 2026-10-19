@@ -63,8 +63,11 @@ func (s *Service) RevokeDevice(ctx context.Context, userID, deviceID string) err
 			userID, deviceID); err != nil {
 			return newErr(ErrCodeInternal, "吊销设备会话: %v", err)
 		}
+		// 设备行标记吊销(L-8④):此前 revoked 列无任何写路径,设备面板/审计
+		// 无法区分「换过 token」与「已被吊销」。token_hash 置空仍是凭证失效的
+		// 判据,revoked=1 是持久语义位(重新登录时 UpsertDevice 会复位 0)。
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE devices SET token_hash='' WHERE id=?`, deviceID); err != nil {
+			`UPDATE devices SET token_hash='', revoked=1 WHERE id=?`, deviceID); err != nil {
 			return newErr(ErrCodeInternal, "清设备凭证: %v", err)
 		}
 		return nil
@@ -105,7 +108,7 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentDeviceID, o
 			return newErr(ErrCodeInternal, "吊销其他设备会话: %v", err)
 		}
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE devices SET token_hash='' WHERE user_id=? AND id<>?`,
+			`UPDATE devices SET token_hash='', revoked=1 WHERE user_id=? AND id<>?`,
 			userID, currentDeviceID); err != nil {
 			return newErr(ErrCodeInternal, "清其他设备凭证: %v", err)
 		}

@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
+	"strings"
 
 	"imtree/internal/auth"
 )
@@ -25,6 +27,12 @@ const (
 	// CodeBadRequest:§7 无 HTTP 面 400 专码(ERR_BAD_FRAME 是帧边界语义不可挪),
 	// 按 §7 末注「未列码=retryable=false 透传」新增,与 files 包口径一致。
 	CodeBadRequest = "ERR_BAD_REQUEST" // 400
+	// ErrNotFound 管理面资源不存在(404;删不存在的设备/邀请)。§7 无通用
+	// NOT_FOUND,HTTP 面新增,避免把「不存在」错报成 401 凭证失效。
+	ErrNotFound = "ERR_NOT_FOUND" // 404
+	// ErrConflict 唯一键冲突(409;重复 conv_id)。message 只用通用文案,
+	// SQL UNIQUE 串只进日志。
+	ErrConflict = "ERR_CONFLICT" // 409
 )
 
 // retryable 表(§7:RATE_LIMITED 可按 after_ms 退避重试;其余鉴权类禁止自动重试)。
@@ -58,6 +66,10 @@ func statusOf(code string) int {
 		return http.StatusTooManyRequests
 	case CodeBadRequest:
 		return http.StatusBadRequest
+	case ErrNotFound:
+		return http.StatusNotFound
+	case ErrConflict:
+		return http.StatusConflict
 	default:
 		return http.StatusInternalServerError
 	}
@@ -80,13 +92,20 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// isUniqueViolation 判定唯一键冲突(mattn/go-sqlite3 错误串含
+// "UNIQUE constraint failed";不 import 驱动常量以保持错误面解耦)。
+func isUniqueViolation(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "unique constraint")
+}
+
 // mapAuthErr 把 *auth.Error 的 §7 码透传成 HTTP 面 APIError;非类型化错误归
-// ERR_INTERNAL(500)。auth 包错误一律不吞码——客户端只认码(§7)。
+// ERR_INTERNAL(500;原始错误串只进日志)。auth 包错误一律不吞码——客户端只认码(§7)。
 func mapAuthErr(err error) *APIError {
 	var ae *auth.Error
 	if errors.As(err, &ae) {
 		code := string(ae.Code)
 		return &APIError{Code: code, Message: ae.Message, Retry: retryableCodes[code]}
 	}
-	return newErr(ErrInternal, "internal: %v", err)
+	log.Printf("adminapi: 未类型化错误(归 ERR_INTERNAL): %v", err)
+	return newErr(ErrInternal, "服务端内部错误")
 }

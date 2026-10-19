@@ -37,6 +37,55 @@ const (
 // ErrNotSecurity 拒绝删除安全事件(Q9:绝不静默删安全事件)。
 var ErrNotSecurity = errors.New("audit: 安全事件不可删除")
 
+// actor 统一 schema 语义(Q9):user:<uid>(已认证用户)/ ip:<addr>(匿名、未认证)/
+// agent:<id>(委托主体)/ system(内部定时任务、轮转)。调用点一律经
+// UserActor/IPActor/NormalizeActor 归一,禁止再写裸 uid 或 "anonymous"
+// (裸 uid 无法区分主体类型,审计查询/统计会被混入)。
+const (
+	ActorSystem = "system"
+)
+
+// UserActor 已认证用户主体。uid 为空时退回匿名 ip:unknown(不应发生,防御)。
+func UserActor(uid string) string {
+	if strings.TrimSpace(uid) == "" {
+		return IPActor("")
+	}
+	if strings.HasPrefix(uid, "user:") {
+		return uid // 已是 schema 形态(如 principal),幂等
+	}
+	return "user:" + uid
+}
+
+// IPActor 匿名/未认证主体。addr 允许空(测试假连接、上游未提供)→ ip:unknown,
+// 保持「ip:」前缀可解析,不用 anonymous 这类无类型串。
+func IPActor(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if strings.HasPrefix(addr, "ip:") {
+		return addr
+	}
+	if addr == "" {
+		addr = "unknown"
+	}
+	return "ip:" + addr
+}
+
+// NormalizeActor 把历史调用点的 actor 归一到 schema 形态:
+// 已带 user:/ip:/agent: 前缀或等于 system 的原样返回;空 → ip:unknown;
+// 其余视为裸 uid → user:<uid>(兼容旧调用点,滚动改造期不产生混合格式)。
+func NormalizeActor(actor string) string {
+	switch {
+	case actor == "":
+		return IPActor("")
+	case actor == ActorSystem,
+		strings.HasPrefix(actor, "user:"),
+		strings.HasPrefix(actor, "ip:"),
+		strings.HasPrefix(actor, "agent:"):
+		return actor
+	default:
+		return UserActor(actor)
+	}
+}
+
 // Row 对应 audit_log 一行。
 type Row struct {
 	ID         string // 应用生成 id(uuid 形态)

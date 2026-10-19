@@ -4,7 +4,6 @@ package api
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -136,8 +135,8 @@ func TestSvcRegPersistsNodeSharesAndAudit(t *testing.T) {
 	if !ok {
 		t.Fatal("应落 node_register 审计")
 	}
-	if row.Actor != "alice" || !row.IsSecurity {
-		t.Fatalf("node_register 应 actor=alice security=true,实际 %+v", row)
+	if row.Actor != "user:alice" || !row.IsSecurity {
+		t.Fatalf("node_register 应 actor=user:alice security=true,实际 %+v", row)
 	}
 
 	// 断连清理:节点置 offline(异步读循环退出路径,轮询等待)。
@@ -194,7 +193,7 @@ func TestStreamOpenAudit(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if !strings.HasPrefix(row.Actor, "alice") || !row.IsSecurity {
-		t.Fatalf("stream_open 应 actor=alice 且 security=true(Q9 必录),实际 %+v", row)
+	if row.Actor != "user:alice" || !row.IsSecurity {
+		t.Fatalf("stream_open 应 actor=user:alice 且 security=true(Q9 必录),实际 %+v", row)
 	}
 }

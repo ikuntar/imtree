@@ -92,8 +92,8 @@ func TestHTTPProxyAuditsStreamOpen(t *testing.T) {
 	if !ok {
 		t.Fatal("/proxy/ 成功开流应落 stream_open 审计")
 	}
-	if row.Actor != "alice" {
-		t.Fatalf("审计 actor 应为 alice,实际 %q", row.Actor)
+	if row.Actor != "user:alice" {
+		t.Fatalf("审计 actor 应为 user:alice(schema 语义),实际 %q", row.Actor)
 	}
 	if !row.IsSecurity {
 		t.Fatal("stream_open 属 Q9 必录安全事件(security=true)")

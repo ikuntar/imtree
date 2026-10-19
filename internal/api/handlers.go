@@ -5,6 +5,8 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"runtime"
 	"time"
 	"unicode/utf8"
@@ -42,6 +44,12 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 			"body>4000 rune 或整条>64KB,超限拒收不拆分(§4.3)", f.RID))
 		return
 	}
+	// head 自由 JSON 轻校验(L-5)+ 附件上限(M-5,协议 §4.3 ≤8):业务拒绝,
+	// 回 ERR_BAD_REQUEST 但不断连(帧边界完好,区别于 ERR_BAD_FRAME)。
+	if err := validateHead(p.Head, srv.msgAttachmentsMax()); err != nil {
+		sess.Enqueue(errFromCode(ErrBadRequestCode, err.Error(), f.RID))
+		return
+	}
 	conv, uid := *p.ConvID, sess.UserID()
 	// kind=edit:原地 update 专路径(不产生新 seq,§4.3)
 	if *p.Kind == "edit" {
@@ -56,7 +64,10 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 	if !srv.requireMember(sess, f, conv, uid) {
 		return
 	}
-	now := time.Now().Unix()
+	// H-3:msg_ts 冻结 epoch 毫秒(§2.3);messages.created_at 仍用秒——
+	// store 的 30 天幂等窗以秒计(IdempotencyWindowSecs),不可混用毫秒。
+	t := time.Now()
+	nowMs, createdAt := t.UnixMilli(), t.Unix()
 	headJSON, attachJSON := splitHead(p.Head)
 	fileIDs := headAttachmentFileIDs(p.Head)
 	var seq uint64
@@ -67,7 +78,7 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 		// 与消息 INSERT 同一事务(§4.3/Q13);任一失败整体回滚(无消息行)。
 		var res AttachResult
 		seq, res, err = srv.store.AttachMessage(conv, uid, cmid, *p.Kind, p.Body,
-			attachJSON, headJSON, fileIDs, now)
+			attachJSON, headJSON, fileIDs, createdAt)
 		if err != nil {
 			srv.enqueueMsgInsertErr(sess, f, err)
 			return
@@ -85,7 +96,7 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 			dup = true
 		}
 	} else {
-		seq, dup, err = srv.store.InsertMessage(conv, uid, cmid, *p.Kind, p.Body, attachJSON, headJSON, now)
+		seq, dup, err = srv.store.InsertMessage(conv, uid, cmid, *p.Kind, p.Body, attachJSON, headJSON, createdAt)
 		if err != nil {
 			srv.enqueueMsgInsertErr(sess, f, err)
 			return
@@ -98,7 +109,7 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 	}
 	convID, cmid := conv, *p.ClientMsgID
 	sess.Enqueue(frame.MustJSONFrame(frame.TypeMsgAck, f.RID, frame.MsgAckPayload{
-		ClientMsgID: &cmid, Seq: &seq, ConvID: &convID, Status: &status, MsgTs: &now,
+		ClientMsgID: &cmid, Seq: &seq, ConvID: &convID, Status: &status, MsgTs: &nowMs,
 	}))
 	if dup {
 		return // 幂等命中=此前已投递过,不再广播(§4.2)
@@ -129,7 +140,7 @@ func (srv *Server) handleEdit(sess *Session, f *frame.Frame, p *frame.MsgPayload
 	headJSON, _ := splitHead(p.Head)
 	found, author, editCount, err := srv.store.EditMessage(conv, uid, *p.Seq, p.Body, headJSON, now)
 	if err != nil {
-		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		srv.enqueueInternalErr(sess, f, err)
 		return
 	}
 	if !found {
@@ -189,15 +200,15 @@ func (srv *Server) handleRevoke(sess *Session, f *frame.Frame, p *frame.MsgPaylo
 	}
 	origSeq, err := srv.store.RevokeTarget(conv, target, time.Now().Unix())
 	if err != nil {
-		if err == errConvMissing {
+		if errors.Is(err, errConvMissing) {
 			sess.Enqueue(errFromCode(ErrConvNotFound, "撤回目标不存在(§7)", f.RID))
 			return
 		}
-		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		srv.enqueueInternalErr(sess, f, err)
 		return
 	}
 	convID, cmid, kind := conv, *p.ClientMsgID, "revoke"
-	status, now := "ok", time.Now().Unix()
+	status, now := "ok", time.Now().UnixMilli() // msg_ts 冻结 epoch 毫秒(§2.3)
 	sess.Enqueue(frame.MustJSONFrame(frame.TypeMsgAck, f.RID, frame.MsgAckPayload{
 		ClientMsgID: &cmid, Seq: &origSeq, ConvID: &convID, Status: &status, MsgTs: &now,
 	}))
@@ -233,11 +244,11 @@ func (srv *Server) handlePull(sess *Session, f *frame.Frame) {
 	limit := clampPullLimit(p.Limit)
 	rows, maxSeq, err := srv.store.PullMessages(conv, *p.SinceSeq, limit)
 	if err != nil {
-		if err == errConvMissing {
+		if errors.Is(err, errConvMissing) {
 			sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
 			return
 		}
-		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		srv.enqueueInternalErr(sess, f, err)
 		return
 	}
 	msgs := make([]frame.MsgPayload, 0, len(rows))
@@ -257,13 +268,13 @@ func (srv *Server) handlePull(sess *Session, f *frame.Frame) {
 	// last_read_seq:当前用户在该会话的已读水位(§4.4;字段只增不删,兼容旧客户端)
 	lastRead, err := srv.store.LastReadSeq(conv, uid)
 	if err != nil {
-		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		srv.enqueueInternalErr(sess, f, err)
 		return
 	}
 	// members:会话成员裸 user_id 数组(群成员管理;字段只增,旧客户端可忽略)
 	members, err := srv.store.Members(conv)
 	if err != nil {
-		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		srv.enqueueInternalErr(sess, f, err)
 		return
 	}
 	sess.Enqueue(frame.MustJSONFrame(frame.TypePullResp, f.RID, frame.PullRespPayload{
@@ -277,7 +288,9 @@ func (srv *Server) handlePull(sess *Session, f *frame.Frame) {
 // handleNote 即时通知(§2.3/§4.5):
 //   - type=read:①成员校验 ②推进 last_read_seq(单调不回退,§4.4)③回 ACK
 //     ④向会话其他在线成员转发该 NOTE(S→C,user_id=当前用户;投递失败静默);
-//   - type=kp|typing(二期)与未知 type:仅回 ACK,不报错不转发。
+//   - type=kp|typing(二期):仅回 ACK,不转发;
+//   - 未知 type(§2.2 未知 enum 值):**忽略该帧并 ACK**,不报错不断连、不转发
+//     ——不做成员校验(该帧无任何可观察副作用,忽略即安全)。
 func (srv *Server) handleNote(sess *Session, f *frame.Frame) {
 	var p frame.NotePayload
 	if err := f.DecodeJSON(&p); err != nil {
@@ -286,6 +299,11 @@ func (srv *Server) handleNote(sess *Session, f *frame.Frame) {
 	}
 	if err := p.Validate(); err != nil {
 		sess.closeAfter(errFromCode(ErrBadFrameCode, err.Error(), f.RID))
+		return
+	}
+	// 未知 type 值:ACK 后直接丢弃(§2.2 前向兼容;审计 M-4 违例 ②)。
+	if p.Type != nil && !frame.NoteTypeKnown(*p.Type) {
+		sess.Enqueue(ackFrame(f.RID, nil))
 		return
 	}
 	// 防御式判空(三层修复之 b):NOTE 必填指针 conv_id。
@@ -302,7 +320,7 @@ func (srv *Server) handleNote(sess *Session, f *frame.Frame) {
 	// 已读水位写路径:READ 推进 last_read_seq(§2.3/§4.4);单调不回退由 store 保证
 	if isRead {
 		if err := srv.store.AdvanceReadSeq(conv, uid, p.Seq); err != nil {
-			sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+			srv.enqueueInternalErr(sess, f, err)
 			return
 		}
 	}
@@ -317,9 +335,16 @@ func (srv *Server) handleNote(sess *Session, f *frame.Frame) {
 // ------------------------------------------------------------- PING(0xF0)
 
 // handlePing 心跳:回 PONG 回填 rid 与 nonce(§2.3)。
+// 载荷语法错不视为断连理由(心跳宽容),但 nonce 仍**原样回填**已解出的部分:
+// DecodeJSON 失败不清空已有字段,回填 p.Nonce 即「能解多少回多少」。
+// 审计 M-4:此前 0xF0/0xF1 不在 IsJSONType 白名单,DecodeJSON 恒 ErrBadFrame
+// 且错误被吞,PONG 永远回 {};白名单修复后此路径正常拿到 nonce。
 func (srv *Server) handlePing(sess *Session, f *frame.Frame) {
 	var p frame.PingPayload
-	_ = f.DecodeJSON(&p) // nonce 可空,语法错也不断连(心跳宽容)
+	if err := f.DecodeJSON(&p); err != nil {
+		// 容错:只记日志,仍回 PONG(边界完好,nonce 缺省为空)。
+		log.Printf("api: PING 载荷解码失败(按空 nonce 回 PONG): %v", err)
+	}
 	sess.Enqueue(frame.MustJSONFrame(frame.TypePong, f.RID, frame.PongPayload{Nonce: p.Nonce}))
 }
 
@@ -341,6 +366,13 @@ func (srv *Server) handleGrpAdd(sess *Session, f *frame.Frame) {
 		sess.closeAfter(errFromCode(ErrBadFrameCode, "GRP_ADD 缺必填指针(conv_id)", f.RID))
 		return
 	}
+	// L-6:单帧 members 数超协议上限=业务拒绝(ERR_BAD_REQUEST),**不断连**——
+	// 帧边界完好,断连过重(此前走 Validate 的 ERR_BAD_FRAME + closeAfter)。
+	if len(p.Members) > frame.MaxGroupMembers {
+		sess.Enqueue(errFromCode(ErrBadRequestCode,
+			"GRP_ADD members 数超上限 50(§群成员管理)", f.RID))
+		return
+	}
 	conv, uid := *p.ConvID, sess.UserID()
 	if !srv.grpPrecheck(sess, f, conv, uid, true) {
 		return
@@ -349,10 +381,10 @@ func (srv *Server) handleGrpAdd(sess *Session, f *frame.Frame) {
 		switch {
 		case errors.Is(err, ErrGroupFull):
 			sess.Enqueue(errFromCode(ErrQuotaExceeded, "群成员数已达上限 50(§7)", f.RID))
-		case err == errConvMissing:
+		case errors.Is(err, errConvMissing):
 			sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
 		default:
-			sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+			srv.enqueueInternalErr(sess, f, err)
 		}
 		return
 	}
@@ -380,11 +412,11 @@ func (srv *Server) handleGrpKick(sess *Session, f *frame.Frame) {
 		return
 	}
 	if err := srv.store.RemoveMember(conv, *p.UserID); err != nil {
-		if err == errConvMissing {
+		if errors.Is(err, errConvMissing) {
 			sess.Enqueue(errFromCode(ErrNotMember, "目标用户非会话成员(§7)", f.RID))
 			return
 		}
-		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		srv.enqueueInternalErr(sess, f, err)
 		return
 	}
 	sess.Enqueue(ackFrame(f.RID, nil))
@@ -411,11 +443,13 @@ func (srv *Server) handleGrpLeave(sess *Session, f *frame.Frame) {
 		return
 	}
 	if err := srv.store.LeaveConv(conv, uid); err != nil {
-		if err == errConvMissing {
-			sess.Enqueue(errFromCode(ErrNotMember, "非会话成员(§7)", f.RID))
+		if errors.Is(err, errConvMissing) {
+			// M-3③:会话不存在 → ERR_CONV_NOT_FOUND(不再与「非成员」同码),
+			// message 不含 store 原始错误串。
+			sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
 			return
 		}
-		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		srv.enqueueInternalErr(sess, f, err)
 		return
 	}
 	sess.Enqueue(ackFrame(f.RID, nil))
@@ -428,11 +462,11 @@ func (srv *Server) handleGrpLeave(sess *Session, f *frame.Frame) {
 func (srv *Server) grpPrecheck(sess *Session, f *frame.Frame, conv, uid string, needOwner bool) bool {
 	typ, err := srv.store.ConvType(conv)
 	if err != nil {
-		if err == errConvMissing {
+		if errors.Is(err, errConvMissing) {
 			sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
 			return false
 		}
-		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		srv.enqueueInternalErr(sess, f, err)
 		return false
 	}
 	if typ != "grp" {
@@ -441,7 +475,7 @@ func (srv *Server) grpPrecheck(sess *Session, f *frame.Frame, conv, uid string, 
 	}
 	role, err := srv.store.MemberRole(conv, uid)
 	if err != nil {
-		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		srv.enqueueInternalErr(sess, f, err)
 		return false
 	}
 	if role == "" {
@@ -470,10 +504,18 @@ func (srv *Server) notifyGroupChange(conv, uid string, skip *Session) {
 func (srv *Server) requireMember(sess *Session, f *frame.Frame, conv, uid string) bool {
 	ok, err := srv.store.IsMember(conv, uid)
 	if err != nil {
-		sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+		srv.enqueueInternalErr(sess, f, err)
 		return false
 	}
 	if !ok {
+		// L-7:区分「会话不存在」(ERR_CONV_NOT_FOUND)与「存在但非成员」
+		// (ERR_NOT_MEMBER)。IsMember 对两种情况都回 false,故回查存在性;
+		// 存在性查询失败时保守回 NOT_MEMBER(不泄露内部错误)。
+		exists, e := srv.store.ConvExists(conv)
+		if e == nil && !exists {
+			sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
+			return false
+		}
 		sess.Enqueue(errFromCode(ErrNotMember, "非会话成员(§7)", f.RID))
 		return false
 	}
@@ -513,14 +555,89 @@ func splitHead(head map[string]any) (headJSON, attachJSON string) {
 	return headJSON, attachJSON
 }
 
+// head 自由 JSON 轻校验上限(L-5:键数 ≤16、单值 ≤1KB;§4.3 head 为预留键
+// 对象,不是任意大 blob 的旁路)。值长度按「该值序列化后的字节数」计。
+const (
+	maxHeadKeys       = 16
+	maxHeadValueBytes = 1024
+)
+
+// DefaultAttachmentsMax 附件条数缺省上限(协议 §4.3 ≤8;config.Messages.
+// AttachmentsMax 覆盖)。
+const DefaultAttachmentsMax = 8
+
+// msgAttachmentsMax 当前生效附件上限(未注入/非正值回落到协议缺省 8)。
+func (srv *Server) msgAttachmentsMax() int {
+	if srv != nil && srv.attachmentsMax > 0 {
+		return srv.attachmentsMax
+	}
+	return DefaultAttachmentsMax
+}
+
+// validateHead head 轻校验(L-5/M-5):键数、单值体积、reply/mentions/
+// attachments 类型与附件条数。返回 error 即业务拒绝(回 ERR_BAD_REQUEST)。
+func validateHead(head map[string]any, maxAttachments int) error {
+	if head == nil {
+		return nil
+	}
+	if len(head) > maxHeadKeys {
+		return fmt.Errorf("head 键数 %d 超上限 %d(§4.3)", len(head), maxHeadKeys)
+	}
+	for k, v := range head {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return fmt.Errorf("head.%s 不是合法 JSON 值", k)
+		}
+		if len(b) > maxHeadValueBytes {
+			return fmt.Errorf("head.%s 单值超 1KB(§4.3)", k)
+		}
+	}
+	if v, ok := head["reply"]; ok {
+		switch n := v.(type) {
+		case float64:
+			if n < 0 || n != float64(uint64(n)) {
+				return fmt.Errorf("head.reply 须为非负整数 seq(§4.3)")
+			}
+		case json.Number:
+			if i, err := n.Int64(); err != nil || i < 0 {
+				return fmt.Errorf("head.reply 须为非负整数 seq(§4.3)")
+			}
+		default:
+			return fmt.Errorf("head.reply 须为非负整数 seq(§4.3)")
+		}
+	}
+	if v, ok := head["mentions"]; ok {
+		arr, ok := v.([]any)
+		if !ok {
+			return fmt.Errorf("head.mentions 须为数组(§4.3)")
+		}
+		for _, it := range arr {
+			if _, ok := it.(string); !ok {
+				return fmt.Errorf("head.mentions 元素须为 user_id 字符串(§4.3)")
+			}
+		}
+	}
+	if v, ok := head["attachments"]; ok {
+		arr, ok := v.([]any)
+		if !ok {
+			return fmt.Errorf("head.attachments 须为数组(§4.3)")
+		}
+		if maxAttachments > 0 && len(arr) > maxAttachments {
+			return fmt.Errorf("head.attachments 条数 %d 超上限 %d(§4.3)",
+				len(arr), maxAttachments)
+		}
+	}
+	return nil
+}
+
 // enqueueMsgInsertErr 消息落库错误统一映射:会话不存在 → ERR_CONV_NOT_FOUND,
-// 其余 → ERR_INTERNAL(§7)。
+// 其余 → ERR_INTERNAL(§7;原始错误串只进日志)。
 func (srv *Server) enqueueMsgInsertErr(sess *Session, f *frame.Frame, err error) {
-	if err == errConvMissing {
+	if errors.Is(err, errConvMissing) {
 		sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
 		return
 	}
-	sess.Enqueue(errFromCode(ErrInternalCode, err.Error(), f.RID))
+	srv.enqueueInternalErr(sess, f, err)
 }
 
 // headAttachmentFileIDs 从 head.attachments 提取 file_id 列表(§4.3;元素含

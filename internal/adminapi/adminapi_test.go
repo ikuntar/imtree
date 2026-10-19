@@ -31,8 +31,10 @@ type stubCred struct {
 	passChanged []string
 	redeemed    []string
 	revokeErr   error
-	passErr     error
-	redeemErr   error
+	// revokeInviteErr 邀请撤销错误注入(幂等/404/400 用例)。
+	revokeInviteErr error
+	passErr         error
+	redeemErr       error
 }
 
 func (s *stubCred) ListDevices(_ context.Context, userID string) ([]auth.DeviceInfo, error) {
@@ -70,7 +72,7 @@ func (s *stubCred) CreateInvite(_ context.Context, issuer, note string) (string,
 }
 func (s *stubCred) RevokeInvite(_ context.Context, id string) error {
 	s.revokeIDs = append(s.revokeIDs, id)
-	return nil
+	return s.revokeInviteErr
 }
 
 // VerifyAccess stub:token 形如 tok-<uid> → Claims{Sub:user:<uid>,DeviceID:dev-<uid>}(红线①)。
@@ -348,11 +350,14 @@ func TestRevokeDevice(t *testing.T) {
 	if len(cred.revoked) != 1 {
 		t.Fatalf("拒绝后不应再触达凭证面,得到 %v", cred.revoked)
 	}
-	// 负例:凭证面回错 → 映射 401。
+	// 负例:凭证面回「不存在/非本人」→ 404(资源不存在,不再是 401 凭证失效)。
 	cred.revokeErr = auth.ErrNotAuthenticated
 	rec = doReq(h, http.MethodDelete, "/v1/devices/dev-x", "", "u-member")
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("越权/不存在应 401,得到 %d", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("不存在设备应 404,得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), ErrNotFound) {
+		t.Fatalf("应回 %s: %s", ErrNotFound, rec.Body.String())
 	}
 }
 

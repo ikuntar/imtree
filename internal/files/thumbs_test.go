@@ -6,6 +6,8 @@ package files
 
 import (
 	"bytes"
+	"encoding/binary"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -157,4 +159,127 @@ func TestThumbAuth(t *testing.T) {
 	if c, b := do(t, h, http.MethodGet, "/files/"+id+"/thumb?size=256", "u2", nil); c != http.StatusNotFound {
 		t.Fatalf("非属主(未挂接)thumb 应 404,实际 %d %s", c, b)
 	}
+}
+
+// writePNGChunk 写一个 PNG chunk(长度+类型+数据+CRC32),用于构造只有头部的图。
+func writePNGChunk(buf *bytes.Buffer, typ string, data []byte) {
+	var n [4]byte
+	binary.BigEndian.PutUint32(n[:], uint32(len(data)))
+	buf.Write(n[:])
+	crc := crc32.NewIEEE()
+	crc.Write([]byte(typ))
+	crc.Write(data)
+	buf.WriteString(typ)
+	buf.Write(data)
+	binary.BigEndian.PutUint32(n[:], crc.Sum32())
+	buf.Write(n[:])
+}
+
+// pngHeaderOnly 构造仅 IHDR+IEND 的 PNG:声明 w×h 但文件 <100B、无 IDAT。
+// 用于解压炸弹用例——服务端 image.DecodeConfig 读头即拒,绝不分配像素内存。
+func pngHeaderOnly(w, h uint32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a})
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], w)
+	binary.BigEndian.PutUint32(ihdr[4:8], h)
+	ihdr[8] = 8 // bit depth
+	ihdr[9] = 2 // color type: truecolor RGB
+	writePNGChunk(&buf, "IHDR", ihdr)
+	writePNGChunk(&buf, "IEND", nil)
+	return buf.Bytes()
+}
+
+// assertThumbMarker 断言终态标记文件存在。id 为 file_id,status 为 none|failed。
+func assertThumbMarker(t *testing.T, h *Handler, id, status string) {
+	t.Helper()
+	p := filepath.Join(h.cfg.DataDir, "thumbs", id+"."+status)
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatalf("终态标记 %s 应存在: %v", p, err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("终态标记 %s 权限应 0600,实际 %v", p, fi.Mode().Perm())
+	}
+}
+
+// assertNoThumbFiles 断言两档产物均不存在(失败路径清半成品)。
+func assertNoThumbFiles(t *testing.T, h *Handler, id string) {
+	t.Helper()
+	for _, size := range []int{256, 1024} {
+		p := filepath.Join(h.cfg.DataDir, "thumbs", id+"_"+strconv.Itoa(size)+".jpg")
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("失败文件不应残留缩略图 %s(err=%v)", p, err)
+		}
+	}
+}
+
+// waitThumbStatus 轮询 complete 幂等端点,直到 thumb_status=want(5s 超时)。
+// 异步生成不改 complete 响应契约,故用幂等复读观测终态。
+func waitThumbStatus(t *testing.T, h *Handler, id, want string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	var last string
+	for time.Now().Before(deadline) {
+		c, b := doJSON(t, h, http.MethodPost, "/files/"+id+"/complete", "u1", nil)
+		if c != http.StatusOK {
+			t.Fatalf("complete 幂等复读: %d %s", c, b)
+		}
+		last, _ = decodeJSON(t, b)["thumb_status"].(string)
+		if last == want {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("thumb_status 应在 5s 内变为 %q,实际 %q", want, last)
+}
+
+// TestThumbBombRejected 解压炸弹:头部声明超大宽高(单边 >8192 或 >32M 像素)
+// 的合法 PNG 头,须直接判 none(不解码、不 OOM),两档 GET 404,且落 .none 标记。
+func TestThumbBombRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		w, h uint32
+	}{
+		{"超单边 20000×20000", 20000, 20000},
+		{"超总像素 8000×5000=40M", 8000, 5000},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h, _ := newHandler(t, nil)
+			data := pngHeaderOnly(c.w, c.h) // 文件 <100B,声明像素极大
+			id, code, body := uploadFile(t, h, "u1", "image/png", data)
+			if code != http.StatusOK {
+				t.Fatalf("complete: %d %s", code, body)
+			}
+			waitThumbStatus(t, h, id, thumbStatusNone)
+			for _, size := range []string{"256", "1024"} {
+				if gc, gb := do(t, h, http.MethodGet, "/files/"+id+"/thumb?size="+size, "u1", nil); gc != http.StatusNotFound {
+					t.Fatalf("bomb thumb?size=%s 应 404,实际 %d %s", size, gc, gb)
+				}
+			}
+			assertThumbMarker(t, h, id, thumbStatusNone)
+			assertNoThumbFiles(t, h, id)
+		})
+	}
+}
+
+// TestThumbDecodeFailureTerminal 生成失败终态:声明 image/png 但内容非图片 →
+// image.DecodeConfig 失败,thumb_status 应从 generating 收敛为 failed,
+// 两档 404,落 .failed 标记且无半成品残留(不再恒 generating)。
+func TestThumbDecodeFailureTerminal(t *testing.T) {
+	h, _ := newHandler(t, nil)
+	data := []byte("this is definitely not a png, just garbage bytes")
+	id, code, body := uploadFile(t, h, "u1", "image/png", data)
+	if code != http.StatusOK {
+		t.Fatalf("complete: %d %s", code, body)
+	}
+	waitThumbStatus(t, h, id, thumbStatusFailed)
+	for _, size := range []string{"256", "1024"} {
+		if gc, gb := do(t, h, http.MethodGet, "/files/"+id+"/thumb?size="+size, "u1", nil); gc != http.StatusNotFound {
+			t.Fatalf("失败文件 thumb?size=%s 应 404,实际 %d %s", size, gc, gb)
+		}
+	}
+	assertThumbMarker(t, h, id, thumbStatusFailed)
+	assertNoThumbFiles(t, h, id)
 }

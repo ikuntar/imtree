@@ -2,9 +2,11 @@
 package adminapi
 
 import (
+	"errors"
 	"net/http"
 
 	"imtree/internal/audit"
+	"imtree/internal/auth"
 )
 
 // createInvite 签发邀请码;uid = 当前管理员(由路由自鉴权结果传入,幂等可信)。
@@ -30,8 +32,8 @@ func (h *Handler) createInvite(w http.ResponseWriter, r *http.Request, uid strin
 }
 
 // revokeInvite 一键吊销(Q10 泄露止血)。DELETE /v1/admin/invites/{id};
-// 仅 pending 可吊销,不存在/已核销 → auth 包回 ERR_TOKEN_REVOKED,
-// statusOf 依 §7 映射 401。
+// 幂等语义:已 revoked 再撤 → 200(重复操作不报错);已核销 → 400;
+// 不存在 → 404(不再错报 401 ERR_TOKEN_REVOKED)。
 func (h *Handler) revokeInvite(w http.ResponseWriter, r *http.Request, uid, id string) {
 	if r.Method != http.MethodDelete {
 		writeJSON(w, http.StatusMethodNotAllowed,
@@ -39,6 +41,10 @@ func (h *Handler) revokeInvite(w http.ResponseWriter, r *http.Request, uid, id s
 		return
 	}
 	if err := h.cred.RevokeInvite(r.Context(), id); err != nil {
+		if errors.Is(err, auth.ErrInviteNotFound) {
+			writeErr(w, newErr(ErrNotFound, "邀请不存在"))
+			return
+		}
 		writeErr(w, mapAuthErr(err))
 		return
 	}

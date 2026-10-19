@@ -4,6 +4,7 @@ package adminapi
 
 import (
 	"context"
+	"net"
 
 	"imtree/internal/audit"
 	"imtree/internal/ratelimit"
@@ -77,15 +78,30 @@ func WithShares(s SharesStore) Option {
 }
 
 // auditOp 统一落审计(nil 安全;审计失败不阻断业务,记入响应外日志由上层看)。
+// actor 归一为 Q9 schema:user:<uid> / ip:<addr> / system(见 audit.NormalizeActor);
+// 调用点传裸 uid 或已带前缀的 principal 都可,输出不会出现混合格式。
 func (h *Handler) auditOp(actor, action, target string, security bool) {
 	if h.auditor == nil {
 		return
 	}
-	_ = h.auditor.Log(actor, action, target, security)
+	_ = h.auditor.Log(audit.NormalizeActor(actor), action, target, security)
+}
+
+// peerHost 取 HTTP 请求远端地址的 IP 部分(未认证端点审计 actor=ip:<addr>)。
+// 不信任 X-Forwarded-For:部署层若无受信反代,该头可被客户端任意伪造,
+// 与帧面 loginKeys 的「不可伪造键」原则保持一致。
+func peerHost(remoteAddr string) string {
+	if remoteAddr == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		return host
+	}
+	return remoteAddr
 }
 
 // allowIn 端点防刷(nil 安全;拒绝时 afterMs 可作响应退避)。
-// 档位=KindHTTP(操作者维度,120/min):/v1/* 是逐请求端点,不能套 KindConn
+// 档位=KindHTTP(操作者维度,240/min):/v1/* 是逐请求端点,不能套 KindConn
 // (那档语义是「建连」,5/min,会把一次页面加载误伤成 429)。
 func (h *Handler) allowIn(uid string) (bool, int64) {
 	if h.limiter == nil {

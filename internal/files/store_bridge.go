@@ -26,6 +26,7 @@ type fileRow struct {
 	MIME        sql.NullString
 	Status      string
 	Size        int64
+	ChunkSize   int64 // 上传会话片长(字节);0=用配置(审计 H-2)
 	InitiatedAt int64
 	CompletedAt sql.NullInt64
 	LinkedAt    sql.NullInt64
@@ -37,11 +38,11 @@ type fileRow struct {
 func getFile(ctx context.Context, db *store.DB, id string) (fileRow, error) {
 	var r fileRow
 	err := db.QueryRow(ctx,
-		`SELECT id, owner_id, conv_id, name, sha256, path, mime, status, size,
+		`SELECT id, owner_id, conv_id, name, sha256, path, mime, status, size, chunk_size,
 		        initiated_at, completed_at, linked_at, hold_until, ref_count
 		   FROM files WHERE id=?`, id).
 		Scan(&r.ID, &r.OwnerID, &r.ConvID, &r.Name, &r.SHA256, &r.Path, &r.MIME, &r.Status,
-			&r.Size, &r.InitiatedAt, &r.CompletedAt, &r.LinkedAt, &r.HoldUntil, &r.RefCount)
+			&r.Size, &r.ChunkSize, &r.InitiatedAt, &r.CompletedAt, &r.LinkedAt, &r.HoldUntil, &r.RefCount)
 	if err != nil {
 		return fileRow{}, err
 	}
@@ -75,28 +76,34 @@ func recordChunk(ctx context.Context, db *store.DB, fileID string, idx int,
 	})
 }
 
-// allChunkHashes 汇总全部已收分片的 per-chunk sha256(升序 idx)。
-// 返回:hash 列表、每片字节数列表、声明总大小与实际分片总和。
+// chunkDigests 汇总全部已收分片的 per-chunk sha256(升序 idx)。
+// 返回:idx 列表、hash 列表(与 idx 同序)、每片字节数列表、实际分片字节总和。
+// idx 必须随行返回:complete 的对账要按「idx 是否恰好覆盖 0..chunk_total-1」判定,
+// 只按下标位置比对会把稀疏落库(缺片)误当成连续(审计 H-2 同批修复)。
 func chunkDigests(ctx context.Context, db *store.DB, fileID string) (
-	hashes []string, sizes []int64, sum int64, err error) {
+	idxs []int, hashes []string, sizes []int64, sum int64, err error) {
 	rows, err := db.Query(ctx,
-		`SELECT hash, size FROM file_chunks WHERE file_id=? AND received_at IS NOT NULL
+		`SELECT idx, hash, size FROM file_chunks WHERE file_id=? AND received_at IS NOT NULL
 		 ORDER BY idx ASC`, fileID)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, nil, 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var h string
-		var s int64
-		if err := rows.Scan(&h, &s); err != nil {
-			return nil, nil, 0, err
+		var (
+			idx int
+			h   string
+			s   int64
+		)
+		if err := rows.Scan(&idx, &h, &s); err != nil {
+			return nil, nil, nil, 0, err
 		}
+		idxs = append(idxs, idx)
 		hashes = append(hashes, h)
 		sizes = append(sizes, s)
 		sum += s
 	}
-	return hashes, sizes, sum, errors.Join(rows.Err())
+	return idxs, hashes, sizes, sum, errors.Join(rows.Err())
 }
 
 // markDeleted GC 判定后的 DB 侧终态:status=deleted + deleted_at(tombstone 30 天

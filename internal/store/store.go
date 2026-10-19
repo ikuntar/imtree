@@ -78,6 +78,13 @@ func Open(ctx context.Context, cfg *config.Config) (*DB, error) {
 		_ = r.Close()
 		return nil, err
 	}
+	// files.chunk_size 列迁移(审计 H-2):同样对新库/存量库都执行——新库 schema.sql
+	// 已带该列(此处为幂等空操作),存量库靠它补列,否则自定义片长上传永久越界。
+	if err := migrateFilesChunkSize(w); err != nil {
+		_ = w.Close()
+		_ = r.Close()
+		return nil, err
+	}
 
 	d := &DB{writer: w, reader: r,
 		tasks: make(chan *task, 256),
@@ -212,4 +219,58 @@ func migrateIdempotencyWindow(w *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+// migrateFilesChunkSize 给 files 表补 chunk_size 列(审计 H-2)。
+//
+// 背景:POST /files 允许客户端请求更小片(≤8MiB,Q4),该片长是上传会话契约的
+// 一部分——initiate 按它算 chunk_total,putChunk/complete 必须按同一值算上界与
+// 片数。修复前片长只用于 initiate 响应、不落库,后续一律用配置 8MiB 重算 →
+// 自定义片长(如 1024)的文件在 PUT idx=1 即被判「越界」,上传永久卡死。
+//
+// 语义:列值 0 = 用配置(默认,兼容既有行);>0 = 该会话钉死的片长。
+//
+// 幂等:SQLite 的 ALTER TABLE ADD COLUMN 不支持 IF NOT EXISTS,先查
+// PRAGMA table_info 判列是否存在;新库 schema.sql 已带该列,此处为空操作。
+func migrateFilesChunkSize(w *sql.DB) error {
+	has, err := tableHasColumn(w, "files", "chunk_size")
+	if err != nil {
+		return fmt.Errorf("store: 查 files 列(chunk_size): %w", err)
+	}
+	if has {
+		return nil
+	}
+	if _, err := w.Exec(
+		`ALTER TABLE files ADD COLUMN chunk_size INTEGER NOT NULL DEFAULT 0 CHECK (chunk_size >= 0)`); err != nil {
+		return fmt.Errorf("store: 迁移 files.chunk_size: %w", err)
+	}
+	return nil
+}
+
+// tableHasColumn 用 PRAGMA table_info 判定列是否存在(table/column 均为包内常量,
+// 不接受外部输入,无注入面)。迁移幂等的唯一可靠手段:ALTER TABLE ADD COLUMN
+// 重复执行会报 duplicate column name。
+func tableHasColumn(w *sql.DB, table, column string) (bool, error) {
+	rows, err := w.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			ctype   string
+			notNull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }

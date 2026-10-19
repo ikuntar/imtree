@@ -34,11 +34,12 @@ func (s *Service) UpsertDevice(ctx context.Context, userID, deviceID, tokenHash,
 				return newErr(ErrCodeInternal, "置 superseded: %v", e)
 			}
 		}
-		// 设备行 upsert(devices.id=device_id,schema.sql;created_at 仅插入时定,NOT NULL)
+		// 设备行 upsert(devices.id=device_id,schema.sql;created_at 仅插入时定,NOT NULL)。
+		// revoked 复位 0:重新登录/重新登记=该设备恢复可用,否则吊销位会永久粘住。
 		if _, e := tx.ExecContext(ctx, `INSERT INTO devices(id,user_id,token_hash,last_seen,ua,created_at)
 			VALUES (?,?,?,?,?,?)
 			ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash,
-				last_seen=excluded.last_seen, ua=excluded.ua`,
+				last_seen=excluded.last_seen, ua=excluded.ua, revoked=0`,
 			deviceID, userID, tokenHash, now, ua, now); e != nil {
 			return newErr(ErrCodeInternal, "登记设备: %v", e)
 		}

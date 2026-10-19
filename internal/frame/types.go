@@ -245,12 +245,20 @@ type NotePayload struct {
 
 var noteTypes = map[string]bool{"read": true, "kp": true, "typing": true}
 
-// Validate 词表校验;未知 type=非法帧(§2.3 冻结词表)。
+// NoteTypeKnown 判定 NOTE.type 是否 v1 冻结词表内的已知值(read|kp|typing)。
+// 帧层不据此拒帧(§2.2:未知 enum 值=忽略该帧并 ACK,不断连);api 层用它
+// 决定「转发 + 推进水位(read)」还是「仅 ACK、不转发」。
+func NoteTypeKnown(t string) bool { return noteTypes[t] }
+
+// Validate 只校验 §2.3 标 * 的必填字段(conv_id/type 必须出现且非空)。
+// type 的**值**不做白名单硬拒:未知 enum 由接收方忽略并 ACK(§2.2 勘误,
+// 审计 M-4:此前硬拒 → ERR_BAD_FRAME + 断连,违反「未知值容忍」)。已知类型
+// 的语义分派(read/kp/typing)在 api.handleNote。
 func (p *NotePayload) Validate() error {
 	if err := requireField("NOTE", "conv_id", p.ConvID != nil && *p.ConvID != ""); err != nil {
 		return err
 	}
-	return requireField("NOTE", "type", p.Type != nil && noteTypes[*p.Type])
+	return requireField("NOTE", "type", p.Type != nil && *p.Type != "")
 }
 
 // -------------------------------------------- GRP_ADD/KICK/LEAVE(0x21/0x22/0x23)
@@ -261,20 +269,18 @@ const MaxGroupMembers = 50
 // GrpAddPayload C→S 群加人(conv_id 必填 + members user_id 数组非空且 ≤50)。
 type GrpAddPayload struct {
 	ConvID  *string  `json:"conv_id"` // *
-	Members []string `json:"members"` // * 非空且 ≤MaxGroupMembers
+	Members []string `json:"members"` // * 非空;单帧条数上限由 api 业务层校验
 }
 
-// Validate conv_id 必填;members 非空且不超上限(§群成员管理)。
+// Validate conv_id 必填;members 非空。**不校验**单帧条数上限(>MaxGroupMembers
+// 属业务拒绝,由 api 层回 ERR_BAD_REQUEST 且不断连;L-6:帧边界完好时不应
+// 用 ERR_BAD_FRAME 断连)。
 func (p *GrpAddPayload) Validate() error {
 	if err := requireField("GRP_ADD", "conv_id", p.ConvID != nil && *p.ConvID != ""); err != nil {
 		return err
 	}
 	if len(p.Members) == 0 {
 		return fmt.Errorf("%w: GRP_ADD members 必填且非空", ErrBadFrame)
-	}
-	if len(p.Members) > MaxGroupMembers {
-		return fmt.Errorf("%w: GRP_ADD members 数 %d 超上限 %d",
-			ErrBadFrame, len(p.Members), MaxGroupMembers)
 	}
 	return nil
 }

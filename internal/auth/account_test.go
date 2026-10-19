@@ -53,11 +53,15 @@ func TestDeviceListAndRevoke(t *testing.T) {
 		t.Fatalf("吊销后 dev-A 不应有 active 凭证,得到 %d", active)
 	}
 	var tokHash string
-	if err := db.QueryRow(`SELECT COALESCE(token_hash,'') FROM devices WHERE id='dev-A'`).Scan(&tokHash); err != nil {
+	var revoked int
+	if err := db.QueryRow(`SELECT COALESCE(token_hash,''), revoked FROM devices WHERE id='dev-A'`).Scan(&tokHash, &revoked); err != nil {
 		t.Fatal(err)
 	}
 	if tokHash != "" {
 		t.Fatalf("吊销后 token_hash 应清空,得到 %q", tokHash)
+	}
+	if revoked != 1 {
+		t.Fatalf("吊销后 devices.revoked 应为 1(L-8④ 写路径),得到 %d", revoked)
 	}
 	// 负例:吊销不存在的设备 → 同口径错误。
 	if err := s.RevokeDevice(ctx, "u1", "dev-ghost"); errCode(err) != ErrCodeNotAuthenticated {

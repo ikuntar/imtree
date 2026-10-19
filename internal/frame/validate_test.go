@@ -105,8 +105,11 @@ func TestFrameValidateRequiredFields(t *testing.T) {
 		{"NOTE 缺 type", func() error {
 			return (&NotePayload{ConvID: sptr("c1")}).Validate()
 		}, ErrBadFrame},
-		{"NOTE type 非 read|kp|typing", func() error {
+		{"NOTE 未知 type 放行(§2.2 忽略+ACK,由 api 层处理)", func() error {
 			return (&NotePayload{ConvID: sptr("c1"), Type: sptr("evil")}).Validate()
+		}, nil},
+		{"NOTE type 空串拒", func() error {
+			return (&NotePayload{ConvID: sptr("c1"), Type: sptr("")}).Validate()
 		}, ErrBadFrame},
 
 		// ---------------- STREAM_OPEN(0x30):stream_id/service_id ----------------
@@ -253,7 +256,8 @@ func errReqOK(p *ErrPayload) bool { return p.Code != nil && *p.Code != "" }
 func pullReqOK(p *PullPayload) bool { return ptrNonEmpty(p.ConvID) && p.SinceSeq != nil }
 
 func noteReqOK(p *NotePayload) bool {
-	return ptrNonEmpty(p.ConvID) && p.Type != nil && noteTypes[*p.Type]
+	// type 值不做白名单硬拒(未知 enum=忽略+ACK),只要求出现且非空。
+	return ptrNonEmpty(p.ConvID) && p.Type != nil && *p.Type != ""
 }
 
 func streamOpenReqOK(p *StreamOpenPayload) bool {

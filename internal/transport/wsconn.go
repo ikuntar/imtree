@@ -5,6 +5,7 @@
 package transport
 
 import (
+	"net"
 	"sync"
 	"time"
 
@@ -55,6 +56,11 @@ func (c *wsConn) Write(p []byte) (int, error) {
 
 // Close 幂等关闭底层连接(解锁阻塞读)。
 func (c *wsConn) Close() error { return c.ws.Close() }
+
+// RemoteAddr 委托底层连接(可选能力):api 会话层据此取远端 IP 做 AUTH
+// 限速主键与未认证审计 actor(ip:<addr>,M-2)。裸 TCP 连接天然实现,
+// 此方法让 WS 绑定与 TCP 行为一致。
+func (c *wsConn) RemoteAddr() net.Addr { return c.ws.RemoteAddr() }
 
 // SetReadDeadline/SetWriteDeadline 委托底层 gorilla 连接(deadlineConn 能力;
 // api 会话层的读/写超时经此生效,与裸 TCP 同语义)。
