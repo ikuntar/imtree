@@ -1,4 +1,7 @@
-# imtree 构建/测试入口(mattn/go-sqlite3 的 FTS5 需编译 tag,漏了则 schema_fts5.sql 报 no such module: fts5)
+# imtree 构建/测试入口。
+# go-sqlite3 v1.14.24 的默认构建已含 FTS5:2026-10-19 独立审计实测(L-2)
+# 不带 tag 也能构建、启动并创建 db/schema_fts5.sql 的表/触发器。
+# TAGS 仅为兼容旧工具链保留;仅当环境确实报 "no such module: fts5" 时才需要它。
 TAGS = sqlite_fts5
 
 .PHONY: build test vet tidy release

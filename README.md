@@ -1,16 +1,408 @@
 # imtree — 隐私优先的会话式信息交互系统
 
-> 定位:IM 式用户关系组织"人",同一权限模型组织"文件资源"与"服务转发"。
-> 对标 QQ 的交互效率,补足其隐私短板;相对 Gokapi 的增量 = 权限随会话走、资源有上下文、不靠链接泄露传权。
+自建、邀请制的 IM + 云盘 + 服务转发后端:用 IM 的会话关系组织"人",用同一套权限模型组织"文件资源"与"局域网服务"。服务转发走"云网关鉴权 + 哑管道透传",文件按"云盘落盘 / 共享目录挂载"双模式,**权限随会话走,不靠分享链接泄露传权**。
 
-当前阶段:设计完善(核心设计已定,细节多方验证中)
+当前阶段:后端可运行(消息/云盘/服务转发三条链路均有 e2e);Web/移动前端另立项目,本仓库只提供协议与 HTTP 契约。
 
-## 文档索引
-- docs/DESIGN.md — 产品定义与核心设计(三平面、角色、安全模型、数据模型、已决事项表)
-- docs/PROTOCOL.md — 应用协议 v1 草案
-- docs/OPEN-QUESTIONS.md — 待多方验证清单
-- TASKS.md — 项目待办(三期+横切)
+## 功能清单
+
+- **邀请制账号**:首管理员离线自举 → 管理员签发邀请码 → 成员核销建号;无公开注册。
+- **消息**:WS/裸 TCP 同一帧协议;会话内 `seq` 单调、`client_msg_id` 30 天幂等、断线补拉、已读游标、编辑/撤回墓碑。
+- **云盘**:initiate → 分片 PUT → complete(整体 sha256)→ ready/linked;断点续传、hold 续命、GC、两档缩略图(256/1024 JPEG)。
+- **服务转发**:局域网节点出站 yamux 隧道接入;`STREAM_OPEN` 或 `GET /proxy/<service_id>/...` 七层代理;授权 = 属主 / 显式 grant / 会话分享(`conv:` principal)/ 共享目录会话 ACL。
+- **账号安全**:L2 access 2h + refresh 7d 滑动轮换;改密全端下线;设备列表/单设备吊销;argon2id 口令;TLS 1.3(客户端 pin 根 CA SPKI)。
+- **运维**:分项令牌桶限速、磁盘水位四档(90% 云盘写保护 / 96% 只读)、审计哈希链、每日 `VACUUM INTO` 冷备 + manifest、WAL checkpoint / integrity_check。
+
+## 1. 构建
+
+依赖:**Go 1.26+**、CGO 与 C 编译器(mattn/go-sqlite3 是 cgo 实现;Debian/Ubuntu 装 `build-essential`)。
+
+```bash
+# 只构建云节点守护进程(推荐显式 -o,go build ./... 不会留下可执行文件)
+CGO_ENABLED=1 go build -trimpath -o bin/imtreed ./cmd/imtreed
+
+# 或者走 Makefile(带 sqlite_fts5 tag,见下;make build 只做全包编译校验,
+# 产物仍用上面的 -o 命令生成)
+make build
+```
+
+其它入口(均为纯 Go,可 `CGO_ENABLED=0` 交叉编译;`make release` 一次性产出 3×5 平台矩阵):
+
+```bash
+go build -o bin/imtree-cli     ./cmd/imtree-cli      # 小客户端
+go build -o bin/imtree-node    ./cmd/imtree-node     # 局域网资源节点
+go build -o bin/imtree-certgen ./cmd/imtree-certgen  # 证书/密钥工具
+```
+
+**关于 `sqlite_fts5` tag(L-2 实测结论)**:Makefile 仍写 `-tags sqlite_fts5`,但 2026-10-19 的独立审计实测(见 `docs/audit-20261019/AUDIT-20261019.md` L-2)**不带该 tag 也能正常构建、启动并创建 FTS5 表/触发器**(go-sqlite3 v1.14.24 的默认构建已含 FTS5)。因此 quickstart 不要求 tag;仅当你的环境确实报 `store: 执行 DDL ... no such module: fts5` 时,再加 `-tags sqlite_fts5`(Makefile 保留 tag 属兼容性保守写法,不是运行必需)。
+
+运行期**首次建库(空库)时**还必须有 DDL 文件:`db/schema.sql` **和** `db/schema_fts5.sql`。只拷二进制、不拷 `db/` 会在空库首启时报:
+
+```
+store: 读 DDL db/schema.sql: no such file or directory
+```
+
+这是审计 M-1 的实测失败根因,部署见 §5。
+
+## 2. 配置(config.json)
+
+加载顺序:**内置默认值 → JSON 文件覆盖 → 少量环境变量覆盖**。
+
+- `-config <path>` 指定文件;不传时读 `<data_dir>/config.json`;都没有则全用默认值。
+- 文件只需写要覆盖的字段;解析开启 `DisallowUnknownFields`——**拼错字段名会直接启动失败**,不会静默忽略。
+- `Duration` 字段可写字符串(Go duration 语法:`"2h"`、`"720h"`、`"15m"`;**不支持 `"7d"`**)或数字(秒)。
+- 大小字段单位是字节。
+
+最小可用样例(生产):
+
+```json
+{
+  "listen_addr": "0.0.0.0:8443",
+  "data_dir": "/var/lib/imtree",
+  "schema_dir": "/usr/local/share/imtree/db",
+  "max_conns": 1024,
+  "per_ip_conns": 64,
+  "shutdown_timeout": "15s",
+  "disk": {
+    "warn_percent": 75,
+    "predict_alert_pct": 85,
+    "write_protect_pct": 90,
+    "emergency_pct": 96,
+    "free_warn_bytes": 4294967296,
+    "free_protect_bytes": 2147483648,
+    "free_emergency_bytes": 1073741824
+  },
+  "files": {
+    "max_file_size_bytes": 104857600,
+    "hard_cap_bytes": 4294967296,
+    "user_quota_bytes": 2147483648,
+    "chunk_size_bytes": 8388608,
+    "gc_ready_grace": "48h",
+    "gc_hold_duration": "720h",
+    "tombstone_retention": "720h",
+    "upload_grace_hours": 24,
+    "ready_grace_hours": 48,
+    "gc_tick_seconds": 3600
+  },
+  "tokens": {
+    "access_ttl": "2h",
+    "refresh_ttl": "168h",
+    "refresh_force_relogin": "720h",
+    "l1_min_ttl": "15m",
+    "l1_max_ttl": "2h",
+    "agent_max_ttl": "1h",
+    "invite_ttl": "168h",
+    "idempotency_window": "720h"
+  },
+  "messages": {
+    "body_max_runes": 4000,
+    "attachments_max": 8,
+    "total_max_bytes": 65536,
+    "sync_fast_window": 200,
+    "sync_batch_size": 500
+  },
+  "pki": {
+    "root_validity": "87600h",
+    "leaf_validity_days": 397,
+    "renew_before": "720h",
+    "token_key_overlap": "168h"
+  },
+  "db": {
+    "filename": "imtree.db",
+    "journal_size_limit_bytes": 67108864,
+    "busy_timeout_ms": 5000,
+    "read_pool_size": 8,
+    "checkpoint_interval": "24h"
+  },
+  "bw_limit": { "node_bulk_bps": 10485760 },
+  "backup": { "every_hours": 24, "keep_copies": 7 }
+}
+```
+
+### 2.1 顶层字段
+
+| 字段 | 默认 | 含义 |
+|---|---|---|
+| `listen_addr` | `127.0.0.1:8443` | HTTP/WS 的 TLS 监听地址。**默认只绑回环**;对外服务必须显式改成 `0.0.0.0:8443` 或具体网卡 IP,不要依赖默认值暴露公网。 |
+| `data_dir` | `/var/lib/imtree` | 数据根:`imtree.db`、`blobs/`、`thumbs/`、`pki/`、`backups/` 都在其下;运行用户必须可写。 |
+| `schema_dir` | `""` | DDL 目录(须同时含 `schema.sql` 与 `schema_fts5.sql`,**空库首次建库时读取**;已有库 `PRAGMA user_version>0` 会跳过建表)。空值:store 默认按 `<cwd>/db` 读取;启动前还会探测 `<cwd>/schema.sql`(旧布局兼容),若 `<二进制目录>/db/schema.sql` 存在则优先改用它。生产建议写绝对路径,别依赖 CWD。 |
+| `max_conns` | `1024` | 每个监听面(WS / 帧 TCP)各自的并发连接上限;`0`=不限。 |
+| `per_ip_conns` | `64` | 每个监听面上每远端 IP 的并发连接上限;`0`=不限。 |
+| `shutdown_timeout` | `15s` | 收到 SIGINT/SIGTERM 后优雅退出的总预算。 |
+
+另有两个**不在 config.json 里**的监听地址(环境变量):`IMTREE_FRAME_ADDR`(默认 `:8444`,帧 TCP)与 `IMTREE_NODE_ADDR`(默认 `:8445`,节点 mTLS 隧道)。
+
+### 2.2 磁盘水位 `disk`
+
+四档阈值必须严格递增且最高 ≤100(默认 75 < 85 < 90 < 96,否则 `Validate` 拒绝启动)。百分比与剩余空间是"或"关系。
+
+| 字段 | 默认 | 含义 |
+|---|---|---|
+| `warn_percent` | 75 | 提示档,只记日志。 |
+| `predict_alert_pct` | 85 | 预测告警档;`free_warn_bytes`(默认 4GiB)并联触发。 |
+| `write_protect_pct` | 90 | 云盘写保护:`initiate` / 分片 PUT 返回 507 `ERR_STORAGE_FULL`;`free_protect_bytes`(2GiB)并联触发。消息写入不受影响。 |
+| `emergency_pct` | 96 | 紧急只读档;`free_emergency_bytes`(1GiB)并联触发。 |
+| `free_warn_bytes` | 4294967296 | 85% 档的剩余空间并联条件。 |
+| `free_protect_bytes` | 2147483648 | 90% 档的剩余空间并联条件。 |
+| `free_emergency_bytes` | 1073741824 | 96% 档的剩余空间并联条件。 |
+
+监控每 5 分钟采样一次;水位只约束云盘写路径,**"消息写入永不拒"**。
+
+### 2.3 文件 `files`
+
+| 字段 | 默认 | 含义 |
+|---|---|---|
+| `max_file_size_bytes` | 104857600(100MiB) | 单文件应用层上限,超过即 413。 |
+| `hard_cap_bytes` | 4294967296(4GiB) | 绝对硬顶;超过引导走共享目录流式读。 |
+| `user_quota_bytes` | 2147483648(2GiB) | 每用户云盘配额(含 uploading 中的文件)。 |
+| `chunk_size_bytes` | 8388608(8MiB) | 默认分片大小;合法范围 1MiB–64MiB。客户端可在 initiate 请求更小片,单会话片长会落库并在 complete 复用。 |
+| `gc_ready_grace` | `48h` | `ready ∧ 引用 0` 超过该时长被 GC。 |
+| `gc_hold_duration` | `720h`(30 天) | hold 续命时长,与幂等窗对齐。 |
+| `tombstone_retention` | `720h` | 删除墓碑保留期,之后物理删。 |
+| `upload_grace_hours` | 24 | `uploading` 超过该小时数归 GC。 |
+| `ready_grace_hours` | 48 | `gc_ready_grace` 的整数小时写法;前者优先,两者默认等价。 |
+| `gc_tick_seconds` | 3600 | GC 扫描周期。 |
+
+后三项(`upload_grace_hours` / `ready_grace_hours` / `gc_tick_seconds`)是审计 E-5C 从代码常量收敛出的配置项,`0`=使用默认,负值被拒。
+
+### 2.4 凭证与 PKI `tokens` / `pki`
+
+| 字段 | 默认 | 含义 |
+|---|---|---|
+| `tokens.access_ttl` | `2h` | L2 access token 有效期。 |
+| `tokens.refresh_ttl` | `168h`(7 天) | refresh 滑动续期窗口;每次使用轮换,旧值立即失效。 |
+| `tokens.refresh_force_relogin` | `720h`(30 天) | 累计强制重新登录上限。 |
+| `tokens.l1_min_ttl` / `l1_max_ttl` | `15m` / `2h` | L1 一次性核销码的夹取边界。 |
+| `tokens.agent_max_ttl` | `1h` | agent 凭证上限。 |
+| `tokens.invite_ttl` | `168h` | 邀请码有效期。 |
+| `tokens.idempotency_window` | `720h` | `client_msg_id` 幂等窗。 |
+| `pki.root_validity` | `87600h`(10 年) | 根 CA 有效期。 |
+| `pki.leaf_validity_days` | 397 | 叶证书有效期上限。 |
+| `pki.renew_before` | `720h` | 到期前换发窗口。 |
+| `pki.token_key_overlap` | `168h` | 验签双密钥重叠期(配置默认 168h;当前启动装配使用 24h 环,见 `cmd/imtreed/main.go`)。 |
+
+根 CA 首次启动时在 `<data_dir>/pki/` 自签生成(私钥 0600);客户端应 pin 根 CA 的 SPKI SHA-256,而不是叶证书。
+
+### 2.5 消息、数据库、带宽、备份
+
+| 字段 | 默认 | 含义 |
+|---|---|---|
+| `messages.body_max_runes` | 4000 | 正文 rune 上限,超长拒收不拆分。 |
+| `messages.attachments_max` | 8 | 单条消息附件上限。 |
+| `messages.total_max_bytes` | 65536 | 整条消息落库上限。 |
+| `messages.sync_fast_window` | 200 | 快速同步档条数。 |
+| `messages.sync_batch_size` | 500 | 全量档分批条数。 |
+| `db.filename` | `imtree.db` | 相对 `data_dir` 的库文件名。 |
+| `db.journal_size_limit_bytes` | 67108864(64MiB) | WAL journal size limit。 |
+| `db.busy_timeout_ms` | 5000 | SQLite busy timeout。 |
+| `db.read_pool_size` | 8 | 读连接池上限;写侧恒为 1(单写队列)。 |
+| `db.checkpoint_interval` | `24h` | 预留字段;当前实现固定每日 `wal_checkpoint(TRUNCATE)`。 |
+| `bw_limit.node_bulk_bps` | 10485760(10MiB/s) | L3 节点 bulk 出口速率,应设为**出口标称带宽 × 80%**;默认值只是 100Mbps 出口的示例,上线前必须按实际带宽重算。`0`=该档不限速。 |
+| `backup.every_hours` | 24 | `VACUUM INTO` 冷备周期。 |
+| `backup.keep_copies` | 7 | 本地滚动保留份数。 |
+
+### 2.6 环境变量
+
+| 变量 | 作用 |
+|---|---|
+| `IMTREE_DATA_DIR` | 覆盖 `data_dir`;同时决定隐式 `config.json` 的查找位置。 |
+| `IMTREE_LISTEN_ADDR` | 覆盖 `listen_addr`。 |
+| `IMTREE_FRAME_ADDR` | 帧 TCP 监听(默认 `:8444`)。 |
+| `IMTREE_NODE_ADDR` | 节点隧道 mTLS 监听(默认 `:8445`)。 |
+| `IMTREE_LIMIT_CONN` / `_MSG` / `_LOGIN` / `_HTTP` | 覆盖对应限速档的容量与速率(每分钟,`0`=不覆盖);用于压测,生产保持默认。 |
+
+默认限速:登录 10/小时(同键连续失败 5 次冷却 15 分钟)、消息 30/分钟、上传会话 10/分钟、建连 5/分钟、HTTP 端点 240/分钟。
+
+## 3. 启动
+
+```bash
+# 前台启动(默认读 /var/lib/imtree/config.json;首次会在 data_dir 下建库与 PKI)
+./bin/imtreed -config /var/lib/imtree/config.json
+```
+
+启动成功后监听:
+
+| 端口 | 用途 |
+|---|---|
+| `8443/tcp` | HTTPS:控制面 REST `/v1/*`、云盘 `/files/*`、七层代理 `/proxy/*`、WS `/ws`、`/healthz` |
+| `8444/tcp` | 帧协议裸 TCP(TLS,首字节 `0x49` 协商) |
+| `8445/tcp` | 节点隧道(mTLS + yamux,节点证书必须由本实例根 CA 签发) |
+
+自检:
+
+```bash
+curl -k https://127.0.0.1:8443/healthz     # {"status":"ok"}
+```
+
+> 服务端证书是自签叶证书,客户端必须 pin 根 CA SPKI;curl 仅用于本机联调,生产客户端不要关闭校验。
+
+### 3.1 本机试用(非 root)
+
+不想动 `/var/lib` 时,用仓库内的 DDL 和相对数据目录跑一个临时实例:
+
+```bash
+mkdir -p data/db
+cp db/schema.sql db/schema_fts5.sql data/db/
+cat > data/config.json <<'JSON'
+{ "listen_addr": "127.0.0.1:8443", "data_dir": "./data", "schema_dir": "./data/db" }
+JSON
+
+IMTREE_ADMIN_USER=root IMTREE_ADMIN_PASSWORD='dev-password' \
+  ./bin/imtreed bootstrap -config data/config.json
+IMTREE_DATA_DIR=./data ./bin/imtreed
+```
+
+此时数据、PKI、缩略图、备份都落在 `./data/`;删掉该目录即重置。
+
+## 4. 首个管理员与邀请 → 登录
+
+imtree 是邀请制:**没有公开注册,管理员也只能离线自举**。新库直接启动后,用 `bootstrap` 子命令写第一个管理员(不经过网络、不依赖 PKI/HTTP 监听)。
+
+### 4.1 `imtreed bootstrap`
+
+```bash
+# 推荐:口令走环境变量,避免进 shell history / ps
+IMTREE_ADMIN_USER=root IMTREE_ADMIN_PASSWORD='至少8位的口令' \
+  imtreed bootstrap -config /var/lib/imtree/config.json
+
+# 或显式 flag
+imtreed bootstrap -config /var/lib/imtree/config.json -username root -password '至少8位的口令'
+```
+
+| 参数 | 说明 |
+|---|---|
+| `-config <path>` | 与守护进程同语义;决定 `data_dir` / `schema_dir`。 |
+| `-username <name>` | 管理员登录名;缺省读 `IMTREE_ADMIN_USER`。 |
+| `-password <pass>` | 管理员口令,**至少 8 位**;缺省读 `IMTREE_ADMIN_PASSWORD`(推荐)。 |
+
+语义:
+
+- 库中**没有任何 `role='admin'` 用户**时,用 argon2id 哈希口令创建该管理员,输出 `name / user_id / role=admin`。
+- **幂等**:已有管理员时只打印提示、退出码 0,不会重复建号,也不会把第二个账号提升为管理员。
+- 用户名被任何账号(含 member)占用时直接报错——登录按用户名定位,不允许重名。
+- 该命令只依赖 `db/schema.sql` + `db/schema_fts5.sql`;可在 `systemctl start` 之前先跑。
+
+### 4.2 登录拿 L2 凭证
+
+客户端连 `wss://<host>:8443/ws`(或 `tls://<host>:8444`),先完成 `0x49` 传输协商,再发 `AUTH` 帧:
+
+```json
+{
+  "proto_version": 1,
+  "method": "password",
+  "username": "root",
+  "password": "至少8位的口令",
+  "device_id": "客户端生成的稳定设备 id",
+  "client_caps": {}
+}
+```
+
+`AUTH_OK` 返回 `session_id`、`user_id`、`access_token`、`refresh_token`、`expires_at`、`server_time`、`max_frame_bytes`、`heartbeat_interval`。后续 HTTP 数据面在 `Authorization` 头使用 `Bearer` 方案,值为 `access_token`。
+
+### 4.3 管理员发邀请 → 新成员建号
+
+```bash
+# 1) 管理员签发邀请码(明文 code 只在此响应出现一次)
+curl -k -X POST https://127.0.0.1:8443/v1/admin/invites \
+  -H "Authorization: Bearer $ACCESS" \
+  -H 'Content-Type: application/json' \
+  -d '{"note":"给 alice"}'
+# → {"code":"XXXX-XXXX-...","id":"..."}
+
+# 2) 新成员核销邀请码并建号(该端点无需登录,邀请码即一次性凭证)
+curl -k -X POST https://127.0.0.1:8443/v1/invites/redeem \
+  -H 'Content-Type: application/json' \
+  -d '{"invite_code":"XXXX-XXXX-...","username":"alice","password":"alice的口令"}'
+# → {"status":"redeemed","login_hint":"...","user_id":"..."}
+
+# 3) alice 用 method=password 登录,流程同 4.2
+```
+
+也可由管理员直接建号:`POST /v1/admin/users {"name","password","role":"member"}`。邀请码默认 7 天有效、默认每周签发有配额(超限 429);泄露时用 `DELETE /v1/admin/invites/{id}` 吊销。
+
+完整字段、状态码与错误码见 **[docs/API.md](docs/API.md)** 与 **[docs/ERRORS.md](docs/ERRORS.md)**。
+
+## 5. 部署(systemd + DDL)
+
+### 5.1 目录布局
+
+```
+/usr/local/bin/imtreed                       # 二进制
+/usr/local/share/imtree/db/schema.sql        # 空库首次建库必需
+/usr/local/share/imtree/db/schema_fts5.sql   # 同上;缺任一文件空库首启失败
+/var/lib/imtree/config.json                  # 隐式配置(不传 -config 时读取)
+/var/lib/imtree/imtree.db                    # 主库(+ -wal/-shm)
+/var/lib/imtree/blobs/<file_id>/             # 云盘分片与主对象
+/var/lib/imtree/thumbs/<file_id>_<size>.jpg  # 256/1024 缩略图
+/var/lib/imtree/pki/root_ca.{crt,key}        # 根 CA(首次启动自签,key 0600)
+/var/lib/imtree/backups/                     # VACUUM INTO 冷备 + manifest
+```
+
+> **M-1(实测)**:空库首次启动最常见的失败是"只拷了 imtreed,没拷 `db/`",日志为
+> `store: 读 DDL db/schema.sql: no such file or directory`。
+> 生产请把 `db/` 放到固定目录,并在 `config.json` 写绝对 `schema_dir`;不要把 DDL 依赖留给 CWD。
+> 兜底顺序:`schema_dir` 为空时,store 用 `<cwd>/db`;启动前若 `<cwd>/schema.sql` 或 `<二进制目录>/db/schema.sql` 命中会调整路径;三处都没有则空库首启失败。
+
+### 5.2 安装步骤
+
+```bash
+# 1) 低权用户与目录
+useradd -r -s /usr/sbin/nologin -d /var/lib/imtree imtree
+install -d -o imtree -g imtree -m 0750 /var/lib/imtree
+install -d -m 0755 /usr/local/share/imtree/db
+
+# 2) 二进制与 DDL(两个 SQL 文件都必须拷)
+install -m 0755 imtreed /usr/local/bin/imtreed
+install -m 0644 db/schema.sql db/schema_fts5.sql /usr/local/share/imtree/db/
+
+# 3) 配置:schema_dir 指向上面的 db/,listen_addr 显式对外
+install -o imtree -g imtree -m 0640 config.json /var/lib/imtree/config.json
+
+# 4) 首管理员(离线写库,先于服务启动)
+sudo -u imtree env IMTREE_ADMIN_USER=root IMTREE_ADMIN_PASSWORD='...' \
+  /usr/local/bin/imtreed bootstrap -config /var/lib/imtree/config.json
+
+# 5) systemd
+install -m 0644 deploy/imtreed.service /etc/systemd/system/imtreed.service
+systemctl daemon-reload
+systemctl enable --now imtreed
+systemctl status imtreed
+journalctl -u imtreed -f
+```
+
+`config.json` 最少要显式写:
+
+```json
+{
+  "listen_addr": "0.0.0.0:8443",
+  "data_dir": "/var/lib/imtree",
+  "schema_dir": "/usr/local/share/imtree/db"
+}
+```
+
+### 5.3 网络与安全
+
+- 放行 `8443/tcp`(HTTPS/WS)、`8444/tcp`(帧 TCP)、`8445/tcp`(节点隧道)。节点口强制 mTLS,节点证书必须由本实例根 CA 签发。
+- 服务端默认只绑回环是**故意的**:对外监听必须在配置里显式声明,避免误暴露。
+- systemd 单元已开 `ProtectSystem=strict` + `ReadWritePaths=/var/lib/imtree`;`data_dir` 若改到别处,必须同步改 `ReadWritePaths`。
+- 根 CA 私钥(`pki/root_ca.key`)是信任根:备份、限权(0600)、不要随镜像分发。客户端 pin 的是根 SPKI SHA-256。
+
+## 6. 文档索引
+
+| 文档 | 内容 |
+|---|---|
+| [docs/DESIGN.md](docs/DESIGN.md) | 产品定义、三平面架构、角色、安全模型、数据模型、已决事项与验收标准 |
+| [docs/PROTOCOL.md](docs/PROTOCOL.md) | 应用协议 v1(冻结):帧布局、AUTH、消息语义、文件分片、服务转发、§7 错误码表 |
+| [docs/API.md](docs/API.md) | **HTTP API 参考**:`/v1/*`、`/files/*`、`/proxy/*`、`/ws` 逐端点契约(鉴权/请求/响应/错误码) |
+| [docs/ERRORS.md](docs/ERRORS.md) | **错误码对照表**:帧层 vs HTTP 信封、retryable 两层口径、客户端动作 |
+| [docs/PARAMS.md](docs/PARAMS.md) | Q4–Q16 已决参数(限速、水位、备份、消息/文件上限、PKI) |
+| [docs/BACKUP.md](docs/BACKUP.md) | 三层备份、manifest 对账、离场仓库与恢复演练 |
+| [docs/SECURITY-REVIEW.md](docs/SECURITY-REVIEW.md) | 安全评审结论与红线 |
+| [docs/WIREGUARD.md](docs/WIREGUARD.md) / [docs/WINDOWS-MOUNT.md](docs/WINDOWS-MOUNT.md) | WireGuard 轮廓 / Windows 挂载说明 |
+| [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md) | 待多方验证清单 |
+| [docs/audit-20261019/AUDIT-20261019.md](docs/audit-20261019/AUDIT-20261019.md) | 2026-10-19 独立审计(本文档修正的 M-1 / M-8 / L-1 / L-2 出处) |
+| [AGENTS.md](AGENTS.md) | 仓库工作约定(分支、提交、子代理分工) |
 
 ## 一句话架构
-云节点(消息+云盘+网关)为树根,局域网资源节点(只做资源共享代理/转发,出站隧道接入)为枝;
-同局域网直传不经云端,跨局域网经云端流式转发;共享目录挂载式(不自动同步),云盘文件存服务器。
+
+云节点(消息 + 云盘 + 网关)为树根,局域网资源节点(只做资源共享代理/转发,出站隧道接入)为枝;同局域网直传不经云端,跨局域网经云端流式转发;共享目录挂载式(不自动同步),云盘文件存服务器。
