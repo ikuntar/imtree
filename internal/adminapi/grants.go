@@ -218,15 +218,15 @@ func (h *Handler) listGrants(w http.ResponseWriter, r *http.Request, uid string)
 	writeJSON(w, http.StatusOK, map[string]any{"grants": list, "issued": issued})
 }
 
-// revokeGrant DELETE /v1/grants/<id>(仅签发者可撤:issued_by 条件下沉 SQL;
-// 幂等,未命中=已撤/非签发者统一 revoked:false)。
+// revokeGrant DELETE /v1/grants/<id>(仅签发者可撤;L-3 REST 语义:不存在→404,
+// 存在→200{revoked}(已撤/非签发者同码幂等 revoked:false,不泄露差异)。
 func (h *Handler) revokeGrant(w http.ResponseWriter, r *http.Request, uid, id string) {
 	gs := h.grantsStore()
 	if gs == nil {
 		writeErr(w, newErr(ErrInternal, "grants 面未装配"))
 		return
 	}
-	done, err := gs.RevokeGrant(r.Context(), id, uid)
+	done, found, err := gs.RevokeGrant(r.Context(), id, uid)
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "撤销授权: %v", err))
 		return
@@ -234,6 +234,10 @@ func (h *Handler) revokeGrant(w http.ResponseWriter, r *http.Request, uid, id st
 	// 审计(Q9:撤销授权=权限回收,安全事件必录)。幂等未命中(revoked=false)也记:
 	// 「谁尝试撤了哪个 id」本身是安全观测面,不因目标已不存在而丢失。
 	h.auditOp(uid, audit.ActionGrantRevoke, "grant:"+id, true)
+	if !found {
+		writeErr(w, newErr(ErrNotFound, "grant 不存在"))
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "revoked": done})
 }
 

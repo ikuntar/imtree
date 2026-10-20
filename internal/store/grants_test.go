@@ -35,11 +35,11 @@ func TestGrantsCRUDAndCheck(t *testing.T) {
 		t.Fatal("过期授权不应命中")
 	}
 	// 撤销:非签发者拒,签发者成功,撤销后不命中。
-	if done, err := db.RevokeGrant(ctx, "g1", "u-bob"); err != nil || done {
-		t.Fatalf("非签发者撤销应 false:done=%v err=%v", done, err)
+	if done, found, err := db.RevokeGrant(ctx, "g1", "u-bob"); err != nil || done || !found {
+		t.Fatalf("非签发者撤销应 false:done=%v found=%v err=%v", done, found, err)
 	}
-	if done, err := db.RevokeGrant(ctx, "g1", "u-alice"); err != nil || !done {
-		t.Fatalf("签发者撤销应 true:done=%v err=%v", done, err)
+	if done, found, err := db.RevokeGrant(ctx, "g1", "u-alice"); err != nil || !done || !found {
+		t.Fatalf("签发者撤销应 true:done=%v found=%v err=%v", done, found, err)
 	}
 	if ok, _ := db.CheckGrant(ctx, "u-bob", "svc:node:echo", "svc:connect", "", now); ok {
 		t.Fatal("已撤授权不应命中")
@@ -200,11 +200,11 @@ func TestConvGrantSharing(t *testing.T) {
 	}
 
 	// ⑥ 撤销:仅签发者,撤销后成员亦拒。
-	if done, err := db.RevokeGrant(ctx, "g-conv", "u-carol"); err != nil || done {
-		t.Fatalf("非签发者撤销应 false:done=%v err=%v", done, err)
+	if done, found, err := db.RevokeGrant(ctx, "g-conv", "u-carol"); err != nil || done || !found {
+		t.Fatalf("非签发者撤销应 false:done=%v found=%v err=%v", done, found, err)
 	}
-	if done, err := db.RevokeGrant(ctx, "g-conv", "u1"); err != nil || !done {
-		t.Fatalf("签发者撤销应 true:done=%v err=%v", done, err)
+	if done, found, err := db.RevokeGrant(ctx, "g-conv", "u1"); err != nil || !done || !found {
+		t.Fatalf("签发者撤销应 true:done=%v found=%v err=%v", done, found, err)
 	}
 	if ok, _ := db.CheckGrant(ctx, "u-bob", svc, "svc:connect", "", now); ok {
 		t.Fatal("已撤 conv 授权不应命中")

@@ -147,22 +147,32 @@ func (d *DB) InsertGrantBound(ctx context.Context, id, principal, resource, perm
 	})
 }
 
-// RevokeGrant 撤销(仅签发者 issued_by 可撤,条件下沉 SQL;幂等:已撤/不存在/
-// 非签发者回 false)。
-func (d *DB) RevokeGrant(ctx context.Context, id, issuedBy string) (bool, error) {
-	var done bool
-	err := d.InTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx,
+// RevokeGrant 撤销(仅签发者 issued_by 可撤;found=目标行存在与否——不存在/非签发者
+// 不泄露差异,found 仅区分「404 不存在」与「200 幂等已撤」L-3 语义)。
+// 返回(revoked=本次真正撤销, found=该 id 存在)。
+func (d *DB) RevokeGrant(ctx context.Context, id, issuedBy string) (revoked, found bool, err error) {
+	err = d.InTx(ctx, func(tx *sql.Tx) error {
+		var one int
+		e := tx.QueryRowContext(ctx, `SELECT 1 FROM grants WHERE id=?`, id).Scan(&one)
+		if errors.Is(e, sql.ErrNoRows) {
+			found = false
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		found = true
+		res, e := tx.ExecContext(ctx,
 			`UPDATE grants SET revoked=1, revoked_at=strftime('%s','now')
 			 WHERE id=? AND issued_by=? AND revoked=0`, id, issuedBy)
-		if err != nil {
-			return err
+		if e != nil {
+			return e
 		}
-		n, err := res.RowsAffected()
-		done = n == 1
-		return err
+		n, e := res.RowsAffected()
+		revoked = n == 1
+		return e
 	})
-	return done, err
+	return revoked, found, err
 }
 
 // ListGrantsByPrincipal 列某主体的授权(含已撤,供 UI 展示)。

@@ -73,4 +73,4 @@
 - [x] 高危三项:H-1 bootstrap 离线自举、H-2 分片长度落库、H-3 msg_ts 统一毫秒——d666301
 - [x] 中危六项:M-2 登录限速双键(IP+device)、M-3 错误码映射+SQL 串不外泄、M-4 帧协议三违例+DecodeJSON 白名单、M-5 附件≤8、M-6 缩略图治理、M-7 上传限速档、M-9 审计 actor 格式——d666301
 - [x] 文档三件套:README 重写(quickstart/部署布局)、docs/API.md、docs/ERRORS.md、deploy schema 必装注释、PARAMS 对齐——df9eef5
-- [ ] 余项:L-3 REST 语义统一(grant DELETE 404 化/405 独立码/307 穿越改 404);docs 补模块职责导读+运维 runbook;审计「未验证」清单(水位 507 真机/故障注入类)留上线前
+- [x] 余项:L-3 REST 语义统一(grant DELETE 404/405 独立码 ERR_METHOD_NOT_ALLOWED/穿越路径 404)+docs/MODULES.md+docs/RUNBOOK.md——2026-10-19;[ ] 审计「未验证」清单(水位 507 真机/故障注入类)留上线前

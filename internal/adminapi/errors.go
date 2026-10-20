@@ -30,6 +30,9 @@ const (
 	// ErrNotFound 管理面资源不存在(404;删不存在的设备/邀请)。§7 无通用
 	// NOT_FOUND,HTTP 面新增,避免把「不存在」错报成 401 凭证失效。
 	ErrNotFound = "ERR_NOT_FOUND" // 404
+	// ErrMethodNotAllowed 方法不匹配(L-3 REST 语义统一:405 独立码,不再复用
+	// ERR_BAD_REQUEST;语义=路径存在但方法不对,客户端应换方法)。
+	ErrMethodNotAllowed = "ERR_METHOD_NOT_ALLOWED" // 405
 	// ErrConflict 唯一键冲突(409;重复 conv_id)。message 只用通用文案,
 	// SQL UNIQUE 串只进日志。
 	ErrConflict = "ERR_CONFLICT" // 409
@@ -66,6 +69,8 @@ func statusOf(code string) int {
 		return http.StatusTooManyRequests
 	case CodeBadRequest:
 		return http.StatusBadRequest
+	case ErrMethodNotAllowed:
+		return http.StatusMethodNotAllowed
 	case ErrNotFound:
 		return http.StatusNotFound
 	case ErrConflict:

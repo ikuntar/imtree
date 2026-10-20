@@ -84,7 +84,7 @@ func (h *Handler) now() time.Time {
 
 // methodPOST/methodDELETE 405 统一口径(§7 无专码→新增 ERR_BAD_REQUEST,仿 files)。
 func methodErr(got string) *APIError {
-	return newErr(CodeBadRequest, "method must be POST, got %s", got)
+	return newErr(ErrMethodNotAllowed, "method must be POST, got %s", got)
 }
 
 // validID 路径段白名单:仅 [0-9a-zA-Z_-],长度 ≤64(防路径注入/超长枚举)。

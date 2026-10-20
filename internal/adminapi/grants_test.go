@@ -34,13 +34,16 @@ func (s *stubGrants) InsertGrantBound(_ context.Context, id, principal, resource
 	s.cnf[id] = cnfPubkey
 	return nil
 }
-func (s *stubGrants) RevokeGrant(_ context.Context, id, issuedBy string) (bool, error) {
+func (s *stubGrants) RevokeGrant(_ context.Context, id, issuedBy string) (bool, bool, error) {
 	r, ok := s.rows[id]
-	if !ok || s.revoked[id] || r[3] != issuedBy {
-		return false, nil
+	if !ok {
+		return false, false, nil
+	}
+	if s.revoked[id] || r[3] != issuedBy {
+		return false, true, nil
 	}
 	s.revoked[id] = true
-	return true, nil
+	return true, true, nil
 }
 func (s *stubGrants) ListGrantsByPrincipal(_ context.Context, principal string) ([]store.GrantRow, error) {
 	var out []store.GrantRow

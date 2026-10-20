@@ -259,7 +259,7 @@ func TestGrpAddOver50BusinessRejectKeepsConn(t *testing.T) {
 func TestConvNotFoundVsNotMember(t *testing.T) {
 	st := grpStore()
 	srv := NewServer(st, roleAuth{}) // roleAuth 按 device 前缀分用户:u9-* → u9(非 c1 成员);stubAuth 一律 u1 会误入群
-	u := login(t, srv, 1, "u9-out") // u9 不在 c1
+	u := login(t, srv, 1, "u9-out")  // u9 不在 c1
 
 	ghost := "c-ghost"
 	cmid, kind := "cm-ghost", "text"

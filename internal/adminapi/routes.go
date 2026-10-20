@@ -167,7 +167,7 @@ func bearerToken(r *http.Request) string {
 	return ""
 }
 
-// checkPOST 方法闸:非 POST → 405(码复用 ERR_BAD_REQUEST,retryable=false)。
+// checkPOST 方法闸:非 POST → 405(ERR_METHOD_NOT_ALLOWED,L-3 语义统一)。
 func checkPOST(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method == http.MethodPost {
 		return true

@@ -52,7 +52,7 @@ type GrantsStore interface {
 	InsertGrant(ctx context.Context, id, principal, resource, perm, jti, issuedBy string, exp int64) error
 	// InsertGrantBound 同 InsertGrant,额外写可选 cnf 设备绑定(空=任何设备可用)。
 	InsertGrantBound(ctx context.Context, id, principal, resource, perm, jti, issuedBy, cnfPubkey string, exp int64) error
-	RevokeGrant(ctx context.Context, id, issuedBy string) (bool, error)
+	RevokeGrant(ctx context.Context, id, issuedBy string) (revoked, found bool, err error)
 	ListGrantsByPrincipal(ctx context.Context, principal string) ([]store.GrantRow, error)
 	ListGrantsByResource(ctx context.Context, resource string) ([]store.GrantRow, error)
 	// ListGrantsIssuedBy 列某用户签发的授权(「我签发的」视角,含 conv: 分享行)。

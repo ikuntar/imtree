@@ -55,6 +55,19 @@ func overrideRule(rules map[string]ratelimit.Rule, kind, v string) {
 	rules[kind] = r
 }
 
+// pathGuard 穿越/畸形路径 404(L-3:ServeMux 对未清路径回 301/307 重定向,
+// 语义混乱且可能绕外层鉴权;本闸在分发前拒 ".." 段与 "//",直接 404)。
+func pathGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if strings.Contains(p, "//") || strings.Contains(p, "/../") || strings.HasSuffix(p, "/..") || p == "/.." {
+			http.NotFound(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func main() {
 	// 子命令前置路由:只认 `imtreed bootstrap`(离线自举首管理员,审计 H-1)。
 	// 其余参数形态一律走原有守护进程启动路径(flag 解析不变,不破坏现有部署)。
@@ -363,7 +376,7 @@ func run() error {
 	// 设为 0(那等于放弃半开写保护)。
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           mux,
+		Handler:           pathGuard(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       120 * time.Second,
 		WriteTimeout:      300 * time.Second,
