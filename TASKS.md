@@ -1,5 +1,16 @@
 # imtree 项目待办
 
+## P0 前端契约缺口(docs/BACKEND-GAPS.md,2026-10-21 拍板,契约定稿)
+- [x] 契约落档:前端 BACKEND-GAPS.md 收进 docs/ + 第三部分后端裁决(G-1~G-3 HTTP 形态/L1 自助/Web 不做代理/引擎库化分两步)+ DESIGN §8 四条拍板
+- [ ] 代码批 A 控制面:`GET /v1/convs`(limit/offset、updated_ts 排序、members 有序)、`GET /v1/me`、`GET /v1/users?q=|ids=`、`POST /v1/convs`(p2p 幂等/grp ≤50/审计 conv_create)、`POST /v1/logout`
+- [ ] 代码批 A2 L1 自助(G-20 方案 A):非 admin 只能给自己,他人 → 403 ERR_SCOPE_DENIED;admin 语义不变
+- [ ] 代码批 B CORS + WS Origin 白名单:配置 `http.allowed_origins`(支持 `*`);OPTIONS 预检免鉴权;暴露头 Retry-After/ETag/Content-Range/Content-Length;WS CheckOrigin 按白名单(空配置=拒带 Origin 的浏览器升级)
+- [ ] 代码批 C 引擎库化第一步:`internal/clid` → `pkg/imtreeclient`;StateStore(Load/Save,**refresh 轮换先 Save 再使用**);稳定 device_id(`eng-<hex>`,不再默认 "clid");`cmd/imtree-cli` 改为只依赖公共包
+- [ ] 文档批:API.md 补 /v1/convs|me|users|logout 与 CORS 配置;ERRORS.md 同步;PROTOCOL.md 补 G-10 edit 例外/G-11 心跳 15/G-13 未读口径;G-19 时间单位表(秒/毫秒/RFC3339)
+- [ ] 引擎库化第二步(接口稳定后):module 路径改可解析 Gitea 地址 + 打 v0.x tag + GOPRIVATE,全仓 import/CI/release.sh 同步
+- [ ] 引擎接口化续(E-4~E-8):结构化事件、gomobile bind spike、CAPEM []byte、daemon+本地 socket
+- [ ] 前端契约余项:G-4 群名、G-5 SVC_LIST 入口与 WebDAV 挂载文档、G-6 对端已读、G-8 设备 current 标记、G-14/G-16/G-17 三个确认项
+
 ## P0 设计完善(当前)
 - [x] 多方验证 Q1-Q16 完成,拍板值落 docs/PARAMS.md(2026-10-12,5 路一般解调研)
 - [x] L2 长会话凭证生命周期拍板:access 2h+refresh 7d 滑动/重用检测,见 PARAMS.md「凭证与 PKI」
