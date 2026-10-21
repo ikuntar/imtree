@@ -3,6 +3,7 @@
 // 握手 → AUTH(method=l1_token,Proof.Pubkey=Ed25519 裸公钥 base64url,首用绑
 // kid)→ SVC_LIST 服务发现 → 把云端服务映射到本地回环端口,双向泵 DATA
 // (本地端口映射,DESIGN §6)。断线退避重连(1s→60s),用 refresh_token 再认证。
+// 映射可在运行期增删(runtime.go:Map/Unmap/Status),监听不随会话断开而丢。
 //
 // 多流并发(云端按 DATA 帧头 RID 做流标签路由):客户端为每条本地连接分配唯一
 // 流标签 r(= STREAM_OPEN 帧头 RID),该流双向 DATA 帧头 RID 恒为 r,读者循环
@@ -73,6 +74,25 @@ type Client struct {
 	// directFails 最近一次直传降级的原因(service_id → reason;ERR_DIRECT_FAILED
 	// 可观测面:运维/测试可查询回落原因,不改变连接行为)。
 	directFails map[string]string
+
+	// mpMu 保护 maps(运行期映射表 service_id → 本地监听)。监听属于宿主:Map 后
+	// 一直存在,会话断开/重连不重建(见 runtime.go)。
+	mpMu sync.Mutex
+	maps map[string]*mapping
+	// autoMapped 启动期 Mappings 是否已自动建立(只做一次:重连不重放,防宿主
+	// 运行期 Unmap 掉的配置映射在断线重连后复活)。
+	autoMapped bool
+
+	// upMu 保护 up(当前上游会话句柄,nil=暂无会话)。accept 循环每条连接取一次
+	// 快照:上游换代(重连)后新连接自动走新会话,旧会话的活跃连接由 setUpstream 收尾。
+	upMu sync.RWMutex
+	up   *upstream
+
+	// stMu 保护 Status 快照字段(与事件同源的 state/services/curDevice)。
+	stMu      sync.Mutex
+	state     string   // 最近一次 state 事件(空=尚未发起会话)
+	services  []string // 最近一次 SVC_LIST 的服务 id 整表
+	curDevice string   // 本会话实际使用的设备号(DeviceID 留空时由 Store/生成推导)
 }
 
 // logger 返回配置日志器,nil 兜底 slog.Default。
@@ -116,6 +136,7 @@ func (c *Client) Run(ctx context.Context) error {
 			backoff = minBackoff
 		}
 		// 事件:state=offline(退避重连前通知宿主,Reason=断开原因)。
+		c.noteState(StateOffline)
 		c.emit(Event{Kind: KindState, State: StateOffline, Reason: err.Error()})
 		log.Warn("clid: 云端断线,退避重连", "err", err, "backoff", backoff.String())
 		timer := time.NewTimer(backoff)

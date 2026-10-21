@@ -11,10 +11,10 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -153,11 +153,13 @@ func (c *Client) auth(s *sess) error {
 		if reason == "" {
 			reason = e.Message
 		}
+		c.noteState(StateAuthFailed)
 		c.emit(Event{Kind: KindState, State: StateAuthFailed, Reason: reason})
 		return fmt.Errorf("clid: 登录被拒: %s %s", e.Code, e.Message)
 	}
 	if f.Type != frame.TypeAuthOK {
 		err := fmt.Errorf("clid: 登录应答帧型异常 0x%02X", f.Type)
+		c.noteState(StateAuthFailed)
 		c.emit(Event{Kind: KindState, State: StateAuthFailed, Reason: err.Error()})
 		return err
 	}
@@ -183,6 +185,7 @@ func (c *Client) auth(s *sess) error {
 		s.userID = ok.UserID // 直传降级日志的 user 维度(§2.3 AUTH_OK.user_id)
 	}
 	// 事件:state=online(AUTH_OK)。user/到期属人读细节,只走兼容打印分支。
+	c.noteState(StateOnline)
 	c.emit(Event{Kind: KindState, State: StateOnline,
 		detail: fmt.Sprintf("user=%s 到期=%s", ok.UserID, ok.ExpiresAt)})
 	return nil
@@ -232,6 +235,8 @@ func (c *Client) svcList(s *sess) error {
 		}
 		c.directLANSet(direct)
 		// 事件:services(SVC_LIST 整表)。明细行只走兼容打印,不在事件契约内。
+		// 先记快照再发事件:宿主在回调里立刻 Map 也能通过「服务可用」判定。
+		c.noteServices(ids)
 		c.emit(Event{Kind: KindServices, ServiceIDs: ids, detail: detail.String()})
 		return nil
 	}
@@ -329,94 +334,42 @@ func (c *Client) tryDirect(ctx context.Context, svcID, lanAddr string, local net
 
 // ---------------------------------------------------------------- 本地映射
 
-// serveMappings 每映射起本地回环监听;连接有直传候选优先短路探查(§6.2),
-// 其余经 STREAM 进云,字节双向搬运。多流并发:每条连接一独立流标签,无全局流闸。
+// serveMappings 会话侧装配:建上游句柄(帧连接+等待表+下行落点)→ 启读者循环 →
+// 首次 online 后自动建立启动期配置映射(Client.Mappings)→ 阻塞到 context 取消或
+// 本会话断开。本地监听已与会话解耦(见 runtime.go):这里不再持有/关闭映射,
+// 只负责会话生命周期;断开时交回 Run 退避重连(映射照旧在线)。
 func (c *Client) serveMappings(ctx context.Context, s *sess, p *pending) error {
-	keys := make([]string, 0, len(c.Mappings))
-	for k := range c.Mappings {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	// 多流并发:按流标签 RID 登记下行落点(DATA 头 RID=r → 该流的本地连接)。
-	var sinkMu sync.Mutex
-	sinks := map[uint32]net.Conn{}
+	u := newUpstream(ctx, s, p)
+	c.setUpstream(u) // 会话换代:旧上游的活跃连接/直传对拷立即收尾,映射监听不动
 
 	// 读者循环:DATA → 按流标签投递对应本地连接;ACK/ERR → 等待者。
 	readerDone := make(chan struct{})
-	go func() {
-		defer close(readerDone)
-		for {
-			f, err := s.recv()
-			if err != nil {
-				return
-			}
-			switch f.Type {
-			case frame.TypeData:
-				sinkMu.Lock()
-				cn := sinks[f.RID]
-				if cn == nil && len(sinks) == 1 {
-					// 回退:兼容尚未升级的网关(DATA 头 RID 不带流标签),
-					// 恰一条活跃流时按它投递;多条活跃无法判定,丢弃。
-					for _, only := range sinks {
-						cn = only
-					}
-				}
-				sinkMu.Unlock()
-				if cn != nil {
-					if _, werr := cn.Write(f.Payload); werr != nil {
-						_ = cn.Close()
-					}
-				}
-			case frame.TypeAck, frame.TypeErr:
-				// 先按帧头 RID 精确匹配;头 RID 未回填时再用载荷 rid_ref 兜底,
-				// 保证多流并发下各连接只等到自己的 ACK,不互相串。
-				if !p.deliver(f.RID, f) {
-					if ref, ok := ackRIDRef(f); ok {
-						p.deliver(ref, f)
-					}
-				}
-			default:
-				// 其余帧型容忍(向前兼容,§版本化)
-			}
-		}
-	}()
+	go u.readLoop(readerDone)
 
-	lns := make([]net.Listener, 0, len(keys))
-	for _, k := range keys {
-		addr := "127.0.0.1:" + c.Mappings[k]
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			for _, l := range lns {
-				_ = l.Close()
-			}
-			return fmt.Errorf("clid: 监听 %s 失败: %w", addr, err)
-		}
-		lns = append(lns, ln)
-		// 事件:mapping(本地监听就绪)。LocalAddr 取监听器的真实地址:配 0 端口时
-		// 这里给出内核分配的实际端口,宿主直接可用。
-		c.emit(Event{Kind: KindMapping, ServiceID: k, LocalAddr: ln.Addr().String()})
-		go func(svcID string, ln net.Listener) {
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					return // 监听关闭=退出
-				}
-				go c.handleLocal(ctx, s, p, &sinkMu, sinks, svcID, conn)
-			}
-		}(k, ln)
+	// 启动期配置映射:首次进入 online 后自动 Map;重连再跑一遍只是幂等补漏。
+	if err := c.autoMap(); err != nil {
+		c.dropUpstream(u)
+		u.shutdown()
+		_ = s.conn.Close()
+		<-readerDone
+		return err
 	}
 
-	// ctx 取消:关监听与活跃连接,收 reader 循环。
-	<-ctx.Done()
-	for _, l := range lns {
-		_ = l.Close()
+	select {
+	case <-ctx.Done():
+	case <-readerDone:
+		if ctx.Err() == nil {
+			// 会话断开(非取消):关本会话活跃连接,映射监听留给宿主,交回 Run 重连。
+			c.dropUpstream(u)
+			u.shutdown()
+			_ = s.conn.Close()
+			return errors.New("clid: 会话已断开")
+		}
 	}
-	sinkMu.Lock()
-	for _, cn := range sinks {
-		_ = cn.Close() // 关了所有活跃本地连接,解除下行泵阻塞
-	}
-	sinkMu.Unlock()
+	// ctx 取消 = 引擎停止:关宿主监听(accept 循环随之退出)+ 收尾本会话。
+	c.closeAllMappings()
+	c.dropUpstream(u)
+	u.shutdown()
 	_ = s.conn.Close()
 	<-readerDone
 	return ctx.Err()
@@ -424,9 +377,9 @@ func (c *Client) serveMappings(ctx context.Context, s *sess, p *pending) error {
 
 // handleLocal 单路本地连接:有直传候选先短路(探测→对拷/失败回落),否则
 // 开流→双向泵→关流。流标签 r 全局唯一,多路并发互不串流;流结束只注销自己的
-// sink。直传不进云、不占流标签。
-func (c *Client) handleLocal(ctx context.Context, s *sess, p *pending,
-	sinkMu *sync.Mutex, sinks map[uint32]net.Conn, svcID string, local net.Conn) {
+// sink。直传不进云、不占流标签。上游句柄由 accept 循环按连接快照传入。
+func (c *Client) handleLocal(u *upstream, svcID string, local net.Conn) {
+	ctx, s, p := u.ctx, u.s, u.p
 	// 直传短路(§6.2 按服务 opt-in):先探测(dial lan,超时 2s);
 	// 成功即本地↔lan 直接 TCP 对拷;探测失败立即回落 relay(同连接续走旧路径),
 	// 对拷中错 → 关连接,该服务本会话摘出候选表(后续连接开云端流,旧行为)。
@@ -476,15 +429,12 @@ func (c *Client) handleLocal(ctx context.Context, s *sess, p *pending,
 		return
 	}
 
-	// 登记本条流的下行落点(DATA 头 RID=r 精确投递到此连接;流结束只删自己的)
-	sinkMu.Lock()
-	sinks[r] = local
-	sinkMu.Unlock()
-	defer func() {
-		sinkMu.Lock()
-		delete(sinks, r)
-		sinkMu.Unlock()
-	}()
+	// 登记本条流的下行落点(DATA 头 RID=r 精确投递到此连接;流结束只删自己的)。
+	// 上游若已收尾(会话在开流期间断开),不登记,直接收尾本连接。
+	if !u.addSink(r, local) {
+		return
+	}
+	defer u.delSink(r)
 
 	// 上行泵:本地字节 → DATA 帧(32KiB 一帧,哑管道原样;帧头 RID 恒为流标签 r)
 	buf := make([]byte, bridgeChunk)

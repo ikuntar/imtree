@@ -11,8 +11,9 @@
 - [ ] 引擎库化第二步(接口稳定后):module 路径改可解析 Gitea 地址 + 打 v0.x tag + GOPRIVATE,全仓 import/CI/release.sh 同步
 - [x] G-5 服务清单入口(2026-10-21):`GET /v1/services` —— 四来源合并(owner > grant > conv_share > share_acl)、`node_online`/`direct_hint`/`lan`/`via`、无来源不输出;API §1.20;main.go 已注入注册表活表
 - [ ] 服务注册落库(SVC_REG → services 表):当前注册只在内存表,导致 `conv_share` 与 `registered_by` 属主兜底暂时无数据
+- [x] E-3 运行期映射(2026-10-21):`Map/Unmap/Status`,监听与会话解耦(重连期间映射仍在、恢复后同端口可收发);顺带修掉「会话掉线后 Run 不返回 → 退避重连实际不生效」的旧缺陷;-race 绿
 - [x] E-4 引擎事件化(2026-10-21):`Event` + `Client.OnEvent`(state/services/mapping/direct/error),`OnEvent==nil` 退回原打印;回调 recover 包裹、同步执行
-- [ ] E-6/E-7 引擎余项:gomobile bind spike(Android)、daemon + 本地 socket 控制接口(纯命令行场景)
+- [ ] E-7 守护模式:`imtree-cli daemon` + 本机 unix socket/named pipe JSON 接口(list/services/map/unmap/status/stop)——E-3 已就绪,可作为下一步
 - [x] 前端契约确认项:G-14 编辑/撤回权限(撤回=作者或管理员,作者窗口 120 秒,管理员不限;编辑仅作者)、G-17 用户名唯一(UNIQUE + 重名 409 + 存量库重名拒绝启动)——2026-10-21 落档(PROTOCOL §4.3 / PARAMS / API §1.6 与 §5 / ERRORS);G-14 实现属二期
 - [x] G-16 纯核销移除(2026-10-21 拍板):注册只经邀请码——`/v1/invites/redeem` 的 username/password 必填,缺 → 400;`auth.RedeemInvite` 前置拦截空主体;API §1.1/§5-11、DESIGN §8 同步
 - [x] 前端契约余项:G-4 群名(`conversations.name` + `POST /v1/convs/{id}/name`,owner/群 admin 可改,审计 conv_rename)、G-6 对端已读(`members_read`)、G-8 设备 `current` 标记——2026-10-21;API §1.13/§1.19/§1.2 同步,契约 e2e 扩到 27 项

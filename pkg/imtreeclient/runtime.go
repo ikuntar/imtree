@@ -1,0 +1,381 @@
+// runtime.go:运行期映射 API —— Map / Unmap / Status。
+//
+// 设计要点:本地回环监听属于**宿主**,不属于某一次云端会话。Map 一次即建立
+// 127.0.0.1 监听并长期存在;会话断开/重连只更换上游(upstream:一条会话的帧连接
+// + 应答等待表 + 下行 sinks),accept 循环对每条新连接取「当前上游」快照,会话
+// 未就绪就关掉该连接(宿主可稍后重试)。因此:增删映射不必重连,重连也不丢映射。
+package imtreeclient
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"sort"
+	"sync"
+
+	"imtree/internal/frame"
+)
+
+// MappingStatus 一条运行期映射的可观测状态。
+type MappingStatus struct {
+	ServiceID string
+	LocalAddr string // 127.0.0.1:<port>(内核分配的真实端口)
+}
+
+// Status 引擎运行期快照。
+type Status struct {
+	State    string   // connecting|online|offline|auth_failed(与 Event.State 同词表)
+	DeviceID string   // 本会话设备号(未发起会话时回落配置值)
+	Services []string // 最近一次 SVC_LIST 的服务 id
+	Mappings []MappingStatus
+}
+
+// mapping 一条本地监听(宿主所有,跨会话存活)。
+type mapping struct {
+	serviceID string
+	ln        net.Listener
+	addr      string // 实际监听地址(127.0.0.1:<真实端口>)
+}
+
+// upstream 一次云端会话的上游句柄:帧收发 + 应答等待表 + 下行落点表。
+// 与 mapping 解耦:会话换代只换 upstream,监听不动。
+type upstream struct {
+	ctx    context.Context // 本会话生命周期(断开/换代即取消:掐断直传对拷与泵)
+	cancel context.CancelFunc
+	s      *sess
+	p      *pending
+
+	sinkMu sync.Mutex
+	sinks  map[uint32]net.Conn
+	closed bool // 关闭后不再收新 sink(防关闭后的连接被登记成泄漏)
+}
+
+// newUpstream 建一条会话句柄;ctx 为 Run 的会话 ctx,断开/换代时取消。
+func newUpstream(ctx context.Context, s *sess, p *pending) *upstream {
+	uctx, cancel := context.WithCancel(ctx)
+	return &upstream{ctx: uctx, cancel: cancel, s: s, p: p, sinks: map[uint32]net.Conn{}}
+}
+
+// addSink 登记某流标签的下行落点;上游已关闭返回 false(调用方放弃该连接)。
+func (u *upstream) addSink(r uint32, cn net.Conn) bool {
+	u.sinkMu.Lock()
+	defer u.sinkMu.Unlock()
+	if u.closed {
+		return false
+	}
+	u.sinks[r] = cn
+	return true
+}
+
+// delSink 注销本流落点(只删自己,多流互不影响)。
+func (u *upstream) delSink(r uint32) {
+	u.sinkMu.Lock()
+	delete(u.sinks, r)
+	u.sinkMu.Unlock()
+}
+
+// isClosed 上游是否已收尾(accept 循环据此把新连接当「会话未就绪」处理)。
+func (u *upstream) isClosed() bool {
+	u.sinkMu.Lock()
+	defer u.sinkMu.Unlock()
+	return u.closed
+}
+
+// closeSinks 关闭全部活跃本地连接并置关闭位(解除下行泵阻塞,防登记泄漏)。
+func (u *upstream) closeSinks() {
+	u.sinkMu.Lock()
+	u.closed = true
+	cs := make([]net.Conn, 0, len(u.sinks))
+	for r, cn := range u.sinks {
+		cs = append(cs, cn)
+		delete(u.sinks, r)
+	}
+	u.sinkMu.Unlock()
+	for _, cn := range cs {
+		_ = cn.Close()
+	}
+}
+
+// shutdown 收尾本会话:关活跃连接 + 取消会话 ctx(直传对拷/泵随之退出)。
+func (u *upstream) shutdown() {
+	u.closeSinks()
+	u.cancel()
+}
+
+// readLoop 读者循环(原 serveMappings 内联逻辑抽出,行为等价):DATA → 按流标签
+// 投递对应本地连接;ACK/ERR → 等待者(帧头 RID 精确匹配,载荷 rid_ref 兜底)。
+func (u *upstream) readLoop(done chan struct{}) {
+	defer close(done)
+	for {
+		f, err := u.s.recv()
+		if err != nil {
+			return
+		}
+		switch f.Type {
+		case frame.TypeData:
+			u.sinkMu.Lock()
+			cn := u.sinks[f.RID]
+			if cn == nil && len(u.sinks) == 1 {
+				// 回退:兼容尚未升级的网关(DATA 头 RID 不带流标签),
+				// 恰一条活跃流时按它投递;多条活跃无法判定,丢弃。
+				for _, only := range u.sinks {
+					cn = only
+				}
+			}
+			u.sinkMu.Unlock()
+			if cn != nil {
+				if _, werr := cn.Write(f.Payload); werr != nil {
+					_ = cn.Close()
+				}
+			}
+		case frame.TypeAck, frame.TypeErr:
+			// 先按帧头 RID 精确匹配;头 RID 未回填时再用载荷 rid_ref 兜底,
+			// 保证多流并发下各连接只等到自己的 ACK,不互相串。
+			if !u.p.deliver(f.RID, f) {
+				if ref, ok := ackRIDRef(f); ok {
+					u.p.deliver(ref, f)
+				}
+			}
+		default:
+			// 其余帧型容忍(向前兼容,§版本化)
+		}
+	}
+}
+
+// ------------------------------------------------------------ 上游句柄管理
+
+// setUpstream 会话换代:换上新上游,旧上游的活跃连接与直传对拷立即收尾。
+func (c *Client) setUpstream(u *upstream) {
+	c.upMu.Lock()
+	old := c.up
+	c.up = u
+	c.upMu.Unlock()
+	if old != nil {
+		old.shutdown()
+	}
+}
+
+// dropUpstream 摘掉指定上游(只摘自己,避免误清后一代会话)。
+func (c *Client) dropUpstream(u *upstream) {
+	c.upMu.Lock()
+	if c.up == u {
+		c.up = nil
+	}
+	c.upMu.Unlock()
+}
+
+// upstream 当前会话快照;无会话或已收尾返回 nil(accept 循环据此关新连接)。
+func (c *Client) upstream() *upstream {
+	c.upMu.RLock()
+	u := c.up
+	c.upMu.RUnlock()
+	if u == nil || u.isClosed() {
+		return nil
+	}
+	return u
+}
+
+// ------------------------------------------------------------------- 映射 API
+
+// Map 为 serviceID 起一条本地回环监听并立即返回真实地址(127.0.0.1:<端口>)。
+//
+//   - 服务须在最近一次 SVC_LIST 里,否则返回含「服务不可用」的错误;
+//   - 幂等:同一服务重复 Map 返回既有地址,不新建监听、不重复发事件;
+//   - 监听属于宿主:会话断开/重连不影响它,只是暂无上游(新连接会被关)。
+func (c *Client) Map(serviceID string) (string, error) {
+	if addr, ok := c.mappingAddr(serviceID); ok {
+		return addr, nil // 幂等:已在映射中,直接回既有地址
+	}
+	if !c.serviceAvailable(serviceID) {
+		return "", fmt.Errorf("服务不可用: %s 不在最近一次 SVC_LIST 内", serviceID)
+	}
+	return c.startMapping(serviceID, "0")
+}
+
+// Unmap 关闭该服务的本地监听并从映射表摘除;端口 0 由内核分配的地址随即释放,
+// 后续拨号直接失败。现存连接不强制杀(自然收尾),accept 循环随监听关闭退出。
+func (c *Client) Unmap(serviceID string) error {
+	c.mpMu.Lock()
+	m, ok := c.maps[serviceID]
+	if ok {
+		delete(c.maps, serviceID)
+	}
+	c.mpMu.Unlock()
+	if !ok {
+		return fmt.Errorf("未映射: %s", serviceID)
+	}
+	err := m.ln.Close()
+	// 事件:mapping。Unmap 没有可回显的监听地址,LocalAddr 取空串;
+	// Reason="unmapped" 让宿主区分「就绪」与「解除」(有 LocalAddr=就绪)。
+	c.emit(Event{Kind: KindMapping, ServiceID: serviceID, Reason: "unmapped"})
+	if err != nil && !errors.Is(err, net.ErrClosed) {
+		return fmt.Errorf("clid: 关闭 %s 监听: %w", serviceID, err)
+	}
+	return nil
+}
+
+// Status 取运行期快照(会话态 + 服务表 + 映射表)。返回副本,宿主可随意持有。
+func (c *Client) Status() Status {
+	c.stMu.Lock()
+	st := Status{
+		State:    c.state,
+		DeviceID: c.curDevice,
+		Services: append([]string(nil), c.services...),
+	}
+	c.stMu.Unlock()
+	if st.State == "" {
+		st.State = StateConnecting // 尚未发起会话:按词表归到 connecting
+	}
+	if st.DeviceID == "" {
+		st.DeviceID = c.DeviceID // 未发起会话时回落配置值
+	}
+	c.mpMu.Lock()
+	st.Mappings = make([]MappingStatus, 0, len(c.maps))
+	for k, m := range c.maps {
+		st.Mappings = append(st.Mappings, MappingStatus{ServiceID: k, LocalAddr: m.addr})
+	}
+	c.mpMu.Unlock()
+	sort.Slice(st.Mappings, func(i, j int) bool {
+		return st.Mappings[i].ServiceID < st.Mappings[j].ServiceID
+	})
+	return st
+}
+
+// startMapping 建监听并登记(port="0"=内核分配)。已映射则直接回既有地址:
+// 启动期配置与运行期 Map 共走此路径,重连重放不会重复监听/重复事件。
+// 监听在锁内完成,并发 Map 同一服务只会成功一次。
+func (c *Client) startMapping(serviceID, port string) (string, error) {
+	addr := "127.0.0.1:" + port
+	c.mpMu.Lock()
+	if m, ok := c.maps[serviceID]; ok {
+		c.mpMu.Unlock()
+		return m.addr, nil
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		c.mpMu.Unlock()
+		return "", fmt.Errorf("clid: 监听 %s 失败: %w", addr, err)
+	}
+	m := &mapping{serviceID: serviceID, ln: ln, addr: ln.Addr().String()}
+	if c.maps == nil {
+		c.maps = map[string]*mapping{}
+	}
+	c.maps[serviceID] = m
+	c.mpMu.Unlock()
+	go c.acceptLoop(m)
+	// 事件:mapping(监听就绪)。LocalAddr 取监听器真实地址:配 0 端口时给出内核
+	// 分配的实际端口,宿主直接可用。
+	c.emit(Event{Kind: KindMapping, ServiceID: serviceID, LocalAddr: m.addr})
+	return m.addr, nil
+}
+
+// autoMap 启动期配置映射(Client.Mappings):首次进入 online 后自动建立一次。
+// 之后的重连不再重放——否则宿主运行期 Unmap 掉的配置映射会在断线重连后「复活」。
+// 建立失败则保持未标记,下次会话重试(与旧行为一致:监听失败=本会话失败)。
+func (c *Client) autoMap() error {
+	c.mpMu.Lock()
+	if c.autoMapped {
+		c.mpMu.Unlock()
+		return nil
+	}
+	c.mpMu.Unlock()
+
+	keys := make([]string, 0, len(c.Mappings))
+	for k := range c.Mappings {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys) // 端口分配顺序稳定(便于排查/断言)
+	for _, k := range keys {
+		if _, err := c.startMapping(k, c.Mappings[k]); err != nil {
+			return err
+		}
+	}
+	c.mpMu.Lock()
+	c.autoMapped = true
+	c.mpMu.Unlock()
+	return nil
+}
+
+// closeAllMappings 关闭全部宿主监听并清表(引擎停止时调用,accept 循环随之退出)。
+// 不发事件:停止是宿主主动行为,事件面只描述运行期增删。同时复位 autoMapped:
+// 引擎再启动(Run 再调)时启动期配置映射重新建立,与首次启动一致。
+func (c *Client) closeAllMappings() {
+	c.mpMu.Lock()
+	ms := make([]*mapping, 0, len(c.maps))
+	for k, m := range c.maps {
+		ms = append(ms, m)
+		delete(c.maps, k)
+	}
+	c.autoMapped = false
+	c.mpMu.Unlock()
+	for _, m := range ms {
+		_ = m.ln.Close()
+	}
+}
+
+// acceptLoop 一条映射的 accept 循环:每条连接取当前上游快照再交给 handleLocal。
+// 上游未就绪(断线退避中)直接关连接——映射口依然存在,宿主稍后重试即可。
+// 监听关闭(Unmap/停止)→ Accept 报错 → 本 goroutine 退出,无额外回收框架。
+func (c *Client) acceptLoop(m *mapping) {
+	for {
+		conn, err := m.ln.Accept()
+		if err != nil {
+			return // 监听关闭=退出
+		}
+		go func(local net.Conn) {
+			u := c.upstream()
+			if u == nil {
+				_ = local.Close() // 会话未就绪:不给假连接,直接关
+				return
+			}
+			c.handleLocal(u, m.serviceID, local)
+		}(conn)
+	}
+}
+
+// ------------------------------------------------------- Status 快照字段维护
+
+// mappingAddr 查已映射地址(供 Map 幂等短路)。
+func (c *Client) mappingAddr(serviceID string) (string, bool) {
+	c.mpMu.Lock()
+	defer c.mpMu.Unlock()
+	m, ok := c.maps[serviceID]
+	if !ok {
+		return "", false
+	}
+	return m.addr, true
+}
+
+// serviceAvailable 该服务是否在最近一次 SVC_LIST 整表内。
+func (c *Client) serviceAvailable(serviceID string) bool {
+	c.stMu.Lock()
+	defer c.stMu.Unlock()
+	for _, id := range c.services {
+		if id == serviceID {
+			return true
+		}
+	}
+	return false
+}
+
+// noteState 记录状态迁移(与 state 事件同源,供 Status 读)。
+func (c *Client) noteState(state string) {
+	c.stMu.Lock()
+	c.state = state
+	c.stMu.Unlock()
+}
+
+// noteServices 记录最近一次 SVC_LIST 整表(副本)。
+func (c *Client) noteServices(ids []string) {
+	c.stMu.Lock()
+	c.services = append([]string(nil), ids...)
+	c.stMu.Unlock()
+}
+
+// noteDevice 记录本会话实际使用的设备号。
+func (c *Client) noteDevice(id string) {
+	c.stMu.Lock()
+	c.curDevice = id
+	c.stMu.Unlock()
+}
