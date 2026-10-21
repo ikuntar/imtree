@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""控制面契约真连冒烟(BACKEND-GAPS 决定 1/2 的验收):
+
+两账号 alice/bob(均为 member,不借管理员)完成:
+  GET /v1/me → GET /v1/users?q= → POST /v1/convs(p2p 幂等)→ 对端 GET /v1/convs
+  → POST /v1/auth/l1(给自己 200 / 给他人 403)→ admin 给他人 200 → POST /v1/logout 后凭证失效
+
+复用 scripts/e2e/journeys.py 的构建/启动/种子/帧登录基建。
+"""
+import http.client
+import json
+import os
+import signal
+import ssl
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import journeys as J  # noqa: E402
+
+RESULTS = []
+
+
+def check(name, cond, detail=""):
+    RESULTS.append((name, bool(cond), detail))
+    print("  %-46s %s %s" % (name, "PASS" if cond else "FAIL", detail), flush=True)
+
+
+def login(user, pw, device):
+    c = J.FrameClient(device)
+    ok = c.auth(user, pw)
+    c.close()
+    return ok.get("access_token", "")
+
+
+def rest(tok, method, path, body=None):
+    ctx = ssl.create_default_context(cafile=os.path.join(J.BASE, "data", "pki", "root_ca.crt"))
+    ctx.check_hostname = False
+    conn = http.client.HTTPSConnection("127.0.0.1", J.PORTS["http"], context=ctx, timeout=8)
+    headers = {"Authorization": "Bearer " + tok} if tok else {}
+    data = json.dumps(body) if body is not None else None
+    conn.request(method, path, body=data, headers=headers)
+    r = conn.getresponse()
+    out = r.read()
+    conn.close()
+    return r.status, (json.loads(out) if out[:1] == b"{" else out)
+
+
+def main():
+    try:
+        J.build()
+        J.start_gateway()
+        J.seed_users()
+
+        ta = login("alice", "alicepw", "e2e-alice")
+        tb = login("bob", "bobpw", "e2e-bob")
+        tadmin = login("admin", "adminpw", "e2e-admin2")
+        check("两账号 + admin 帧登录拿到 access token", ta and tb and tadmin)
+
+        st, me = rest(ta, "GET", "/v1/me")
+        check("GET /v1/me", st == 200 and me.get("user_id") == "u-alice"
+              and me.get("name") == "alice" and me.get("role") == "member"
+              and me.get("device_id") == "e2e-alice", "%s %s" % (st, me))
+
+        st, us = rest(ta, "GET", "/v1/users?q=bo")
+        ids = [u["user_id"] for u in us.get("users", [])] if st == 200 else []
+        check("GET /v1/users?q= 只回 id/name 且命中 bob", st == 200 and "u-bob" in ids
+              and all(set(u) == {"user_id", "name"} for u in us["users"]), "%s %s" % (st, us))
+
+        st, us2 = rest(ta, "GET", "/v1/users?ids=u-bob,u-admin,u-ghost")
+        got = [u["user_id"] for u in us2.get("users", [])] if st == 200 else []
+        check("GET /v1/users?ids= 保序且缺失静默", st == 200 and got == ["u-bob", "u-admin"], "%s %s" % (st, us2))
+
+        st, e = rest(ta, "GET", "/v1/users?q=a&ids=u-bob")
+        check("q 与 ids 互斥 → 400", st == 400, "%s" % (st,))
+
+        st, c1 = rest(ta, "POST", "/v1/convs", {"type": "p2p", "members": ["u-bob"]})
+        ok1 = st == 200 and c1.get("created") is True and c1.get("type") == "p2p"
+        check("POST /v1/convs p2p 建会话(created=true)", ok1, "%s %s" % (st, c1))
+
+        st, c2 = rest(tb, "POST", "/v1/convs", {"type": "p2p", "members": ["u-alice"]})
+        check("反向再建 → 幂等复用同一会话(created=false)",
+              st == 200 and c2.get("created") is False and c2.get("conv_id") == c1.get("conv_id"),
+              "%s %s" % (st, c2))
+
+        st, lv = rest(tb, "GET", "/v1/convs")
+        convs = {c["conv_id"]: c for c in lv.get("convs", [])} if st == 200 else {}
+        c = convs.get(c1.get("conv_id"), {})
+        check("对端 GET /v1/convs 可见该会话且成员/字段齐",
+              st == 200 and c.get("type") == "p2p" and set(c.get("members", [])) == {"u-alice", "u-bob"}
+              and c.get("max_seq") == 0 and c.get("last_read_seq") == 0 and c.get("updated_ts", 0) > 0,
+              "%s %s" % (st, c))
+        check("会话摘要不含 name 字段(群名二期)", "name" not in c, "%s" % (list(c.keys()),))
+
+        st, gp = rest(ta, "POST", "/v1/convs", {"type": "grp", "members": ["u-bob", "u-admin"]})
+        check("POST /v1/convs grp 建群(created=true)", st == 200 and gp.get("created") is True, "%s %s" % (st, gp))
+        st, lv2 = rest(tadmin, "GET", "/v1/convs")
+        check("被拉入的 admin 也能在列表看到群",
+              st == 200 and any(x["conv_id"] == gp.get("conv_id") for x in lv2.get("convs", [])), "%s" % (st,))
+
+        st, l1 = rest(ta, "POST", "/v1/auth/l1", {"ttl_secs": 900})
+        check("非 admin 自助签发 L1(不指定 user_id)→ 200 + code",
+              st == 200 and l1.get("code") and l1.get("expires_at"), "%s %s" % (st, str(l1)[:60]))
+        st, l1b = rest(ta, "POST", "/v1/auth/l1", {"user_id": "u-alice"})
+        check("非 admin 指定自己 → 200", st == 200 and l1b.get("code"), "%s" % (st,))
+        st, e = rest(ta, "POST", "/v1/auth/l1", {"user_id": "u-bob"})
+        check("非 admin 给他人签发 → 403 ERR_SCOPE_DENIED",
+              st == 403 and e.get("error", {}).get("code") == "ERR_SCOPE_DENIED", "%s %s" % (st, e))
+        st, l1c = rest(tadmin, "POST", "/v1/auth/l1", {"user_id": "u-bob"})
+        check("admin 给他人签发 → 200", st == 200 and l1c.get("code"), "%s" % (st,))
+
+        st, _ = rest(ta, "GET", "/v1/convs")
+        before = st
+        st, lo = rest(ta, "POST", "/v1/logout")
+        check("POST /v1/logout → 200 logged_out", st == 200 and lo.get("status") == "logged_out", "%s %s" % (st, lo))
+        st2, e2 = rest(ta, "GET", "/v1/convs")
+        check("登出后旧 access token 失效(401)",
+              before == 200 and st2 == 401 and e2.get("error", {}).get("code") == "ERR_NOT_AUTHENTICATED",
+              "before=%s after=%s" % (before, st2))
+        st, lo2 = rest(tb, "POST", "/v1/logout")
+        check("登出幂等(另一账号各自成功)", st == 200, "%s" % (st,))
+    finally:
+        for p in J.PROCS:
+            try:
+                p.send_signal(signal.SIGTERM)
+            except OSError:
+                pass
+        time.sleep(0.3)
+
+    failed = [r for r in RESULTS if not r[1]]
+    print()
+    print("总计 %d 项,失败 %d 项" % (len(RESULTS), len(failed)))
+    for name, _, detail in failed:
+        print("  FAIL", name, detail)
+    print("现场:", J.BASE)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

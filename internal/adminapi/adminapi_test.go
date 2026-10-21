@@ -185,7 +185,7 @@ func TestUnauthenticated(t *testing.T) {
 
 func TestNonAdminRejected(t *testing.T) {
 	h, cred, _ := newTestHandler(t)
-	rec := doReq(h, http.MethodPost, "/v1/auth/l1", `{"user_id":"u-member"}`, "u-member")
+	rec := doReq(h, http.MethodPost, "/v1/auth/l1", `{"user_id":"u-admin"}`, "u-member")
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("非 admin 应 403,得到 %d: %s", rec.Code, rec.Body.String())
 	}

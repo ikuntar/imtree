@@ -1,6 +1,5 @@
-// endpoints.go:四个业务端点的处理器(审计查询见 audit.go)。
+// endpoints.go:四个业务端点的处理器(审计查询见 audit.go;控制面见 controlplane.go)。
 //
-//	POST   /v1/auth/l1           {user_id, ttl_secs} → {code, expires_at}
 //	POST   /v1/admin/users       {name, password, role} → {user_id}
 //	POST   /v1/admin/invites     {note} → {code, id}
 //	DELETE /v1/admin/invites/{id} → {id, status:"revoked"}
@@ -17,11 +16,9 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"time"
 
 	"imtree/internal/audit"
 	"imtree/internal/auth"
-	"imtree/internal/config"
 )
 
 // newID 应用生成主键(UUIDv4 hex;schema.sql 头约定 2:TEXT 主键不用自增,
@@ -145,52 +142,11 @@ func (h *Handler) createConv(w http.ResponseWriter, r *http.Request, uid string)
 	writeJSON(w, http.StatusOK, map[string]any{"conv_id": req.ConvID})
 }
 
-// createL1 临时口令签发(§3.2;管理员为用户生成 L1 一次性核销码,前端对接用)。
-// ttl_secs 在本层先夹进 §3.2 边界 [15min, 2h] 再传 Service(Service 同界幂等再夹);
-// expires_at = now + 夹后 ttl,RFC3339 UTC。响应不含 id(前端只需码与到期)。
+// createL1 旧管理面签发入口的兼容壳:路由已上移到用户自助面(handleL1Self——
+// 任意登录用户可自助签发,非 admin 只能给自己;admin 可指定他人)。校验、TTL
+// 夹取与响应形态统一复用它,避免两处逻辑漂移。
 func (h *Handler) createL1(w http.ResponseWriter, r *http.Request, uid string) {
-	if !checkPOST(w, r) {
-		return
-	}
-	var req struct {
-		UserID  string `json:"user_id"`
-		TTLSecs int64  `json:"ttl_secs"`
-	}
-	if e := decode(r, &req); e != nil {
-		writeErr(w, e)
-		return
-	}
-	if req.UserID == "" {
-		writeErr(w, newErr(CodeBadRequest, "user_id 必填"))
-		return
-	}
-	// C3-10:user_id 必须真实存在,否则拒绝(防为不存在用户签孤码)。
-	if ok, err := h.userExists(r.Context(), req.UserID); err != nil {
-		writeErr(w, newErr(ErrInternal, "查用户 %q 存在性: %v", req.UserID, err))
-		return
-	} else if !ok {
-		writeErr(w, newErr(CodeBadRequest, "user_id %q 不存在", req.UserID))
-		return
-	}
-	cfg := config.Default()
-	minT, maxT := cfg.Tokens.L1MinTTL.Duration, cfg.Tokens.L1MaxTTL.Duration
-	ttl := time.Duration(req.TTLSecs) * time.Second
-	switch {
-	case req.TTLSecs <= 0, ttl < minT:
-		ttl = minT // 缺省/过短 → 15min(§3.2 下限)
-	case ttl > maxT:
-		ttl = maxT // 过长 → 2h(§3.2 上限)
-	}
-	code, _, err := h.cred.CreateL1Code(r.Context(), req.UserID, ttl)
-	if err != nil {
-		writeErr(w, mapAuthErr(err))
-		return
-	}
-	h.auditOp(uid, audit.ActionAdminOp, "l1:"+req.UserID, true) // 发码=安全事件(Q9)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"code":       code,
-		"expires_at": h.now().Add(ttl).UTC().Format(time.RFC3339),
-	})
+	h.handleL1Self(w, r, uid, "")
 }
 
 // newUserReq 建号请求。role 白名单照 schema.sql CHECK(admin|member),缺省 member。

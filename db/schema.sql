@@ -396,7 +396,8 @@ CREATE TABLE audit_log (
   actor           TEXT NOT NULL,                -- 'user:<id>'/'agent:<id>'/'system'/'ip:<addr>'(登录失败无主体时,Q11 actor 语义)
   action          TEXT NOT NULL,                -- 事件码(login_fail/grant_issue/grant_revoke/
                                                 -- invite_redeem/admin_op/node_register/node_remove/
-                                                -- stream_open/rotate/delete… 词表应用层枚举)
+                                                -- stream_open/rotate/delete/conv_create/logout/
+                                                -- l1_issue… 词表应用层枚举)
   target          TEXT,                         -- 资源标识(可空)
   detail          TEXT,                         -- JSON,精简;禁 DATA 内容(§6/§9 哑管道)
   is_security_event INTEGER NOT NULL DEFAULT 0 CHECK (is_security_event IN (0,1)),

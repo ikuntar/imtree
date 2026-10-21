@@ -63,6 +63,8 @@ type Handler struct {
 	ownerOf ServiceOwnerLookup // 资源属主查询(grants 校验;见 options.go)
 	grants  GrantsStore        // 授权持久面(nil=回退 h.users 断言)
 	shares  SharesStore        // 共享目录数据面(nil=回退 h.users 断言;见 options.go)
+	convs   ConvStore          // 控制面会话/用户数据面(nil=回退 h.users 断言;见 controlplane.go)
+	logouts LogoutService      // 单设备登出面(nil=回退 h.cred 断言;见 controlplane.go)
 }
 
 // NewHandler 装配;cred 为 *auth.Service(或其方法子集实现),users 为 *store.DB;

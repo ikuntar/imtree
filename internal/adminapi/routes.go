@@ -24,8 +24,10 @@ func (h *Handler) Register(mux *http.ServeMux) { mux.Handle("/v1/", h) }
 // ServeHTTP 分发(三层鉴权):
 //   - 无需登录:POST /v1/invites/redeem(邀请码即凭证,§8/Q10);
 //   - 用户自助面(仅需有效 L2 token,任意角色):GET /v1/devices、
-//     DELETE /v1/devices/{id}、POST /v1/password(§3.1/§3.4);
-//   - 管理面(requireAdmin):auth/l1、admin/users|convs|invites|audit。
+//     DELETE /v1/devices/{id}、POST /v1/password(§3.1/§3.4)、grants/shares、
+//     控制面 GET|POST /v1/convs、GET /v1/me、GET /v1/users、POST /v1/logout、
+//     POST /v1/auth/l1(任意登录用户可自助签发,非 admin 只能给自己);
+//   - 管理面(requireAdmin):admin/users|convs|invites|audit。
 //
 // 路由解析手解路径(仿 internal/files)。
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -43,7 +45,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// ② 用户自助面:自己的 L2 token 即可,不要求 admin 角色。
 	if rest == "devices" || strings.HasPrefix(rest, "devices/") || rest == "password" ||
-		rest == "grants" || strings.HasPrefix(rest, "grants/") || rest == "shares" {
+		rest == "grants" || strings.HasPrefix(rest, "grants/") || rest == "shares" ||
+		rest == "convs" || rest == "me" || rest == "users" || rest == "logout" || rest == "auth/l1" {
 		uid, deviceID, e := h.requireUser(r)
 		if e != nil {
 			writeErr(w, e)
@@ -67,6 +70,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.handleGrants(w, r, uid, strings.TrimPrefix(rest, "grants"))
 		case rest == "shares":
 			h.listShares(w, r, uid)
+		case rest == "convs":
+			// 同一资源两种方法:GET=列举,POST=自建;其它方法一律 405。
+			switch r.Method {
+			case http.MethodGet:
+				h.listConvs(w, r, uid)
+			case http.MethodPost:
+				h.createConvSelf(w, r, uid)
+			default:
+				writeJSON(w, http.StatusMethodNotAllowed, errEnvelope{
+					Error: newErr(ErrMethodNotAllowed, "method must be GET|POST, got %s", r.Method)})
+			}
+		case rest == "me":
+			h.me(w, r, uid, deviceID)
+		case rest == "users":
+			h.listUsers(w, r)
+		case rest == "logout":
+			h.logout(w, r, uid, deviceID)
+		case rest == "auth/l1":
+			// 任意登录用户可自助签发;非 admin 只能给自己(见 handleL1Self)。
+			h.handleL1Self(w, r, uid, deviceID)
 		default: // rest == "password"
 			h.changePassword(w, r, uid, deviceID)
 		}
@@ -85,8 +108,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
-	case rest == "auth/l1":
-		h.createL1(w, r, uid)
 	case rest == "admin/users":
 		h.createUser(w, r, uid)
 	case rest == "admin/convs":

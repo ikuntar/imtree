@@ -2,11 +2,12 @@
 
 ## P0 前端契约缺口(docs/BACKEND-GAPS.md,2026-10-21 拍板,契约定稿)
 - [x] 契约落档:前端 BACKEND-GAPS.md 收进 docs/ + 第三部分后端裁决(G-1~G-3 HTTP 形态/L1 自助/Web 不做代理/引擎库化分两步)+ DESIGN §8 四条拍板
-- [ ] 代码批 A 控制面:`GET /v1/convs`(limit/offset、updated_ts 排序、members 有序)、`GET /v1/me`、`GET /v1/users?q=|ids=`、`POST /v1/convs`(p2p 幂等/grp ≤50/审计 conv_create)、`POST /v1/logout`
-- [ ] 代码批 A2 L1 自助(G-20 方案 A):非 admin 只能给自己,他人 → 403 ERR_SCOPE_DENIED;admin 语义不变
-- [ ] 代码批 B CORS + WS Origin 白名单:配置 `http.allowed_origins`(支持 `*`);OPTIONS 预检免鉴权;暴露头 Retry-After/ETag/Content-Range/Content-Length;WS CheckOrigin 按白名单(空配置=拒带 Origin 的浏览器升级)
-- [ ] 代码批 C 引擎库化第一步:`internal/clid` → `pkg/imtreeclient`;StateStore(Load/Save,**refresh 轮换先 Save 再使用**);稳定 device_id(`eng-<hex>`,不再默认 "clid");`cmd/imtree-cli` 改为只依赖公共包
-- [ ] 文档批:API.md 补 /v1/convs|me|users|logout 与 CORS 配置;ERRORS.md 同步;PROTOCOL.md 补 G-10 edit 例外/G-11 心跳 15/G-13 未读口径;G-19 时间单位表(秒/毫秒/RFC3339)
+- [x] 代码批 A 控制面:`GET /v1/convs`(limit/offset、updated_ts 排序、members 有序)、`GET /v1/me`、`GET /v1/users?q=|ids=`、`POST /v1/convs`(p2p 幂等/grp ≤50/审计 conv_create)、`POST /v1/logout`——2026-10-21;审计动作入词表 conv_create/logout/l1_issue;`users?q=` 转义 LIKE 通配符
+- [x] 代码批 A2 L1 自助(G-20 方案 A):非 admin 只能给自己,他人 → 403 ERR_SCOPE_DENIED;admin 语义不变——2026-10-21
+- [x] 代码批 B CORS + WS Origin 白名单:配置 `http.allowed_origins`(支持 `*`);OPTIONS 预检免鉴权;暴露头 Retry-After/ETag/Content-Range/Content-Length;WS CheckOrigin 按白名单(空配置=拒带 Origin 的浏览器升级)——2026-10-21,Flusher/Hijacker 透传已验(/ws 101 与流式不断)
+- [x] 代码批 C 引擎库化第一步:`internal/clid` → `pkg/imtreeclient`;StateStore(Load/Save,**refresh 轮换先 Save 再使用**);稳定 device_id(`eng-<hex>`,不再默认 "clid");`cmd/imtree-cli` 改为只依赖公共包——2026-10-21(CLI 无 L1 + 有 state 时不再强求 L1)
+- [x] 文档批:API.md §1.13-§1.18(/v1/convs|me|users|logout + CORS 节)与 §0.6 索引、§0.7 时间单位表;ERRORS.md ERR_SCOPE_DENIED 新场景;PROTOCOL.md G-10 edit 例外/G-11 心跳 15/G-13 未读口径——2026-10-21
+- [x] 验收脚本(可复跑):`scripts/e2e/contract_controlplane.py`(18 项:两 member 账号建 p2p 幂等/建群/用户目录/L1 自助与越权 403/登出失效)、`scripts/e2e/restart_engine.py`(9 项:引擎重启免新 L1、device_id 与私钥稳定、refresh 轮换落盘)、`scripts/e2e/smoke-cors-ws.sh`(CORS 预检/实际请求头、WS Origin 403/101)——2026-10-21 全绿
 - [ ] 引擎库化第二步(接口稳定后):module 路径改可解析 Gitea 地址 + 打 v0.x tag + GOPRIVATE,全仓 import/CI/release.sh 同步
 - [ ] 引擎接口化续(E-4~E-8):结构化事件、gomobile bind spike、CAPEM []byte、daemon+本地 socket
 - [ ] 前端契约余项:G-4 群名、G-5 SVC_LIST 入口与 WebDAV 挂载文档、G-6 对端已读、G-8 设备 current 标记、G-14/G-16/G-17 三个确认项

@@ -27,6 +27,12 @@ const (
 	ActionGrantRevoke  = "grant_revoke"
 	ActionInviteRedeem = "invite_redeem"
 	ActionAdminOp      = "admin_op"
+	// 控制面动作(2026-10-21 前端契约批新增):会话自助创建、登出、L1 签发。
+	// L1 签发不再复用 admin_op —— 非 admin 也能自助签发,按 admin_op 记会让审计
+	// 读者把用户动作误判为管理员动作。
+	ActionConvCreate   = "conv_create"
+	ActionLogout       = "logout"
+	ActionL1Issue      = "l1_issue"
 	ActionNodeRegister = "node_register"
 	ActionNodeRemove   = "node_remove"
 	ActionStreamOpen   = "stream_open"

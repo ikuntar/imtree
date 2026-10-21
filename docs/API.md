@@ -70,7 +70,7 @@
 | GET | `/v1/devices` | L2 | [P§3.5] |
 | DELETE | `/v1/devices/{id}` | L2 | [P§3.5] |
 | POST | `/v1/password` | L2 | [P§3.5] |
-| POST | `/v1/auth/l1` | Admin | [EXT] |
+| POST | `/v1/auth/l1` | L2(见 §1.5) | [EXT] |
 | POST | `/v1/admin/users` | Admin | [EXT] |
 | POST | `/v1/admin/convs` | Admin | [EXT] |
 | POST | `/v1/admin/invites` | Admin | [EXT] |
@@ -80,6 +80,11 @@
 | POST | `/v1/grants` | L2(须资源属主) | [P§3.5] |
 | GET | `/v1/grants` | L2 | [P§3.5] |
 | DELETE | `/v1/grants/{id}` | L2(须签发者) | [P§3.5] |
+| GET | `/v1/convs` | L2 | [EXT] |
+| POST | `/v1/convs` | L2 | [EXT] |
+| GET | `/v1/me` | L2 | [EXT] |
+| GET | `/v1/users` | L2 | [EXT] |
+| POST | `/v1/logout` | L2 | [EXT] |
 | POST | `/files` | L2 | [P§5.1] |
 | PUT | `/files/{id}/chunks/{idx}` | L2 | [P§5.1] |
 | POST | `/files/{id}/complete` | L2 | [P§5.1] |
@@ -90,6 +95,19 @@
 | ANY | `/proxy/{service_id}/{path...}` | L2 | [EXT] |
 | GET | `/ws` | 升级后 AUTH 帧 | [P§2.1] |
 | GET | `/healthz` | 无 | [EXT] |
+
+### 0.7 字段时间单位表
+
+前端在边界层归一化时间字段时以本表为唯一依据(同一字段在不同面单位不同,不要按名字猜):
+
+| 字段 | 单位 | 面 |
+|---|---|---|
+| `users.last_seen` / `devices.last_seen` | unix **秒** | DB / `GET /v1/devices` |
+| `grants.exp` | unix **秒** | `POST/GET /v1/grants` |
+| `messages.msg_ts` / `messages.edited_at` | epoch **毫秒** | 帧面 MSG / PULL_RESP |
+| `/v1/convs` 的 `updated_ts` | epoch **毫秒** | `GET /v1/convs` |
+| L1 的 `expires_at` | RFC3339 UTC 字符串 | `POST /v1/auth/l1` |
+| 审计 `entries[].ts` / `since_ts` | unix **秒** | `GET /v1/admin/audit` |
 
 ---
 
@@ -173,13 +191,13 @@
 
 ### 1.5 POST `/v1/auth/l1` — 签发 L1 一次性核销码 [EXT]
 
-鉴权:Admin。请求:
+鉴权:任意登录用户;非 admin 只能为本人签发(省略 `user_id` 即本人;显式给出他人 → 403 `ERR_SCOPE_DENIED`);admin 可为他人签发。请求:
 
 ```json
 { "user_id": "目标用户 id", "ttl_secs": 900 }
 ```
 
-- `user_id` 必填且必须真实存在(否则 400,防悬空码)。
+- `user_id` 省略 = 为本人签发;显式给出时必须真实存在(否则 400,防悬空码),且非 admin 签发他人 → 403。
 - `ttl_secs` 先夹进 `[15min, 2h]`:≤0 或过短 → 15min;过长 → 2h。注意夹取边界取自 `config.Default()`,不是当前运行配置。
 
 响应 `200`:
@@ -190,7 +208,9 @@
 
 `expires_at` 为 RFC3339 UTC;**明文 code 只在此响应出现**,服务端只存 hash。
 
-错误:400(`user_id` 缺失/不存在/JSON 非法);401;403;429;500。
+错误:400(`user_id` 缺失/不存在/JSON 非法);401;403(非 admin 为他人签发);429;500。
+
+备注(引擎隔离):**引擎必须使用独立 `device_id` 与独立 L2 会话**,不得与聊天会话共用 refresh——共用会触发 TV-07 的全端吊销(同 device_id 顶号 + refresh 重用检测),把用户聊天端一起踢下线。审计 `actor=签发者`、`target=l1:<被签发人>`。
 
 ### 1.6 POST `/v1/admin/users` — 管理员建号 [EXT]
 
@@ -374,6 +394,122 @@
 **幂等**:不存在、已撤销、或不是签发者 → 仍 200,`revoked=false`(SQL 条件下沉,不泄露存在性)。每次调用都落审计。
 
 错误:400(id 为空/含 `/`);401;429;500。
+
+### 1.13 GET `/v1/convs` — 会话列表 [EXT]
+
+鉴权:任意登录用户(`Authorization: Bearer` L2 access)。
+
+Query:
+
+| 参数 | 默认 | 约束 |
+|---|---|---|
+| `limit` | 100 | 夹取到 1~500;非整数 400 |
+| `offset` | 0 | `>=0`;负数/非整数 400 |
+
+响应 `200`:
+
+```json
+{
+  "convs": [
+    { "conv_id": "c-…", "type": "grp", "members": ["u1", "u2"],
+      "max_seq": 105, "last_read_seq": 98, "updated_ts": 1760000000123 }
+  ],
+  "has_more": false
+}
+```
+
+字段与语义:
+
+- `max_seq` = 会话 seq 水位(会话当前最大 seq)。
+- `last_read_seq` = **本人**已读水位(`conversation_members` 按用户存)。
+- `updated_ts` = 该会话最后一条**非墓碑**消息的时间(epoch **毫秒**);会话内无消息时 = 会话创建时间 × 1000。
+- 排序:`updated_ts` DESC;同值按 `conv_id` ASC。
+- `members` 顺序:角色 owner > admin > member,同角色内按 `user_id` 升序。
+- **未读 = `max_seq − last_read_seq`,由客户端本地计算**(不另设未读接口;墓碑不计入 `max_seq`)。
+- 群名/头像为二期,v1 **不返回** `name` 字段。
+- 新会话发现:重连或打开列表时重拉;**服务端不推会话事件**。
+
+错误:400(参数非法);401;429。
+
+### 1.14 POST `/v1/convs` — 建会话 [EXT]
+
+鉴权:任意登录用户。请求:
+
+```json
+{ "type": "p2p", "members": ["u2"] }
+```
+
+- `type`:`p2p` | `grp`,缺省 `grp`。
+- `p2p`:`members` 必须恰好 1 个且**非自己**;同两人已有 p2p 会话 → 幂等返回既有会话,`created=false`。
+- `grp`:`members` ≥1,含自己后总数 ≤50 人;每次新建,`created=true`。
+- 成员不存在 → 400;`members` 含自己(p2p 显式列出自己 / grp 重复列出)→ 400。
+
+响应 `200`:`{ "conv_id": "c-…", "type": "grp", "created": true }`
+
+副作用:审计 `conv_create`(`actor`=发起人,`target`=conv_id)。
+
+错误:400(成员为空/含自己/成员不存在/type 非法);401;429。
+
+### 1.15 GET `/v1/me` — 当前身份 [EXT]
+
+鉴权:任意登录用户。请求:无参数。
+
+响应 `200`:
+
+```json
+{ "user_id": "u1", "name": "alice", "role": "member", "device_id": "dev-1" }
+```
+
+`device_id` = **当前 access token** 所属设备(不是请求头传入值)。
+
+错误:401;429。
+
+### 1.16 GET `/v1/users` — 用户查找 [EXT]
+
+鉴权:任意登录用户。`q` 与 `ids` **二选一**:同时给出 → 400;都不给 → 400。
+
+| 参数 | 语义 |
+|---|---|
+| `q` | `name` 子串匹配,大小写不敏感,最多返回 50 条 |
+| `ids` | 逗号分隔 user_id 列表,≤100 个;不存在的 id 静默忽略 |
+
+响应 `200`:
+
+```json
+{ "users": [ { "user_id": "u1", "name": "alice" } ] }
+```
+
+**只返回 `user_id` / `name` 两个字段**(不投影 role/device/last_seen)。限速沿用用户自助面档位(`KindHTTP` 240/分钟)。空结果为 `[]`。
+
+错误:400(两个参数同时给或都不给/`ids` 超 100);401;429。
+
+### 1.17 POST `/v1/logout` — 登出 [EXT]
+
+鉴权:任意登录用户。请求:无 body(当前 access token 即会话标识)。
+
+语义:作废**当前会话**的 refresh 链与 access jti。响应 `200`:`{ "status": "logged_out" }`
+
+**幂等**:重复登出仍 200(已失效的 jti 再进黑名单视为成功)。其它设备的会话不受影响(全端下线用改密或管理员吊销)。
+
+错误:401;429。
+
+### 1.18 CORS 与 Origin 白名单 [EXT]
+
+配置项:`http.allowed_origins`(字符串数组;**空数组 = 不启用**)。
+
+| 配置 | 行为 |
+|---|---|
+| 空(默认) | **不下发任何 CORS 响应头**,且 `/ws` **拒绝带 `Origin` 的浏览器升级**;非浏览器客户端无 `Origin`,不受影响 |
+| `["*"]` | 全放行(回显 `*` 或具体 Origin) |
+| 显式列表 | 仅列表内 Origin 放行;不在列表内按"空配置"处理 |
+
+- 预检:`OPTIONS` **免鉴权**,命中放行规则时返回 **204**(空体,带 `Access-Control-Allow-*`)。
+- `Access-Control-Allow-Headers`:`Authorization`, `Content-Type`, `If-Match`, `Range`。
+- `Access-Control-Expose-Headers`:`Retry-After`, `ETag`, `Content-Range`, `Content-Length`(否则浏览器读不到 `Retry-After` 与断点续传所需头)。
+- 桌面壳(Wails)的 WebView Origin 形如 `http://wails.localhost`、`wails://wails`,**必须显式列入** `allowed_origins`;浏览器里打开的网页同理必须列出自身 Origin。
+- 凭证仍只走 `Authorization` 头,不启用 Cookie,故不需要 `Access-Control-Allow-Credentials`。
+
+**边界:纯网页用户没有服务转发能力。** `/proxy/*` 保持 `Authorization: Bearer` 头鉴权,供脚本与原生客户端使用;Web 前端只承载"发口令 / 授权 / 一键打开本地映射"三类动作,不代为转发流量。CORS 放行不等于给网页开代理通道。
 
 ---
 
