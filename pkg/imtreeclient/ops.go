@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -147,10 +148,18 @@ func (c *Client) auth(s *sess) error {
 			Message string `json:"message"`
 		}
 		_ = json.Unmarshal(f.Payload, &e)
+		// 事件:state=auth_failed,Reason=服务端错误码(空则退错误文本)。
+		reason := e.Code
+		if reason == "" {
+			reason = e.Message
+		}
+		c.emit(Event{Kind: KindState, State: StateAuthFailed, Reason: reason})
 		return fmt.Errorf("clid: 登录被拒: %s %s", e.Code, e.Message)
 	}
 	if f.Type != frame.TypeAuthOK {
-		return fmt.Errorf("clid: 登录应答帧型异常 0x%02X", f.Type)
+		err := fmt.Errorf("clid: 登录应答帧型异常 0x%02X", f.Type)
+		c.emit(Event{Kind: KindState, State: StateAuthFailed, Reason: err.Error()})
+		return err
 	}
 	var ok struct {
 		UserID       string `json:"user_id"`
@@ -164,6 +173,8 @@ func (c *Client) auth(s *sess) error {
 		// refresh 轮换「先落盘、后使用」(硬性):Save 未成功返回就终止本次会话,
 		// 否则崩溃窗口里旧 refresh 被重用 → 服务端判重放 → 全端吊销。
 		if err := c.persistRefresh(ok.RefreshToken); err != nil {
+			// 事件:error(不可恢复的持久化失败,会话就此终止)。
+			c.emit(Event{Kind: KindError, Reason: err.Error()})
 			return err
 		}
 		c.refresh = ok.RefreshToken // 保续期凭证(§3.1)
@@ -171,7 +182,9 @@ func (c *Client) auth(s *sess) error {
 	if ok.UserID != "" {
 		s.userID = ok.UserID // 直传降级日志的 user 维度(§2.3 AUTH_OK.user_id)
 	}
-	fmt.Fprintf(c.out(), "登录成功 user=%s 到期=%s\n", ok.UserID, ok.ExpiresAt)
+	// 事件:state=online(AUTH_OK)。user/到期属人读细节,只走兼容打印分支。
+	c.emit(Event{Kind: KindState, State: StateOnline,
+		detail: fmt.Sprintf("user=%s 到期=%s", ok.UserID, ok.ExpiresAt)})
 	return nil
 }
 
@@ -198,7 +211,8 @@ func (c *Client) svcList(s *sess) error {
 		if err := json.Unmarshal(f.Payload, &list); err != nil {
 			return fmt.Errorf("clid: SVC_LIST 载荷非法: %w", err)
 		}
-		fmt.Fprintf(c.out(), "服务表(%d 条):\n", len(list.Services))
+		ids := make([]string, 0, len(list.Services))
+		var detail strings.Builder
 		direct := map[string]string{}
 		for _, svc := range list.Services {
 			lan, lanAddr := "-", ""
@@ -212,10 +226,13 @@ func (c *Client) svcList(s *sess) error {
 			if svc.DirectHint == "lan" && lanAddr != "" {
 				direct[svc.ID] = lanAddr
 			}
-			fmt.Fprintf(c.out(), "  %-24s proto=%-5s lan=%-22s direct=%s\n",
+			ids = append(ids, svc.ID)
+			fmt.Fprintf(&detail, "  %-24s proto=%-5s lan=%-22s direct=%s\n",
 				svc.ID, svc.Proto, lan, svc.DirectHint)
 		}
 		c.directLANSet(direct)
+		// 事件:services(SVC_LIST 整表)。明细行只走兼容打印,不在事件契约内。
+		c.emit(Event{Kind: KindServices, ServiceIDs: ids, detail: detail.String()})
 		return nil
 	}
 }
@@ -275,7 +292,8 @@ func (c *Client) directFallback(svcID, userID string, cause error) {
 	c.directLANFail(svcID, reason)
 	c.logger().Warn("clid: 直传失败,已自动降级云端中继",
 		"code", frame.ErrDirectFailed, "service", svcID, "user", userID, "reason", reason)
-	fmt.Fprintf(c.out(), "回落 relay %s (%s): %s\n", svcID, frame.ErrDirectFailed, reason)
+	// 事件:direct 降级(Reason=降级原因,宿主自行展示/上报)。
+	c.emit(Event{Kind: KindDirect, ServiceID: svcID, Reason: reason})
 }
 
 // tryDirect 直传探测 + 本地↔lan 双向对拷(io 双向 Copy)。used=false:探测未建立
@@ -287,7 +305,8 @@ func (c *Client) tryDirect(ctx context.Context, svcID, lanAddr string, local net
 	if err != nil {
 		return false, fmt.Errorf("探测 %s: %w", lanAddr, err)
 	}
-	fmt.Fprintf(c.out(), "直传 %s → %s\n", svcID, lanAddr)
+	// 事件:direct 命中(LocalAddr=实际直连对端地址)。
+	c.emit(Event{Kind: KindDirect, ServiceID: svcID, LocalAddr: lanAddr})
 	// 双向对拷:任一方向结束/出错即收尾(先掐 up 解除另一方向阻塞读);
 	// ctx 取消 → 掐断两侧,防对拷阻塞泄 goroutine(会话级看门狗)。
 	stop := make(chan struct{})
@@ -374,7 +393,9 @@ func (c *Client) serveMappings(ctx context.Context, s *sess, p *pending) error {
 			return fmt.Errorf("clid: 监听 %s 失败: %w", addr, err)
 		}
 		lns = append(lns, ln)
-		fmt.Fprintf(c.out(), "映射 %s → %s\n", k, addr)
+		// 事件:mapping(本地监听就绪)。LocalAddr 取监听器的真实地址:配 0 端口时
+		// 这里给出内核分配的实际端口,宿主直接可用。
+		c.emit(Event{Kind: KindMapping, ServiceID: k, LocalAddr: ln.Addr().String()})
 		go func(svcID string, ln net.Listener) {
 			for {
 				conn, err := ln.Accept()
@@ -445,11 +466,13 @@ func (c *Client) handleLocal(ctx context.Context, s *sess, p *pending,
 				Message string `json:"message"`
 			}
 			_ = json.Unmarshal(f.Payload, &e)
-			fmt.Fprintf(c.out(), "开流失败 %s: %s %s\n", svcID, e.Code, e.Message)
+			// 事件:error(开流被云端拒;单连接失败,映射继续)。
+			c.emit(Event{Kind: KindError, ServiceID: svcID,
+				Reason: fmt.Sprintf("开流失败 %s: %s %s", svcID, e.Code, e.Message)})
 			return
 		}
 	case <-time.After(streamOpenTimeout):
-		fmt.Fprintf(c.out(), "开流超时 %s\n", svcID)
+		c.emit(Event{Kind: KindError, ServiceID: svcID, Reason: "开流超时 " + svcID})
 		return
 	}
 

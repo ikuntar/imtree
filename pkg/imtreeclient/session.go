@@ -146,6 +146,8 @@ func parseCertsFromPEM(pemBytes []byte) ([]*x509.Certificate, error) {
 
 // sessionOnce 跑完一条完整会话;IO/协议错误原样上抛给 Run 做退避重连。
 func (c *Client) sessionOnce(ctx context.Context) error {
+	// 事件:state=connecting(每次发起云端会话前,含退避重连的每一次)。
+	c.emit(Event{Kind: KindState, State: StateConnecting})
 	dial := c.tlsDial
 	if c.testDial != nil {
 		dial = c.testDial

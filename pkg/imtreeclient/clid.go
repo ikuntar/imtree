@@ -54,6 +54,11 @@ type Client struct {
 	Mappings map[string]string // service_id(形如 "node:webdav")→ 本地端口
 	ListOnly bool              // true=只打印服务表,不起映射(--list)
 	Logger   *slog.Logger      // nil = slog.Default()
+	// OnEvent 结构化事件回调(桌面壳/Android/CLI 各自格式化展示;契约见 events.go)。
+	// nil = 不回调:引擎退回旧的人读 stdout 打印(向后兼容,文本与旧版一致)。
+	// 回调在引擎当前上下文同步执行——必须快速返回,且可能被多个 goroutine 并发调用
+	// (映射连接的直传降级在每连接 goroutine 里);回调 panic 会被引擎 recover 忽略。
+	OnEvent func(Event)
 
 	refresh  string // L1 换取后保留 refresh_token,断线重连再认证用(§3.1)
 	pubB64   string // Ed25519 裸公钥 base64url(kid 首用绑定,跨会话恒定)
@@ -110,6 +115,8 @@ func (c *Client) Run(ctx context.Context) error {
 		if time.Since(start) >= maxBackoff {
 			backoff = minBackoff
 		}
+		// 事件:state=offline(退避重连前通知宿主,Reason=断开原因)。
+		c.emit(Event{Kind: KindState, State: StateOffline, Reason: err.Error()})
 		log.Warn("clid: 云端断线,退避重连", "err", err, "backoff", backoff.String())
 		timer := time.NewTimer(backoff)
 		select {
