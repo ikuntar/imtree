@@ -126,8 +126,9 @@
 ```
 
 - `invite_code` 必填;归一化容忍 Crockford 大小写与分隔符。
-- `username` / `password` 必须**同时提供或同时省略**;提供时先建 `member` 账号(邀请表的 `redeemed_by` 需要真实 user id),再单事务核销;核销失败会回补删除本次新建账号。
-- 省略两者 = 仅核销邀请码(handler 层支持;生产库注意 `invites.redeemed_by` 的 FK,见 §5 偏差 11;建议客户端始终带 `username`/`password` 建号核销)。
+- `username` / `password` **必填**(注册只经邀请码建号,2026-10-21 拍板):先建 `member` 账号,再单事务核销(`invites.redeemed_by` 需要真实 user id);核销失败会回补删除本次新建账号。
+- **已移除「只核销不建号」模式**:该模式核销记录无主体(FK 必失败),现直接 400 `ERR_BAD_REQUEST`。
+- 用户名重名 → 409 `ERR_CONFLICT`(见 §1.6 的用户名唯一口径)。
 
 响应 `200`:
 
@@ -713,4 +714,4 @@ ANY /proxy/<service_id>/<upstream-path...>
 8. **`/proxy/` 的 404 与 502 顺序**:未授权先 404,已授权但离线才 502;不要用 502 探测服务是否存在。
 9. **`/v1/invites/redeem` 的限流桶是固定键**,不区分 IP/邀请码;高并发核销会共享 240/分钟配额。
 10. **`/files` 的分片 PUT 不走 `KindUpload`**,而走 `KindHTTP`(240/分钟);`KindUpload` 只约束 initiate(10/分钟),这是审计 M-7 的修复结果。
-11. **纯核销邀请(不带 `username`/`password`)存在 FK 隐患**:handler 单测(stub 凭证面)返回 200;但生产库 `invites.redeemed_by` 是 `REFERENCES users(id)`,该路径写入空串,在 `foreign_keys=ON` 下可能被拒绝并落成 400。客户端应始终带 `username`/`password` 走"建号 + 核销";该路径未列入 2026-10-19 审计的实测覆盖。
+11. **纯核销邀请已移除**(2026-10-21 拍板,G-16):`POST /v1/invites/redeem` 必须带 `username`/`password`,缺任一 → 400 `ERR_BAD_REQUEST`。原「只核销不建号」路径在 `invites.redeemed_by` 的 FK 下必然失败(handler 单测用 stub 凭证面才显示 200),已随实现删除;`auth.RedeemInvite` 另有前置拦截(空主体直接报错),防未来把死路接回来。

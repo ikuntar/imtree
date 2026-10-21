@@ -121,46 +121,35 @@ func (h *Handler) redeemInvite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, codeRedeemErr()) // 非法字符同样归统一 400
 		return
 	}
-	if (req.Username == "") != (req.Password == "") {
-		writeErr(w, newErr(CodeBadRequest, "username/password 需同时提供或同时省略"))
+	if req.Username == "" || req.Password == "" {
+		// 注册只经邀请码(G-16 拍板 2026-10-21):凭据必填。
+		// 「只核销不建号」已移除——核销记录必须有主体(invites.redeemed_by FK),
+		// 纯核销写空串在生产库必然失败,且该模式没有任何真实用途。
+		writeErr(w, newErr(CodeBadRequest, "注册需凭邀请码建号:username/password 必填"))
 		return
 	}
 
-	var newUID string
-	if req.Username != "" {
-		id, e := h.insertUser(r.Context(), req.Username, req.Password, "member")
-		if e != nil {
-			writeErr(w, e)
-			return
-		}
-		newUID = id
+	id, e := h.insertUser(r.Context(), req.Username, req.Password, "member")
+	if e != nil {
+		writeErr(w, e)
+		return
 	}
+	newUID := id
 	inviteID, err := h.cred.RedeemInvite(r.Context(), code, newUID)
 	if err != nil {
 		// 核销是唯一放行闸(单事务防双花);失败即回补删掉本次新建账号。
 		// 非原子(建号/核销各自事务,见流程注),但竞态窗口只涉及本请求新建的 uid。
-		if newUID != "" {
-			h.deleteUser(r.Context(), newUID)
-		}
+		h.deleteUser(r.Context(), newUID)
 		writeErr(w, codeRedeemErr())
 		return
 	}
-	// 审计(Q9:邀请核销=账号创建入口,安全事件必录)。actor 按 schema:
-	// 本次新建账号 → user:<uid>;纯核销(无新号,无法归属用户)→ ip:<addr>。
-	// 「system」只留给内部定时任务,不用于用户请求。
-	actor := audit.IPActor(peerHost(r.RemoteAddr))
-	if newUID != "" {
-		actor = audit.UserActor(newUID)
-	}
-	h.auditOp(actor, audit.ActionInviteRedeem, "invite:"+inviteID, true)
-	resp := map[string]any{
+	// 审计(Q9:邀请核销=账号创建入口,安全事件必录)。actor = 本次新建账号。
+	h.auditOp(audit.UserActor(newUID), audit.ActionInviteRedeem, "invite:"+inviteID, true)
+	writeJSON(w, http.StatusOK, map[string]any{
 		"status":     "redeemed",
 		"login_hint": "使用 method=password 以 username/password 登录(§2.3)",
-	}
-	if newUID != "" {
-		resp["user_id"] = newUID
-	}
-	writeJSON(w, http.StatusOK, resp)
+		"user_id":    newUID,
+	})
 }
 
 // codeRedeemErr 邀请核销失败统一回 400 ERR_BAD_REQUEST(不存在/过期/用完/吊销

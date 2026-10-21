@@ -7,11 +7,11 @@
 - [x] 代码批 B CORS + WS Origin 白名单:配置 `http.allowed_origins`(支持 `*`);OPTIONS 预检免鉴权;暴露头 Retry-After/ETag/Content-Range/Content-Length;WS CheckOrigin 按白名单(空配置=拒带 Origin 的浏览器升级)——2026-10-21,Flusher/Hijacker 透传已验(/ws 101 与流式不断)
 - [x] 代码批 C 引擎库化第一步:`internal/clid` → `pkg/imtreeclient`;StateStore(Load/Save,**refresh 轮换先 Save 再使用**);稳定 device_id(`eng-<hex>`,不再默认 "clid");`cmd/imtree-cli` 改为只依赖公共包——2026-10-21(CLI 无 L1 + 有 state 时不再强求 L1)
 - [x] 文档批:API.md §1.13-§1.18(/v1/convs|me|users|logout + CORS 节)与 §0.6 索引、§0.7 时间单位表;ERRORS.md ERR_SCOPE_DENIED 新场景;PROTOCOL.md G-10 edit 例外/G-11 心跳 15/G-13 未读口径——2026-10-21
-- [x] 验收脚本(可复跑):`scripts/e2e/contract_controlplane.py`(18 项:两 member 账号建 p2p 幂等/建群/用户目录/L1 自助与越权 403/登出失效)、`scripts/e2e/restart_engine.py`(9 项:引擎重启免新 L1、device_id 与私钥稳定、refresh 轮换落盘)、`scripts/e2e/smoke-cors-ws.sh`(CORS 预检/实际请求头、WS Origin 403/101)——2026-10-21 全绿
+- [x] 验收脚本(可复跑):`scripts/e2e/contract_controlplane.py`(23 项:两 member 账号建 p2p 幂等/建群/用户目录/L1 自助与越权 403/登出失效/邀请码注册与纯核销 400/邀请防双花)、`scripts/e2e/restart_engine.py`(9 项:引擎重启免新 L1、device_id 与私钥稳定、refresh 轮换落盘)、`scripts/e2e/smoke-cors-ws.sh`(CORS 预检/实际请求头、WS Origin 403/101)——2026-10-21 全绿
 - [ ] 引擎库化第二步(接口稳定后):module 路径改可解析 Gitea 地址 + 打 v0.x tag + GOPRIVATE,全仓 import/CI/release.sh 同步
 - [ ] 引擎接口化续(E-4~E-8):结构化事件、gomobile bind spike、CAPEM []byte、daemon+本地 socket
 - [x] 前端契约确认项:G-14 编辑/撤回权限(撤回=作者或管理员,作者窗口 120 秒,管理员不限;编辑仅作者)、G-17 用户名唯一(UNIQUE + 重名 409 + 存量库重名拒绝启动)——2026-10-21 落档(PROTOCOL §4.3 / PARAMS / API §1.6 与 §5 / ERRORS);G-14 实现属二期
-- [ ] G-16 待用户判定:纯核销邀请(不带 username/password)走 FK 空串必失败——倾向去掉该模式(必填凭据),见 docs/BACKEND-GAPS.md「待定」节
+- [x] G-16 纯核销移除(2026-10-21 拍板):注册只经邀请码——`/v1/invites/redeem` 的 username/password 必填,缺 → 400;`auth.RedeemInvite` 前置拦截空主体;API §1.1/§5-11、DESIGN §8 同步
 - [ ] 前端契约余项:G-4 群名、G-5 SVC_LIST 入口与 WebDAV 挂载文档、G-6 对端已读、G-8 设备 current 标记
 - [ ] 二期实现:编辑/撤回帧(作者+管理员授权、作者 120 秒窗口、墓碑原地更新)按 G-14 拍板实现
 

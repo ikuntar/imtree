@@ -120,6 +120,25 @@ def main():
               "before=%s after=%s" % (before, st2))
         st, lo2 = rest(tb, "POST", "/v1/logout")
         check("登出幂等(另一账号各自成功)", st == 200, "%s" % (st,))
+
+        # 注册只经邀请码(G-16 拍板):纯核销必须被拒,带凭据建号可用。
+        st, inv = rest(tadmin, "POST", "/v1/admin/invites", {"note": "e2e-reg"})
+        code = inv.get("code", "") if st == 200 else ""
+        check("管理员发邀请码", st == 200 and code, "%s" % (st,))
+        st, e = rest("", "POST", "/v1/invites/redeem", {"invite_code": code})
+        check("纯核销(无 username/password)→ 400", st == 400, "%s %s" % (st, e))
+        st, rg = rest("", "POST", "/v1/invites/redeem",
+                      {"invite_code": code, "username": "e2e-newbie", "password": "pw-123456"})
+        check("带凭据核销建号 → 200 + user_id",
+              st == 200 and rg.get("status") == "redeemed" and rg.get("user_id"), "%s %s" % (st, rg))
+        tn = login("e2e-newbie", "pw-123456", "e2e-newbie-dev")
+        st, me2 = rest(tn, "GET", "/v1/me")
+        check("新注册账号可登录且 /v1/me 正确",
+              tn and st == 200 and me2.get("name") == "e2e-newbie" and me2.get("role") == "member",
+              "%s %s" % (st, me2))
+        st, e = rest("", "POST", "/v1/invites/redeem",
+                     {"invite_code": code, "username": "e2e-dup", "password": "pw-123456"})
+        check("同一邀请码二次核销 → 400(防双花)", st == 400, "%s" % (st,))
     finally:
         for p in J.PROCS:
             try:

@@ -51,6 +51,12 @@ func (s *Service) CreateInvite(ctx context.Context, issuer, note string) (code, 
 
 // RedeemInvite 核销(单事务防并发双花,Q10):affected=0 即失败。
 func (s *Service) RedeemInvite(ctx context.Context, code, redeemedBy string) (string, error) {
+	// 核销记录必须有主体(G-16,2026-10-21):invites.redeemed_by REFERENCES
+	// users(id),空串在 foreign_keys=ON 下必然被拒。这里前置拦截,避免未来调用方
+	// 又把「只核销不建号」这条死路接回来。
+	if redeemedBy == "" {
+		return "", newErr(ErrCodeInternal, "核销邀请缺主体(先建号再核销)")
+	}
 	hash := HashCode(code)
 	var id string
 	err := s.store.InTx(ctx, func(tx *sql.Tx) error {

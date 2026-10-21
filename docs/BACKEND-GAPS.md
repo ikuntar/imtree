@@ -242,10 +242,11 @@ Web 前端只做"发口令 / 授权 / 一键打开本地映射",`/proxy/*` 保�
 - 存量库迁移:启动时补建索引;若已有重名,**拒绝启动并点名**(不静默跳过),管理员改名后重启即可。
 - 落档:db/schema.sql、internal/store 迁移、docs/API.md §1.6 与 §5 偏差 2、docs/ERRORS.md。
 
-## 待定:G-16 纯核销邀请的 FK 隐患(等用户判定)
-- 现状:`POST /v1/invites/redeem` 允许只带 `invite_code`(不带 username/password)的"纯核销"模式;此时 `invites.redeemed_by` 写空串,而该列是 `REFERENCES users(id)`,在生产库(`foreign_keys=ON`)会失败 → 400。handler 单测用 stub 凭证面,所以看着是 200。
-- 语义上"纯核销"没有归属主体:邀请码的用途是建号,不建号就没有"谁用了这张码"。
-- 两个选项:①**去掉纯核销**(username/password 必填,缺 → 400),语义最干净,顺带消掉这条偏差;②`invites.redeemed_by` 允许 NULL,保留模式但核销记录没有主体。**后端倾向 ①**。
+## 决定 7:G-16 移除纯核销,注册只经邀请码(2026-10-21 拍板)
+- `POST /v1/invites/redeem` 的 `username`/`password` 改为**必填**;缺任一 → 400 `ERR_BAD_REQUEST`。
+- 原「只核销不建号」模式删除(核销记录必须有主体,`invites.redeemed_by` FK 下写空串必然失败);`auth.RedeemInvite` 加前置拦截,空主体直接报错,防未来接回死路。
+- **账号来源不变**:注册只走邀请码(码 + 用户名 + 口令);管理员直建号是管理手段不是注册入口;bootstrap 仍只用于首管理员。
+- 落档:docs/API.md §1.1 与 §5 偏差 11、internal/adminapi/account.go、internal/auth/invite.go、DESIGN §8。
 
 ## 执行顺序与验收(本批)
 1. 文档:API.md 补 §1.7-§1.11 与 CORS 配置节;ERRORS.md 同步;PROTOCOL.md 补 G-10/G-11/G-13 三处口径

@@ -432,9 +432,9 @@ func TestRedeemInvite(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("缺 invite_code 应 400,得到 %d", rec.Code)
 	}
-	// 正例:仅 invite_code(不建号)→ 200。
+	// 负例:只给 invite_code(不建号)→ 400(注册必须凭码建号,G-16 2026-10-21)。
 	rec = doReq(h, http.MethodPost, "/v1/invites/redeem", `{"invite_code":"abcdefghjk"}`, "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("仅核销应 200,得到 %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("纯核销应 400(已移除该模式),得到 %d: %s", rec.Code, rec.Body.String())
 	}
 }
