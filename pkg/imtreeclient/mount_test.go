@@ -1,5 +1,5 @@
 // mount_test.go:Windows 挂载体验纯函数单测(.reg 文本 / URL 拼接 / 盘符 / UNC)。
-package clid
+package imtreeclient
 
 import (
 	"bytes"

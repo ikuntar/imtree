@@ -14,7 +14,7 @@ import (
 	"strings"
 	"syscall"
 
-	"imtree/internal/clid"
+	"imtree/pkg/imtreeclient"
 )
 
 func main() {
@@ -57,7 +57,7 @@ func runMount(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return clid.RunMount(clid.MountOptions{
+	return imtreeclient.RunMount(imtreeclient.MountOptions{
 		ServiceID: *svc,
 		Gateway:   *gateway,
 		LocalAddr: *local,
@@ -79,7 +79,7 @@ func runTrustCA(args []string) error {
 	if path == "" {
 		return errors.New("缺必填:ca/IMTREE_CA(根 CA PEM 路径)")
 	}
-	return clid.RunTrustCA(clid.TrustOptions{CAPath: path, PrintOnly: *printOnly}, os.Stdout)
+	return imtreeclient.RunTrustCA(imtreeclient.TrustOptions{CAPath: path, PrintOnly: *printOnly}, os.Stdout)
 }
 
 // envOr 环境变量兜底:flag 留空取 IMTREE_*,再留空取 def。
@@ -97,7 +97,8 @@ func run() error {
 	cloudAddr := flag.String("cloud", "", "云端帧地址 host:port(或 IMTREE_CLOUD_ADDR)")
 	caPath := flag.String("ca", "", "根 CA PEM 路径(或 IMTREE_CA)")
 	l1 := flag.String("l1", "", "一次性 L1 码(或 IMTREE_L1)")
-	deviceID := flag.String("device", "", "稳定设备号(或 IMTREE_DEVICE_ID,默认 clid)")
+	deviceID := flag.String("device", "", "稳定设备号(或 IMTREE_DEVICE_ID;留空则从 --state 恢复,再空则生成 eng-<hex16>)")
+	statePath := flag.String("state", "", "引擎状态文件(或 IMTREE_STATE;给定时持久化设备号/私钥/refresh,留空=仅内存)")
 	cliMap := flag.String("map", "", "端口映射,逗号分隔,如 node:webdav=18080,node:ssh=2222(或 IMTREE_CLI_MAP)")
 	listOnly := flag.Bool("list", false, "只列服务表,不起映射")
 	flag.Parse()
@@ -107,9 +108,10 @@ func run() error {
 		return fmt.Errorf("解析映射失败: %w", err)
 	}
 
-	c := &clid.Client{
+	c := &imtreeclient.Client{
 		CloudAddr: envOr(*cloudAddr, "IMTREE_CLOUD_ADDR", ""),
 		CAPath:    envOr(*caPath, "IMTREE_CA", ""),
+		Store:     stateStore(envOr(*statePath, "IMTREE_STATE", "")),
 		L1Code:    envOr(*l1, "IMTREE_L1", ""),
 		DeviceID:  envOr(*deviceID, "IMTREE_DEVICE_ID", ""),
 		Mappings:  mappings,
@@ -142,6 +144,14 @@ func run() error {
 		return nil
 	}
 	return err
+}
+
+// stateStore 状态持久面:路径非空给 FileStore,否则 nil(仅内存,重启丢 refresh)。
+func stateStore(path string) imtreeclient.StateStore {
+	if path == "" {
+		return nil
+	}
+	return imtreeclient.FileStore{Path: path}
 }
 
 // parseMap "node:webdav=18080,node:ssh=2222" → map。

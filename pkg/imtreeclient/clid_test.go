@@ -1,5 +1,5 @@
 // clid_test.go:小客户端假云端测试(L1 登录/口映射回显/关流收敛)。
-package clid
+package imtreeclient
 
 import (
 	"bytes"

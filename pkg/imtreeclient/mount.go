@@ -9,7 +9,7 @@
 // 端点选源(Q1 调研约束):WebClient 已弃用故内置映射为主;WebDAV 重定向器
 // 不会携带 Bearer 凭证,所以网关 /proxy/<svc>/ 只在没有本地/局域网通路时作为
 // 保底候选(需服务端另有基本认证),默认优先回环映射口。
-package clid
+package imtreeclient
 
 import (
 	"context"

@@ -1,5 +1,5 @@
 // trust_test.go:trust-ca 指纹与指引(不留系统状态:一律走 --print 路径)。
-package clid
+package imtreeclient
 
 import (
 	"bytes"

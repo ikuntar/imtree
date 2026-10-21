@@ -37,7 +37,7 @@
 |---|---|
 | internal/auth | 账号/口令(argon2id)/邀请/L1 核销/L2 JWT(EdDSA)/设备绑定(DPoP 式)/agent token/吊销族 |
 | internal/pki | 自产 CA 与叶证书签发、令牌密钥环(双钥重叠轮换) |
-| internal/clid | 小客户端库:L1 登录、直传短路探测(失败回落 ERR_DIRECT_FAILED)、WebDAV 挂载/.reg、trust-ca |
+| pkg/imtreeclient | 引擎公共包(前端桌面壳/Android/Linux 复用):L1 登录、直传短路探测(失败回落 ERR_DIRECT_FAILED)、WebDAV 挂载/.reg、trust-ca;状态持久化 StateStore、稳定 device_id(2026-10-21 由 internal/clid 迁出) |
 | internal/audit | 审计哈希链(tamper-evident):Append/Query/Verify/Rotate(180 天热+归档) |
 
 ## 横切与运维

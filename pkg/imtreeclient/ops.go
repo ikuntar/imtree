@@ -4,7 +4,7 @@
 // sinks 表登记下行落点;读者循环按 f.RID 精确投递,多路互不串流。网关内部另有
 // provider 腿重映射,客户端无需感知。尚未升级的网关(DATA 头 RID 不带流标签)
 // 回退:恰一条活跃流时按它投递,多条活跃无法判定则丢弃。
-package clid
+package imtreeclient
 
 import (
 	"context"
@@ -161,6 +161,11 @@ func (c *Client) auth(s *sess) error {
 		return fmt.Errorf("clid: AUTH_OK 载荷非法: %w", err)
 	}
 	if ok.RefreshToken != "" {
+		// refresh 轮换「先落盘、后使用」(硬性):Save 未成功返回就终止本次会话,
+		// 否则崩溃窗口里旧 refresh 被重用 → 服务端判重放 → 全端吊销。
+		if err := c.persistRefresh(ok.RefreshToken); err != nil {
+			return err
+		}
 		c.refresh = ok.RefreshToken // 保续期凭证(§3.1)
 	}
 	if ok.UserID != "" {

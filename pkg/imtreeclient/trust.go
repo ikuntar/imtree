@@ -6,7 +6,7 @@
 //
 // TOFU:首次连接前人工核对打印出的 SHA-256 指纹(管理员经带外渠道公布),
 // 指纹不符即中止——装错根等于把 TLS 信任交给陌生人。
-package clid
+package imtreeclient
 
 import (
 	"crypto/sha256"

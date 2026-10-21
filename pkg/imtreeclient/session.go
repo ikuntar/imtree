@@ -1,6 +1,6 @@
 // session.go:单次云端会话生命周期(TLS 拨号→握手→AUTH→SVC_LIST→映射监听)。
 // 与 clid.go 同包拆分:一条会话 = sessionOnce 一次调用。
-package clid
+package imtreeclient
 
 import (
 	"context"
@@ -9,12 +9,15 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"strings"
+	"time"
 
 	"imtree/internal/pki"
 )
@@ -24,9 +27,9 @@ import (
 // ②服务端叶 EKU 必含 ServerAuth 且不含 ClientAuth——纵深:即便偷到节点客户端叶
 // 也无法冒充消息面服务端。
 func (c *Client) tlsDial(ctx context.Context) (net.Conn, error) {
-	caPEM, err := os.ReadFile(c.CAPath)
+	caPEM, err := c.loadCAPEM()
 	if err != nil {
-		return nil, fmt.Errorf("读取根 CA 失败: %w", err)
+		return nil, err
 	}
 	cfg, err := c.tlsConfig(caPEM)
 	if err != nil {
@@ -34,6 +37,19 @@ func (c *Client) tlsDial(ctx context.Context) (net.Conn, error) {
 	}
 	d := &tls.Dialer{NetDialer: &net.Dialer{Timeout: dialTimeout}, Config: cfg}
 	return d.DialContext(ctx, "tcp", c.CloudAddr)
+}
+
+// loadCAPEM 取根 CA PEM 字节:CAPEM 内嵌字节优先(移动/嵌入宿主无文件系统约定),
+// 否则按 CAPath 读文件。两种来源此后走同一套解析与 pin 校验。
+func (c *Client) loadCAPEM() ([]byte, error) {
+	if len(c.CAPEM) > 0 {
+		return c.CAPEM, nil
+	}
+	b, err := os.ReadFile(c.CAPath)
+	if err != nil {
+		return nil, fmt.Errorf("读取根 CA 失败: %w", err)
+	}
+	return b, nil
 }
 
 // tlsConfig 组装客户端 TLS:根 pin + 服务端叶 EKU 断言(审计 C2-F8)。
@@ -171,19 +187,76 @@ func (c *Client) sessionOnce(ctx context.Context) error {
 	return c.serveMappings(ctx, s, pend)
 }
 
-// deviceID 稳定设备号,未配置给默认值。
+// deviceID 稳定设备号:三级回退,保证跨进程重启恒定且多机不撞号。
+//
+//  1. 显式配置 c.DeviceID 优先(运维指定;同时保留旧部署的迁移能力);
+//  2. Store 里已落盘的设备号(重启后不变);
+//  3. 生成 "eng-" + 16 位小写十六进制(8 字节 crypto/rand);Store 非空时立即落盘,
+//     Save 失败只记日志、仍返回生成值——设备号落盘失败不能阻断启动(仅内存会话)。
+//
+// 旧默认值 "clid" 已废弃:多台机器共用同一默认号会在服务端互相顶号。
 func (c *Client) deviceID() string {
 	if c.DeviceID != "" {
 		return c.DeviceID
 	}
-	return "clid"
+	st := c.loadState()
+	if st != nil && st.DeviceID != "" {
+		return st.DeviceID
+	}
+	id := c.newDeviceID()
+	if c.Store != nil {
+		next := c.snapshot(id, c.refresh)
+		if st != nil {
+			next = mergeState(*st, next) // 保留磁盘已有私钥/refresh,只补设备号
+		}
+		if err := c.Store.Save(next); err != nil {
+			c.logger().Warn("clid: 设备号落盘失败,本次仅内存使用", "device_id", id, "err", err)
+		}
+	}
+	return id
 }
 
-// ensureKeys 惰性生成本会话设备 Ed25519 密钥对(跨重连复用,保 kid 稳定,
-// 防换 kid 被服务端判 ERR_DEVICE_MISMATCH,§3.2/TV-12)。
+// newDeviceID 生成 "eng-" + 16 位小写十六进制(8 字节 crypto/rand)。
+// 熵源不可用时退化时间派生(仅记日志):设备号生成绝不能阻断启动。
+func (c *Client) newDeviceID() string {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		c.logger().Error("clid: 设备号熵源失败,退化为时间派生", "err", err)
+		binary.BigEndian.PutUint64(buf, uint64(time.Now().UnixNano()))
+	}
+	return "eng-" + hex.EncodeToString(buf)
+}
+
+// ensureKeys 确保本会话设备密钥与续期凭证就绪(跨重启稳定,保 kid 不变,
+// 防换 kid 被服务端判 ERR_DEVICE_MISMATCH,§3.2/TV-12):
+//
+//  1. Store 非空 → 先恢复 refresh(重连直接走 access_token,不必再要新 L1),
+//     有可用私钥则恢复私钥并由它推导公钥(磁盘公钥只做一致性断言,不符以私钥为准);
+//  2. 无状态/私钥解析失败 → 生成新密钥,Store 非空时落盘初始状态(含设备号);
+//  3. Store 为空 → 保持纯内存行为(每次进程生成新密钥)。
 func (c *Client) ensureKeys() error {
 	if c.priv != nil {
 		return nil
+	}
+	st := c.loadState()
+	if st != nil {
+		if st.Refresh != "" {
+			c.refresh = st.Refresh // 重启即恢复续期凭证:不再需要新 L1
+		}
+		if st.PrivKeyB64 != "" {
+			priv, err := decodePrivKey(st.PrivKeyB64)
+			if err == nil {
+				c.priv = priv
+				pub := base64.RawURLEncoding.EncodeToString(priv.Public().(ed25519.PublicKey))
+				if st.PubKeyB64 != "" && st.PubKeyB64 != pub {
+					c.logger().Warn("clid: 持久化公钥与私钥不符,以私钥推导为准",
+						"stored", st.PubKeyB64, "derived", pub)
+				}
+				c.pubB64 = pub // pubkey = base64url 无填充裸 32B(与 auth.KidFingerprint 口径一致)
+				return nil
+			}
+			c.logger().Warn("clid: 持久化设备私钥不可用,将重新生成", "err", err)
+		}
 	}
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -192,5 +265,22 @@ func (c *Client) ensureKeys() error {
 	c.priv = priv
 	// pubkey = base64url 无填充裸 32B(与 auth.KidFingerprint 口径一致)
 	c.pubB64 = base64.RawURLEncoding.EncodeToString(pub)
+	if c.Store != nil {
+		// 首次落盘一次写全:设备号 + 私钥 + 已知 refresh(设备号不单独落一次盘)。
+		id := c.DeviceID
+		if id == "" && st != nil {
+			id = st.DeviceID
+		}
+		if id == "" {
+			id = c.newDeviceID()
+		}
+		next := State{DeviceID: id, PrivKeyB64: c.privB64(), PubKeyB64: c.pubB64, Refresh: c.refresh}
+		if st != nil {
+			next = mergeState(*st, next)
+		}
+		if err := c.Store.Save(next); err != nil {
+			c.logger().Warn("clid: 初始密钥落盘失败,本次仅内存使用", "err", err)
+		}
+	}
 	return nil
 }

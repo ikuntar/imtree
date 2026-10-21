@@ -8,7 +8,7 @@
 // 流标签 r(= STREAM_OPEN 帧头 RID),该流双向 DATA 帧头 RID 恒为 r,读者循环
 // 按 RID 精确投递到对应本地连接;sinks 表以 r 登记,流结束只注销自己,多路并行
 // 互不串流(全局单流闸已移除)。
-package clid
+package imtreeclient
 
 import (
 	"context"
@@ -39,15 +39,21 @@ var errListDone = errors.New("clid: --list 模式,服务表已列出")
 type Client struct {
 	CloudAddr string // 云端地址 host:port
 	CAPath    string // 根 CA PEM 路径(客户端 pin 根 CA,DESIGN 加密裁决)
+	// CAPEM 根 CA PEM 字节:非空时优先于 CAPath(移动/嵌入宿主没有文件系统约定时
+	// 直接下发字节;RootSPKIPin 校验对两种来源一视同仁)。
+	CAPEM []byte
 	// RootSPKIPin 可选:根 CA 的 SPKI SHA-256 十六进制 pin(§3.3)。非空时,加载
 	// 的根证书与实连链根都必须命中该指纹——除「只信自家 CA 文件」外的第二道 pin
 	// (审计 C2-F8)。留空=仅按 CAPath 文件信任根(向后兼容)。
 	RootSPKIPin string
-	L1Code      string            // 管理员签发的一次性 L1 码(首用;换 refresh 后可续)
-	DeviceID    string            // 稳定设备号(留空默认 "clid")
-	Mappings    map[string]string // service_id(形如 "node:webdav")→ 本地端口
-	ListOnly    bool              // true=只打印服务表,不起映射(--list)
-	Logger      *slog.Logger      // nil = slog.Default()
+	// Store 引擎状态持久面(nil=仅内存,进程重启会丢 refresh 与设备私钥)。
+	// 设备号/私钥/refresh 的跨重启稳定性都靠它;宿主可用 FileStore 或系统凭据库实现。
+	Store    StateStore
+	L1Code   string            // 管理员签发的一次性 L1 码(首用;换 refresh 后可续)
+	DeviceID string            // 稳定设备号(显式配置优先;留空=从 Store 恢复,再空则生成 eng-<hex16>)
+	Mappings map[string]string // service_id(形如 "node:webdav")→ 本地端口
+	ListOnly bool              // true=只打印服务表,不起映射(--list)
+	Logger   *slog.Logger      // nil = slog.Default()
 
 	refresh  string // L1 换取后保留 refresh_token,断线重连再认证用(§3.1)
 	pubB64   string // Ed25519 裸公钥 base64url(kid 首用绑定,跨会话恒定)
