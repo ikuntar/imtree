@@ -9,10 +9,13 @@
 - [x] 文档批:API.md §1.13-§1.18(/v1/convs|me|users|logout + CORS 节)与 §0.6 索引、§0.7 时间单位表;ERRORS.md ERR_SCOPE_DENIED 新场景;PROTOCOL.md G-10 edit 例外/G-11 心跳 15/G-13 未读口径——2026-10-21
 - [x] 验收脚本(可复跑):`scripts/e2e/contract_controlplane.py`(23 项:两 member 账号建 p2p 幂等/建群/用户目录/L1 自助与越权 403/登出失效/邀请码注册与纯核销 400/邀请防双花)、`scripts/e2e/restart_engine.py`(9 项:引擎重启免新 L1、device_id 与私钥稳定、refresh 轮换落盘)、`scripts/e2e/smoke-cors-ws.sh`(CORS 预检/实际请求头、WS Origin 403/101)——2026-10-21 全绿
 - [ ] 引擎库化第二步(接口稳定后):module 路径改可解析 Gitea 地址 + 打 v0.x tag + GOPRIVATE,全仓 import/CI/release.sh 同步
-- [ ] 引擎接口化续(E-4~E-8):结构化事件、gomobile bind spike、CAPEM []byte、daemon+本地 socket
+- [x] G-5 服务清单入口(2026-10-21):`GET /v1/services` —— 四来源合并(owner > grant > conv_share > share_acl)、`node_online`/`direct_hint`/`lan`/`via`、无来源不输出;API §1.20;main.go 已注入注册表活表
+- [ ] 服务注册落库(SVC_REG → services 表):当前注册只在内存表,导致 `conv_share` 与 `registered_by` 属主兜底暂时无数据
+- [x] E-4 引擎事件化(2026-10-21):`Event` + `Client.OnEvent`(state/services/mapping/direct/error),`OnEvent==nil` 退回原打印;回调 recover 包裹、同步执行
+- [ ] E-6/E-7 引擎余项:gomobile bind spike(Android)、daemon + 本地 socket 控制接口(纯命令行场景)
 - [x] 前端契约确认项:G-14 编辑/撤回权限(撤回=作者或管理员,作者窗口 120 秒,管理员不限;编辑仅作者)、G-17 用户名唯一(UNIQUE + 重名 409 + 存量库重名拒绝启动)——2026-10-21 落档(PROTOCOL §4.3 / PARAMS / API §1.6 与 §5 / ERRORS);G-14 实现属二期
 - [x] G-16 纯核销移除(2026-10-21 拍板):注册只经邀请码——`/v1/invites/redeem` 的 username/password 必填,缺 → 400;`auth.RedeemInvite` 前置拦截空主体;API §1.1/§5-11、DESIGN §8 同步
-- [ ] 前端契约余项:G-4 群名、G-5 SVC_LIST 入口与 WebDAV 挂载文档、G-6 对端已读、G-8 设备 current 标记
+- [x] 前端契约余项:G-4 群名(`conversations.name` + `POST /v1/convs/{id}/name`,owner/群 admin 可改,审计 conv_rename)、G-6 对端已读(`members_read`)、G-8 设备 `current` 标记——2026-10-21;API §1.13/§1.19/§1.2 同步,契约 e2e 扩到 27 项
 - [ ] 二期实现:编辑/撤回帧(作者+管理员授权、作者 120 秒窗口、墓碑原地更新)按 G-14 拍板实现
 
 ## P0 设计完善(当前)

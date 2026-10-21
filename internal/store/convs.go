@@ -24,7 +24,9 @@ type UserBrief struct {
 type ConvSummary struct {
 	ConvID      string
 	Type        string
+	Name        string // 群名(G-4);空=未命名
 	Members     []string
+	MembersRead map[string]int64 // 对端已读水位(G-6):user_id → last_read_seq
 	MaxSeq      int64
 	LastReadSeq int64
 	UpdatedTs   int64 // 毫秒
@@ -55,7 +57,7 @@ func (d *DB) ListConvs(ctx context.Context, userID string, limit, offset int) ([
 	}
 	defer func() { _ = conn.Close() }()
 	const q = `
-SELECT c.id, c.type, c.seq, m.last_read_seq,
+SELECT c.id, c.type, COALESCE(c.name,''), c.seq, m.last_read_seq,
        COALESCE((SELECT MAX(ms.created_at) FROM messages ms
                   WHERE ms.conv_id=c.id AND ms.kind<>'revoke'), c.created_at) AS updated_s
   FROM conversations c
@@ -74,7 +76,7 @@ SELECT c.id, c.type, c.seq, m.last_read_seq,
 	for rows.Next() {
 		var c ConvSummary
 		var updSec int64
-		if err := rows.Scan(&c.ConvID, &c.Type, &c.MaxSeq, &c.LastReadSeq, &updSec); err != nil {
+		if err := rows.Scan(&c.ConvID, &c.Type, &c.Name, &c.MaxSeq, &c.LastReadSeq, &updSec); err != nil {
 			rows.Close()
 			return nil, false, fmt.Errorf("store: 读会话行: %w", err)
 		}
@@ -102,43 +104,75 @@ SELECT c.id, c.type, c.seq, m.last_read_seq,
 	}
 	for i := range out {
 		out[i].UpdatedTs = meta[i] * 1000
-		out[i].Members = members[out[i].ConvID]
-		if out[i].Members == nil {
-			out[i].Members = []string{}
+		ms := members[out[i].ConvID]
+		ids := make([]string, 0, len(ms))
+		reads := make(map[string]int64, len(ms))
+		for _, m := range ms {
+			ids = append(ids, m.UserID)
+			reads[m.UserID] = m.LastReadSeq
 		}
+		out[i].Members = ids
+		out[i].MembersRead = reads
 	}
 	return out, hasMore, nil
 }
 
-// membersByConv 批量取成员(按展示序),返回 conv_id → []user_id。
-func membersByConv(ctx context.Context, qr rowQueryer, convIDs []string) (map[string][]string, error) {
+// convMember 成员展示序 + 已读水位(G-6)。
+type convMember struct {
+	UserID      string
+	LastReadSeq int64
+}
+
+// membersByConv 批量取成员(按展示序)与各自已读水位,返回 conv_id → 成员列表。
+func membersByConv(ctx context.Context, qr rowQueryer, convIDs []string) (map[string][]convMember, error) {
 	if len(convIDs) == 0 {
-		return map[string][]string{}, nil
+		return map[string][]convMember{}, nil
 	}
 	ph := strings.TrimSuffix(strings.Repeat("?,", len(convIDs)), ",")
 	args := make([]any, len(convIDs))
 	for i, id := range convIDs {
 		args[i] = id
 	}
-	q := `SELECT conv_id, user_id FROM conversation_members WHERE conv_id IN (` + ph + `)
+	q := `SELECT conv_id, user_id, last_read_seq FROM conversation_members WHERE conv_id IN (` + ph + `)
 	      ORDER BY conv_id ASC, ` + memberOrderExpr
 	rows, err := qr.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: 列会话成员: %w", err)
 	}
 	defer rows.Close()
-	m := make(map[string][]string, len(convIDs))
+	m := make(map[string][]convMember, len(convIDs))
 	for rows.Next() {
-		var convID, uid string
-		if err := rows.Scan(&convID, &uid); err != nil {
+		var convID string
+		var mem convMember
+		if err := rows.Scan(&convID, &mem.UserID, &mem.LastReadSeq); err != nil {
 			return nil, fmt.Errorf("store: 读会话成员: %w", err)
 		}
-		m[convID] = append(m[convID], uid)
+		m[convID] = append(m[convID], mem)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: 遍历会话成员: %w", err)
 	}
 	return m, nil
+}
+
+// SetConvName 改群名(G-4);授权由调用方判(owner/conv-admin)。不存在 → sql.ErrNoRows。
+func (d *DB) SetConvName(ctx context.Context, convID, name string) error {
+	var n int64
+	err := d.InTx(ctx, func(tx *sql.Tx) error {
+		res, e := tx.ExecContext(ctx, `UPDATE conversations SET name=? WHERE id=?`, name, convID)
+		if e != nil {
+			return e
+		}
+		n, e = res.RowsAffected()
+		return e
+	})
+	if err != nil {
+		return fmt.Errorf("store: 改群名: %w", err)
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // CreateP2PConv 建 p2p 会话;若两人已有 2 人 p2p 会话则复用(幂等)。

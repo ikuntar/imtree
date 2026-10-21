@@ -81,6 +81,8 @@
 | GET | `/v1/grants` | L2 | [P§3.5] |
 | DELETE | `/v1/grants/{id}` | L2(须签发者) | [P§3.5] |
 | GET | `/v1/convs` | L2 | [EXT] |
+| POST | `/v1/convs/{id}/name` | L2(群 owner/群 admin) | [EXT] |
+| GET | `/v1/services` | L2 | [EXT] |
 | POST | `/v1/convs` | L2 | [EXT] |
 | GET | `/v1/me` | L2 | [EXT] |
 | GET | `/v1/users` | L2 | [EXT] |
@@ -153,10 +155,10 @@
 响应 `200`:
 
 ```json
-{ "devices": [ { "id": "dev-1", "last_seen": 1760000000, "ua": "imtree-cli/1" } ] }
+{ "devices": [ { "id": "dev-1", "last_seen": 1760000000, "ua": "imtree-cli/1", "current": true } ] }
 ```
 
-空列表为 `[]`(不是 `null`)。`last_seen` 为 unix 秒,未知为 0;`ua` 未知为空串。
+空列表为 `[]`(不是 `null`)。`last_seen` 为 unix 秒,未知为 0;`ua` 未知为空串。`current` 标记本次请求所用凭证的设备(G-8),前端据此禁用「吊销自己」。
 
 错误:401;405(`ERR_BAD_REQUEST`);429。
 
@@ -412,7 +414,8 @@ Query:
 ```json
 {
   "convs": [
-    { "conv_id": "c-…", "type": "grp", "members": ["u1", "u2"],
+    { "conv_id": "c-…", "type": "grp", "name": "研发群",
+      "members": ["u1", "u2"], "members_read": { "u1": 105, "u2": 98 },
       "max_seq": 105, "last_read_seq": 98, "updated_ts": 1760000000123 }
   ],
   "has_more": false
@@ -427,7 +430,8 @@ Query:
 - 排序:`updated_ts` DESC;同值按 `conv_id` ASC。
 - `members` 顺序:角色 owner > admin > member,同角色内按 `user_id` 升序。
 - **未读 = `max_seq − last_read_seq`,由客户端本地计算**(不另设未读接口;墓碑不计入 `max_seq`)。
-- 群名/头像为二期,v1 **不返回** `name` 字段。
+- `name` = 群名(G-4);空串 = 未命名。**p2p 会话恒为空串**,仅 grp 有意义。
+- `members_read` = 各成员已读水位(G-6):`user_id → last_read_seq`(与 `members` 同集合);用于「对端已读」显示。头像仍为二期。
 - 新会话发现:重连或打开列表时重拉;**服务端不推会话事件**。
 
 错误:400(参数非法);401;429。
@@ -511,6 +515,55 @@ Query:
 - 凭证仍只走 `Authorization` 头,不启用 Cookie,故不需要 `Access-Control-Allow-Credentials`。
 
 **边界:纯网页用户没有服务转发能力。** `/proxy/*` 保持 `Authorization: Bearer` 头鉴权,供脚本与原生客户端使用;Web 前端只承载"发口令 / 授权 / 一键打开本地映射"三类动作,不代为转发流量。CORS 放行不等于给网页开代理通道。
+
+### 1.19 POST `/v1/convs/{id}/name` — 改群名 [EXT]
+
+鉴权:任意登录用户,但**仅该群 `owner` 或群 `admin`(conversation_members.role)可通过**;普通成员 403 `ERR_SCOPE_DENIED`,非成员 404 `ERR_NOT_FOUND`(不泄露会话是否存在)。
+
+请求:
+
+```json
+{ "name": "研发群" }
+```
+
+- `name` 必填,去首尾空白后长度 **1~64 字符**(按 rune 计);空/超长 → 400。
+- 仅 `grp` 会话可命名;p2p 会话 → 400。
+- 副作用:审计 `conv_rename`(actor=操作者,target=conv_id)。
+
+响应 `200`:`{ "conv_id": "c-…", "name": "研发群" }`
+
+错误:400(名空/超长/p2p);401;403(群内非管理角色);404(非成员或会话不存在);429。
+
+### 1.20 GET `/v1/services` — 我能用的服务清单 [EXT]
+
+鉴权:任意登录用户(`Auth` + Bearer L2 access;GET only)。**只返回我有权使用的服务**,无来源的服务不出现(不泄露他人服务是否存在)。
+
+响应 `200`:
+
+```json
+{
+  "services": [
+    { "service_id": "node1:webdav", "node_id": "node1", "node_online": true,
+      "name": "webdav", "proto": "tcp", "direct_hint": "lan",
+      "lan": "192.168.1.5:8080", "source": "owner", "via": "" }
+  ]
+}
+```
+
+字段与语义:
+
+- `node_online` = 节点隧道是否在线(活表会话位优先,DB `nodes.tunnel_status` 兜底)。
+- `direct_hint` = `lan` 当且仅当该服务有可用的局域网候选地址;否则 `relay`,且 `lan` 为空串。**LAN 地址只来自注册表活表**(`services` 表无 per-service LAN 列),没拿到就报 relay,不编造。
+- `source` / `via`(四选一,优先级 owner > grant > conv_share > share_acl):
+  - `owner`:我是该服务属主(注册表 Owner;节点离线时用 DB `registered_by` 兜底),`via` 空串。
+  - `grant`:存在生效中的 `svc:connect` 授权(`principal=user:我` 或 `conv:<我会话>`,`revoked=0` 且未过期),`via`=grant id。
+  - `conv_share`:该服务 `bind_conv` 是我是成员的会话,`via`=conv_id。
+  - `share_acl`:共享目录按会话 ACL(或 `file:read`/`dav:mount` 授权)对我开放且能对应到该服务,`via`=share id。
+- 同一 `service_id` 只出一行;排序 `node_online` 优先,再 `node_id` ASC、`service_id` ASC;空结果 `[]`。
+- 与 `/v1/shares` 的分工:`/v1/shares` 是**共享目录**(挂载发现),本端点是**可连接服务**(含转发类服务);WebDAV 挂载点 URL 见 docs/WINDOWS-MOUNT.md。
+- 已知边界:`services` 表当前**没有生产写入路径**(服务注册仍在内存注册表),因此 `conv_share` 与 `registered_by` 兜底只在服务行落库后才生效;node 在线/LAN/属主以活表为准。
+
+错误:401;405(非 GET);429;500。
 
 ---
 

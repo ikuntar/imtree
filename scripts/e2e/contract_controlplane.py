@@ -91,10 +91,32 @@ def main():
               st == 200 and c.get("type") == "p2p" and set(c.get("members", [])) == {"u-alice", "u-bob"}
               and c.get("max_seq") == 0 and c.get("last_read_seq") == 0 and c.get("updated_ts", 0) > 0,
               "%s %s" % (st, c))
-        check("会话摘要不含 name 字段(群名二期)", "name" not in c, "%s" % (list(c.keys()),))
+        check("会话摘要含 name(未命名为空串)与 members_read",
+              "name" in c and c["name"] == "" and set(c.get("members_read", {})) == {"u-alice", "u-bob"},
+              "%s" % (c,))
 
         st, gp = rest(ta, "POST", "/v1/convs", {"type": "grp", "members": ["u-bob", "u-admin"]})
         check("POST /v1/convs grp 建群(created=true)", st == 200 and gp.get("created") is True, "%s %s" % (st, gp))
+        # G-4 群名:owner 可改、普通成员不可改、对端可见。
+        st, rn = rest(ta, "POST", "/v1/convs/" + gp["conv_id"] + "/name", {"name": "研发群"})
+        check("群名 owner 改名 → 200", st == 200 and rn.get("name") == "研发群", "%s %s" % (st, rn))
+        st, e = rest(tb, "POST", "/v1/convs/" + gp["conv_id"] + "/name", {"name": "抢名"})
+        check("普通成员改名 → 403", st == 403, "%s %s" % (st, e))
+        st, lv3 = rest(tb, "GET", "/v1/convs")
+        nm = [x.get("name") for x in lv3.get("convs", []) if x["conv_id"] == gp["conv_id"]]
+        check("对端列表看到新群名", st == 200 and nm == ["研发群"], "%s" % (nm,))
+
+        # G-5 服务清单:无服务注册时也必须是 200 + 空数组(不能 500/漏装配)
+        st, sl = rest(ta, "GET", "/v1/services")
+        check("GET /v1/services → 200 且 services 为数组",
+              st == 200 and isinstance(sl.get("services"), list), "%s %s" % (st, str(sl)[:80]))
+
+        # G-8 设备 current 标记
+        st, dv = rest(ta, "GET", "/v1/devices")
+        cur = [d for d in dv.get("devices", []) if d.get("current")] if st == 200 else []
+        check("设备列表恰一台 current 且为本机", st == 200 and len(cur) == 1
+              and cur[0].get("id") == "e2e-alice", "%s %s" % (st, dv))
+
         st, lv2 = rest(tadmin, "GET", "/v1/convs")
         check("被拉入的 admin 也能在列表看到群",
               st == 200 and any(x["conv_id"] == gp.get("conv_id") for x in lv2.get("convs", [])), "%s" % (st,))

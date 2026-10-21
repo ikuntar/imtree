@@ -46,7 +46,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// ② 用户自助面:自己的 L2 token 即可,不要求 admin 角色。
 	if rest == "devices" || strings.HasPrefix(rest, "devices/") || rest == "password" ||
 		rest == "grants" || strings.HasPrefix(rest, "grants/") || rest == "shares" ||
-		rest == "convs" || rest == "me" || rest == "users" || rest == "logout" || rest == "auth/l1" {
+		rest == "convs" || strings.HasPrefix(rest, "convs/") ||
+		rest == "me" || rest == "users" || rest == "logout" || rest == "auth/l1" ||
+		rest == "services" {
 		uid, deviceID, e := h.requireUser(r)
 		if e != nil {
 			writeErr(w, e)
@@ -58,7 +60,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch {
 		case rest == "devices":
-			h.listDevices(w, r, uid)
+			h.listDevices(w, r, uid, deviceID)
 		case strings.HasPrefix(rest, "devices/"):
 			id := strings.TrimPrefix(rest, "devices/")
 			if !validID(id) || strings.Contains(id, "/") {
@@ -70,6 +72,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.handleGrants(w, r, uid, strings.TrimPrefix(rest, "grants"))
 		case rest == "shares":
 			h.listShares(w, r, uid)
+		case strings.HasPrefix(rest, "convs/"):
+			// POST /v1/convs/{id}/name(G-4:群名)
+			path := strings.TrimPrefix(rest, "convs/")
+			id, action, ok := strings.Cut(path, "/")
+			if !ok || action != "name" || !validID(id) {
+				writeJSON(w, http.StatusNotFound,
+					errEnvelope{Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})
+				return
+			}
+			h.renameConv(w, r, uid, id)
 		case rest == "convs":
 			// 同一资源两种方法:GET=列举,POST=自建;其它方法一律 405。
 			switch r.Method {
@@ -90,6 +102,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case rest == "auth/l1":
 			// 任意登录用户可自助签发;非 admin 只能给自己(见 handleL1Self)。
 			h.handleL1Self(w, r, uid, deviceID)
+		case rest == "services":
+			// G-5:我当前可用的服务清单(属主/授权/会话分享/共享 ACL)。
+			h.listServices(w, r, uid)
 		default: // rest == "password"
 			h.changePassword(w, r, uid, deviceID)
 		}

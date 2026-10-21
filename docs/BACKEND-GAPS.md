@@ -248,6 +248,18 @@ Web 前端只做"发口令 / 授权 / 一键打开本地映射",`/proxy/*` 保�
 - **账号来源不变**:注册只走邀请码(码 + 用户名 + 口令);管理员直建号是管理手段不是注册入口;bootstrap 仍只用于首管理员。
 - 落档:docs/API.md §1.1 与 §5 偏差 11、internal/adminapi/account.go、internal/auth/invite.go、DESIGN §8。
 
+## 决定 8:G-4 群名 / G-6 对端已读 / G-8 当前设备(2026-10-21 拍板)
+- **G-4 群名**:`conversations.name` 新增列(存量库自动补);`GET /v1/convs` 返回 `name`(空串=未命名,p2p 恒空);改名入口 `POST /v1/convs/{id}/name`,**群 owner 或群 admin** 可改,普通成员 403、非成员 404、p2p 400;名长 1~64 字符;审计 `conv_rename`。头像仍为二期。
+- **G-6 对端已读**:`GET /v1/convs` 增加 `members_read: {user_id: last_read_seq}`,与 `members` 同集合。
+- **G-8 当前设备**:`GET /v1/devices` 每项增加 `current: true|false`,由本次请求所用凭证的 device_id 判定。
+- 落档:docs/API.md §1.13/§1.19/§1.2、db/schema.sql、internal/store 迁移、e2e 脚本(27 项)。
+
+## 决定 9:G-5 服务清单入口 / E-4 引擎事件化(2026-10-21 拍板)
+- **G-5**:新增 `GET /v1/services`。返回**我有权使用**的服务,四来源优先级 owner > grant > conv_share > share_acl,附 `node_online` 与 `direct_hint`(仅活表有 LAN 候选时才报 lan)。无来源的服务不输出(不泄露)。`/v1/shares` 仍负责共享目录(挂载发现),WebDAV 挂载点见 WINDOWS-MOUNT.md。
+- **G-5 已知边界**:`services` 表无生产写入路径(注册表在内存),故 `conv_share` 与 `registered_by` 兜底要等服务注册落库后才生效;已记 TASKS。
+- **E-4**:引擎改为结构化事件 —— `Event{Kind, State, ServiceID, LocalAddr, ServiceIDs, Reason, TS}` + `Client.OnEvent` 回调;`OnEvent==nil` 时退回原人读打印(CLI/测试零改动)。事件点:state(connecting/online/offline/auth_failed)、services(整表)、mapping(监听就绪给真实端口)、direct(命中/降级含原因)、error。回调同步执行且 recover 包裹,宿主必须快速返回。
+- 落档:docs/API.md §1.20、pkg/imtreeclient/events.go、internal/adminapi/services_list.go。
+
 ## 执行顺序与验收(本批)
 1. 文档:API.md 补 §1.7-§1.11 与 CORS 配置节;ERRORS.md 同步;PROTOCOL.md 补 G-10/G-11/G-13 三处口径
 2. 代码批 A:控制面(决定 1 + 决定 2 + logout)

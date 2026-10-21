@@ -364,8 +364,9 @@ func run() error {
 			return ent.Owner, true
 		}),
 		adminapi.WithGrants(db),
-		adminapi.WithAudit(auditor), // Q9:管理面操作落审计 + GET /v1/admin/audit 查询面
-		adminapi.WithLimiter(lim),   // 补线:/v1/* 端点防刷(KindHTTP,按操作者)
+		adminapi.WithServiceRegistry(svcReg), // G-5:/v1/services 的在线态/LAN 提示/属主真相源(活表)
+		adminapi.WithAudit(auditor),          // Q9:管理面操作落审计 + GET /v1/admin/audit 查询面
+		adminapi.WithLimiter(lim),            // 补线:/v1/* 端点防刷(KindHTTP,按操作者)
 	))
 
 	// 超时策略(审计 L-4):此前只有 ReadHeaderTimeout,慢速 body/坏客户端可长期

@@ -65,6 +65,7 @@ type Handler struct {
 	shares  SharesStore        // 共享目录数据面(nil=回退 h.users 断言;见 options.go)
 	convs   ConvStore          // 控制面会话/用户数据面(nil=回退 h.users 断言;见 controlplane.go)
 	logouts LogoutService      // 单设备登出面(nil=回退 h.cred 断言;见 controlplane.go)
+	svcList ServiceListFunc    // 服务注册表活表快照(nil=只有 DB 数据源;见 services_list.go)
 }
 
 // NewHandler 装配;cred 为 *auth.Service(或其方法子集实现),users 为 *store.DB;

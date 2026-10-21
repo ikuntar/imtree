@@ -31,6 +31,7 @@ const (
 	// L1 签发不再复用 admin_op —— 非 admin 也能自助签发,按 admin_op 记会让审计
 	// 读者把用户动作误判为管理员动作。
 	ActionConvCreate   = "conv_create"
+	ActionConvRename   = "conv_rename"
 	ActionLogout       = "logout"
 	ActionL1Issue      = "l1_issue"
 	ActionNodeRegister = "node_register"

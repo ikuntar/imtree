@@ -93,6 +93,12 @@ func Open(ctx context.Context, cfg *config.Config) (*DB, error) {
 		_ = r.Close()
 		return nil, err
 	}
+	// conversations.name 列(G-4,2026-10-21 拍板):群名。新库 schema 已带,存量库补列。
+	if err := migrateConvName(w); err != nil {
+		_ = w.Close()
+		_ = r.Close()
+		return nil, err
+	}
 
 	d := &DB{writer: w, reader: r,
 		tasks: make(chan *task, 256),
@@ -251,6 +257,24 @@ func migrateFilesChunkSize(w *sql.DB) error {
 	if _, err := w.Exec(
 		`ALTER TABLE files ADD COLUMN chunk_size INTEGER NOT NULL DEFAULT 0 CHECK (chunk_size >= 0)`); err != nil {
 		return fmt.Errorf("store: 迁移 files.chunk_size: %w", err)
+	}
+	return nil
+}
+
+// migrateConvName 给 conversations 表补 name 列(G-4,2026-10-21 拍板:群名)。
+//
+// 语义:NULL/空 = 未命名(p2p 会话永远为空,name 只对 grp 有意义)。新库 schema.sql
+// 已带该列,存量库靠这里补;tableHasColumn 保证幂等。
+func migrateConvName(w *sql.DB) error {
+	has, err := tableHasColumn(w, "conversations", "name")
+	if err != nil {
+		return fmt.Errorf("store: 查 conversations 列(name): %w", err)
+	}
+	if has {
+		return nil
+	}
+	if _, err := w.Exec(`ALTER TABLE conversations ADD COLUMN name TEXT`); err != nil {
+		return fmt.Errorf("store: 迁移 conversations.name: %w", err)
 	}
 	return nil
 }

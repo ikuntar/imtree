@@ -13,6 +13,9 @@ type DeviceInfo struct {
 	ID       string `json:"id"`
 	LastSeen int64  `json:"last_seen"`
 	UA       string `json:"ua"`
+	// Current 由 HTTP 层按「本次请求所用 access token 的 device_id」标注(G-8),
+	// 不在数据层判定——同一设备可能存在多个历史会话。
+	Current bool `json:"current"`
 }
 
 // ListDevices 列当前用户全部设备(id/last_seen/ua;§3.4 设备面板)。

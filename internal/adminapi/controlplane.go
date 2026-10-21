@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"imtree/internal/audit"
 	"imtree/internal/config"
@@ -32,6 +33,7 @@ type ConvStore interface {
 	UserBriefs(ctx context.Context, ids []string) ([]store.UserBrief, error)
 	SearchUsers(ctx context.Context, q string, limit int) ([]store.UserBrief, error)
 	CreateConv(ctx context.Context, convID, convType, createdBy string, memberIDs []string, now int64) error
+	SetConvName(ctx context.Context, convID, name string) error
 }
 
 // LogoutService 单设备登出面(生产=*auth.Service.Logout)。
@@ -96,12 +98,14 @@ func dedupeStrings(in []string) []string {
 
 // convJSON 会话摘要的线格式(与 store.ConvSummary 解耦,字段名前缀短)。
 type convJSON struct {
-	ConvID      string   `json:"conv_id"`
-	Type        string   `json:"type"`
-	Members     []string `json:"members"`
-	MaxSeq      int64    `json:"max_seq"`
-	LastReadSeq int64    `json:"last_read_seq"`
-	UpdatedTs   int64    `json:"updated_ts"`
+	ConvID      string           `json:"conv_id"`
+	Type        string           `json:"type"`
+	Name        string           `json:"name"` // G-4:群名,空串=未命名
+	Members     []string         `json:"members"`
+	MembersRead map[string]int64 `json:"members_read"` // G-6:对端已读水位
+	MaxSeq      int64            `json:"max_seq"`
+	LastReadSeq int64            `json:"last_read_seq"`
+	UpdatedTs   int64            `json:"updated_ts"`
 }
 
 // listConvs GET /v1/convs:只列我是成员的会话。limit 默认 100 夹 1..500,
@@ -147,8 +151,12 @@ func (h *Handler) listConvs(w http.ResponseWriter, r *http.Request, uid string) 
 		if m == nil {
 			m = []string{}
 		}
+		reads := c.MembersRead
+		if reads == nil {
+			reads = map[string]int64{}
+		}
 		out = append(out, convJSON{
-			ConvID: c.ConvID, Type: c.Type, Members: m,
+			ConvID: c.ConvID, Type: c.Type, Name: c.Name, Members: m, MembersRead: reads,
 			MaxSeq: c.MaxSeq, LastReadSeq: c.LastReadSeq, UpdatedTs: c.UpdatedTs,
 		})
 	}
@@ -258,6 +266,61 @@ func (h *Handler) createConvSelf(w http.ResponseWriter, r *http.Request, uid str
 		h.auditOp(uid, audit.ActionConvCreate, convID, true)
 		writeJSON(w, http.StatusOK, map[string]any{"conv_id": convID, "type": "grp", "created": true})
 	}
+}
+
+// renameConv POST /v1/convs/{id}/name:改群名(G-4)。群 owner 与群 admin 可改,
+// 普通成员 403;非成员一律 404(不泄露会话是否存在)。p2p 会话不可命名。
+func (h *Handler) renameConv(w http.ResponseWriter, r *http.Request, uid, convID string) {
+	if !checkPOST(w, r) {
+		return
+	}
+	cs, e := h.convStore()
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if e := decode(r, &req); e != nil {
+		writeErr(w, e)
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if n := utf8.RuneCountInString(name); n == 0 || n > 64 {
+		writeErr(w, newErr(CodeBadRequest, "群名长度需在 1~64 字符"))
+		return
+	}
+	var role, convType string
+	err := h.users.QueryRow(r.Context(),
+		`SELECT m.role, c.type FROM conversation_members m JOIN conversations c ON c.id=m.conv_id
+		  WHERE m.conv_id=? AND m.user_id=?`, convID, uid).Scan(&role, &convType)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, newErr(ErrNotFound, "会话不存在"))
+		return
+	}
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "查会话成员: %v", err))
+		return
+	}
+	if convType != "grp" {
+		writeErr(w, newErr(CodeBadRequest, "p2p 会话不支持命名"))
+		return
+	}
+	if role != "owner" && role != "admin" {
+		writeErr(w, newErr(ErrScopeDenied, "仅群主或群管理员可改群名"))
+		return
+	}
+	if err := cs.SetConvName(r.Context(), convID, name); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, newErr(ErrNotFound, "会话不存在"))
+			return
+		}
+		writeErr(w, newErr(ErrInternal, "改群名失败"))
+		return
+	}
+	h.auditOp(uid, audit.ActionConvRename, convID, true)
+	writeJSON(w, http.StatusOK, map[string]any{"conv_id": convID, "name": name})
 }
 
 // me GET /v1/me:返回当前 token 主体的 id/name/role 与设备 id。

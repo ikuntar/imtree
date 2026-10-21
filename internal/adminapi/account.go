@@ -18,7 +18,7 @@ import (
 )
 
 // listDevices GET /v1/devices → 当前用户设备面板(§3.4)。
-func (h *Handler) listDevices(w http.ResponseWriter, r *http.Request, uid string) {
+func (h *Handler) listDevices(w http.ResponseWriter, r *http.Request, uid, currentDevice string) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed,
 			errEnvelope{Error: newErr(CodeBadRequest, "method must be GET, got %s", r.Method)})
@@ -31,6 +31,10 @@ func (h *Handler) listDevices(w http.ResponseWriter, r *http.Request, uid string
 	}
 	if devs == nil {
 		devs = []auth.DeviceInfo{} // 空列表序列化为 [] 而非 null
+	}
+	// G-8:标注本次请求所用凭证的设备,前端据此禁用「吊销自己」。
+	for i := range devs {
+		devs[i].Current = devs[i].ID == currentDevice
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"devices": devs})
 }
