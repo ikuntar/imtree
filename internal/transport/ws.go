@@ -30,6 +30,9 @@ type WSServer struct {
 	// csl 并发连接上限(MaxConns/PerIPConns;nil=不限)。
 	csl *connLimiter
 
+	// origins 浏览器 Origin 白名单(空=拒绝带 Origin 的升级);装配期 SetOrigins 注入。
+	origins []string
+
 	mu     sync.Mutex
 	conns  map[*websocket.Conn]struct{}
 	wg     sync.WaitGroup
@@ -43,14 +46,48 @@ func (w *WSServer) SetLimiter(l *ratelimit.Limiter) { w.limiter = l }
 // 仅启动装配期调用(值来自 config.MaxConns/PerIPConns)。
 func (w *WSServer) SetConnLimits(max, perIP int) { w.csl = newConnLimiter(max, perIP) }
 
-// NewWSServer 建 WS 绑定;P1 开发态 CheckOrigin 全放(浏览器调试友好),
-// TODO(P2):按部署形态收紧 Origin 白名单,防跨站 WS 劫持。
-func NewWSServer(apiSrv *api.Server) *WSServer {
-	return &WSServer{
-		apiSrv:   apiSrv,
-		upgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
-		conns:    map[*websocket.Conn]struct{}{},
+// SetOrigins 注入浏览器 Origin 白名单(值来自 config.AllowedOrigins)。
+// 仅启动装配期调用(与 SetLimiter 同风格);nil/空 = 不信任任何带 Origin 的
+// 升级(见 originAllowed),单个元素 "*" = 全放。
+func (w *WSServer) SetOrigins(allowed []string) { w.origins = allowed }
+
+// originAllowed 是当前升级的 Origin 判定(Upgrader.CheckOrigin):
+//  1. Origin 为空 → 放行:非浏览器客户端(clid/节点/脚本)不带该头,
+//     且 HTTP 客户端本来就不受同源策略保护,拒绝只会打断全部非浏览器接入;
+//  2. 白名单为空 → 拒绝:安全默认,未配置即不信任浏览器跨站升级;
+//  3. 白名单含 "*" → 放行;
+//  4. 否则要求逐字精确相等(Origin 是浏览器规范序列化,不做宽松匹配)。
+func (w *WSServer) originAllowed(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
 	}
+	if len(w.origins) == 0 {
+		return false
+	}
+	for _, a := range w.origins {
+		if a == "*" {
+			return true
+		}
+	}
+	for _, a := range w.origins {
+		if a == origin {
+			return true
+		}
+	}
+	return false
+}
+
+// NewWSServer 建 WS 绑定。CheckOrigin 不再恒 true(旧 P1 开发态全放已收敛):
+// 默认拒绝带 Origin 的浏览器升级,配置 allowed_origins 后按白名单放行;
+// 无 Origin 的非浏览器客户端照旧放行。
+func NewWSServer(apiSrv *api.Server) *WSServer {
+	w := &WSServer{
+		apiSrv: apiSrv,
+		conns:  map[*websocket.Conn]struct{}{},
+	}
+	w.upgrader = websocket.Upgrader{CheckOrigin: w.originAllowed}
+	return w
 }
 
 // Handler /ws 的 http.HandlerFunc:升级 → 注册 → 会话循环(占住 handler

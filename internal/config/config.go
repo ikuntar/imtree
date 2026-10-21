@@ -38,20 +38,26 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 
 // Config 全量配置树;Load() 给出与 PARAMS.md 一致的默认值。
 type Config struct {
-	ListenAddr string   `json:"listen_addr"`  // 监听绑定(Q7 拍板:默认 127.0.0.1:8443 仅回环,部署显式配置对外)
-	MaxConns   int      `json:"max_conns"`    // 并发连接上限(0=不限;新增 config 字段,需同步 PARAMS.md)
-	PerIPConns int      `json:"per_ip_conns"` // 每远端 IP 连接上限(0=不限;需同步 PARAMS.md)
-	DataDir    string   `json:"data_dir"`     // 数据根目录:imtree.db、blobs/、pki/、thumbs/ 均在其下
-	SchemaDir  string   `json:"schema_dir"`   // DDL 目录(db/schema.sql+schema_fts5.sql)
-	Disk       Disk     `json:"disk"`         // PARAMS Q14 水位
-	Files      Files    `json:"files"`        // PARAMS Q4/Q13/DESIGN §4
-	Tokens     Tokens   `json:"tokens"`       // PARAMS「凭证与 PKI 节」/PROTOCOL §3
-	Messages   Messages `json:"messages"`     // PARAMS Q12
-	PKI        PKI      `json:"pki"`          // PARAMS「凭证与 PKI 节」
-	DB         DB       `json:"db"`           // PARAMS Q8
-	BWLimit    BWLimit  `json:"bw_limit"`     // PARAMS Q15 三层字节限速(节点档出口)
-	Backup     Backup   `json:"backup"`       // PARAMS 运维节:定时冷备周期/保留份数
-	Shutdown   Duration `json:"shutdown_timeout"`
+	ListenAddr string `json:"listen_addr"`  // 监听绑定(Q7 拍板:默认 127.0.0.1:8443 仅回环,部署显式配置对外)
+	MaxConns   int    `json:"max_conns"`    // 并发连接上限(0=不限;新增 config 字段,需同步 PARAMS.md)
+	PerIPConns int    `json:"per_ip_conns"` // 每远端 IP 连接上限(0=不限;需同步 PARAMS.md)
+
+	// AllowedOrigins 浏览器跨域白名单(HTTP CORS 响应头 + WS 升级 Origin 校验)。
+	// 空=不发任何 CORS 头,且 /ws 拒绝带 Origin 的浏览器升级(非浏览器客户端
+	// 无 Origin 头,不受影响);支持单个元素 "*" 表示全放;桌面壳 WebView 的
+	// Origin 形如 http://wails.localhost 或 wails://wails,需显式列入。
+	AllowedOrigins []string `json:"allowed_origins"`
+	DataDir        string   `json:"data_dir"`   // 数据根目录:imtree.db、blobs/、pki/、thumbs/ 均在其下
+	SchemaDir      string   `json:"schema_dir"` // DDL 目录(db/schema.sql+schema_fts5.sql)
+	Disk           Disk     `json:"disk"`       // PARAMS Q14 水位
+	Files          Files    `json:"files"`      // PARAMS Q4/Q13/DESIGN §4
+	Tokens         Tokens   `json:"tokens"`     // PARAMS「凭证与 PKI 节」/PROTOCOL §3
+	Messages       Messages `json:"messages"`   // PARAMS Q12
+	PKI            PKI      `json:"pki"`        // PARAMS「凭证与 PKI 节」
+	DB             DB       `json:"db"`         // PARAMS Q8
+	BWLimit        BWLimit  `json:"bw_limit"`   // PARAMS Q15 三层字节限速(节点档出口)
+	Backup         Backup   `json:"backup"`     // PARAMS 运维节:定时冷备周期/保留份数
+	Shutdown       Duration `json:"shutdown_timeout"`
 }
 
 // Disk —— PARAMS Q14 水位阈值:75 提示 / 85(或<4G)预测告警 /

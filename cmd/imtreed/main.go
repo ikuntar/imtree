@@ -32,6 +32,7 @@ import (
 	"imtree/internal/bwlimit"
 	"imtree/internal/config"
 	"imtree/internal/files"
+	"imtree/internal/httpx"
 	"imtree/internal/pki"
 	"imtree/internal/ratelimit"
 	"imtree/internal/services"
@@ -350,6 +351,7 @@ func run() error {
 	wsSrv := transport.NewWSServer(apiSrv)     // WS 帧通道(/ws,PROTOCOL §2.1)
 	wsSrv.SetLimiter(lim)
 	wsSrv.SetConnLimits(cfg.MaxConns, cfg.PerIPConns) // 并发连接上限(config 拍板)
+	wsSrv.SetOrigins(cfg.AllowedOrigins)              // 浏览器 Origin 白名单(空=拒带 Origin 的升级)
 	mux.Handle("/ws", wsSrv.Handler())
 	// 管理/口令 REST(L1/建号/邀请/账号自助/grants,§8/§3.5)。
 	// grants 资源属主查询=服务注册表 Entry.Owner;授权持久面=store.DB。
@@ -374,9 +376,10 @@ func run() error {
 	// keep-alive 空转。若后续要「长流不受限」,应在 /proxy/ 与下载 handler 内用
 	// http.NewResponseController 按连接延长 deadline,而不是把全局 WriteTimeout
 	// 设为 0(那等于放弃半开写保护)。
+	// CORS 必须在 pathGuard 外层:OPTIONS 预检不带业务凭证,不能被路径闸拦。
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           pathGuard(mux),
+		Handler:           httpx.CORS(cfg.AllowedOrigins, pathGuard(mux)),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       120 * time.Second,
 		WriteTimeout:      300 * time.Second,

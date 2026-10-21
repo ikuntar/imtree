@@ -82,6 +82,19 @@ func runTrustCA(args []string) error {
 	return imtreeclient.RunTrustCA(imtreeclient.TrustOptions{CAPath: path, PrintOnly: *printOnly}, os.Stdout)
 }
 
+// storeHasRefresh 判断状态文件里是否已有可续期的 refresh(有则本次无需 L1)。
+// 读失败按「无」处理:宁可要求重贴 L1,也不带着坏状态去撞服务端。
+func storeHasRefresh(st imtreeclient.StateStore) bool {
+	if st == nil {
+		return false
+	}
+	s, err := st.Load()
+	if err != nil || s == nil {
+		return false
+	}
+	return s.Refresh != ""
+}
+
 // envOr 环境变量兜底:flag 留空取 IMTREE_*,再留空取 def。
 func envOr(flagVal, envKey, def string) string {
 	if flagVal != "" {
@@ -121,8 +134,8 @@ func run() error {
 	if c.CloudAddr == "" || c.CAPath == "" {
 		return errors.New("缺必填:cloud/IMTREE_CLOUD_ADDR 与 ca/IMTREE_CA")
 	}
-	if c.L1Code == "" {
-		return errors.New("缺必填:l1/IMTREE_L1(管理员经 /v1/auth/l1 签发)")
+	if c.L1Code == "" && !storeHasRefresh(c.Store) {
+		return errors.New("缺必填:l1/IMTREE_L1(首次登录用;已有 --state 里的 refresh 可省略)")
 	}
 	if !*listOnly && len(mappings) == 0 {
 		return errors.New("缺映射:map/IMTREE_CLI_MAP(或用 --list 只列服务)")
