@@ -187,6 +187,9 @@ func (h *Handler) insertUser(ctx context.Context, name, password, role string) (
 		return e
 	})
 	if err != nil {
+		if isUniqueViolation(err) {
+			return "", newErr(ErrConflict, "用户名 %q 已存在", name)
+		}
 		return "", newErr(ErrInternal, "建号落库: %v", err)
 	}
 	return id, nil

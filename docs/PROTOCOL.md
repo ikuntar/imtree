@@ -205,6 +205,7 @@ offset  size  field     说明
 - 发送失败(网络断开/无 MSG_ACK):客户端 outbox 原样重发同一 client_msg_id——这是唯一合法重试路径。
 
 ### 4.3 编辑与撤回(单真相系统,原地更新)
+- **授权与时限(2026-10-21 拍板,G-14)**:撤回 = **作者本人**或**管理员**;作者撤回窗口 **120 秒**(以服务端收到撤回帧的时刻为准,超窗拒绝);管理员撤他人消息**不受时间窗限制**(治理动作,需落审计)。**编辑仅作者本人**,管理员不可编辑他人消息(只可撤回)。
 - **编辑 = 原地 update** 同行 + head.edited_at/edit_count 递增(kind=edit 帧携带 conv_id+seq+新 body/head;不改 client_msg_id、不产生新 seq)。不用 Matrix 追加式。
 - **撤回 = 原地 kind=revoke + 清空 body/attachments + 墓碑行**;**保留 seq,禁止物理删行**——否则补拉空洞检测/游标全崩(Q12 裁决)。撤回触发帧:v1 冻结为 `MSG(kind=revoke, client_msg_id=新 UUID, head.reply=原 seq)`,服务端据此把原行改写为墓碑并回 MSG_ACK;墓碑本身**不占新 seq**(改写原行),故撤回不产生序号消耗。
 - 墓碑在 PULL 结果中以 `{"kind":"revoke","seq":N,"tombstone":true}` 出现——客户端游标正常推进过它,不计为空洞;本地全文索引剔除墓碑(PARAMS Q16)。

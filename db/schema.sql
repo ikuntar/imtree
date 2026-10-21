@@ -60,6 +60,9 @@ CREATE TABLE users (
   quota_bytes  INTEGER,                        -- 云盘配额(字节);NULL=用全局默认(Q14)
   created_at   INTEGER NOT NULL                -- unixepoch 秒
 );
+-- 用户名唯一(2026-10-21 拍板,G-17):登录按 name 查用户,重名即歧义登录。
+-- 存量库由 store.migrateUsersNameUnique 补建(遇重名会拒绝启动并点名,先改名再启)。
+CREATE UNIQUE INDEX ux_users_name ON users(name);
 
 -- ----------------------------------------------------------------------------
 -- devices —— 骨架 DESIGN §7(id,user_id,token_hash,last_seen,ua)。

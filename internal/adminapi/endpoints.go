@@ -199,6 +199,11 @@ func (h *Handler) createUser(w http.ResponseWriter, r *http.Request, uid string)
 		return err
 	})
 	if err != nil {
+		// 用户名唯一(G-17):重名是调用方可纠正的冲突,不是服务端故障。
+		if isUniqueViolation(err) {
+			writeErr(w, newErr(ErrConflict, "用户名 %q 已存在", req.Name))
+			return
+		}
 		writeErr(w, newErr(ErrInternal, "建号落库: %v", err))
 		return
 	}

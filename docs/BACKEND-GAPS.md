@@ -231,6 +231,22 @@ Web 前端只做"发口令 / 授权 / 一键打开本地映射",`/proxy/*` 保�
 - 公共 API 面只导出验收清单需要的符号(`New/Login/Start/Stop/Services/Map/Unmap/Status` + 事件),其余不导出。
 - Android/Gomobile(E-6)另设 spike;若 bind 不通,桌面端仍走库,Android 提前走 E-7(daemon + 本地 socket)。
 
+## 决定 5:G-14 撤回/编辑权限与时限(2026-10-21 拍板)
+- **撤回**:作者本人或管理员。作者撤回窗口 **120 秒**(服务端收到撤回帧的时刻起算,超窗拒绝);管理员撤他人消息**不受时间窗限制**(治理动作,落审计)。
+- **编辑**:仅作者本人;管理员不可编辑他人消息(只可撤回)。
+- 机制沿用 PROTOCOL §4.3 已冻结的原地 update + 墓碑行(不新增帧、不改 seq 语义)。实现属二期,本批只落文档。
+- 落档:docs/PROTOCOL.md §4.3、docs/PARAMS.md「消息 schema」、DESIGN §8。
+
+## 决定 6:G-17 用户名不可重名(2026-10-21 拍板)
+- `users.name` 加 **UNIQUE 索引**(`ux_users_name`),建号与邀请核销建号重名一律 **409 `ERR_CONFLICT`**。
+- 存量库迁移:启动时补建索引;若已有重名,**拒绝启动并点名**(不静默跳过),管理员改名后重启即可。
+- 落档:db/schema.sql、internal/store 迁移、docs/API.md §1.6 与 §5 偏差 2、docs/ERRORS.md。
+
+## 待定:G-16 纯核销邀请的 FK 隐患(等用户判定)
+- 现状:`POST /v1/invites/redeem` 允许只带 `invite_code`(不带 username/password)的"纯核销"模式;此时 `invites.redeemed_by` 写空串,而该列是 `REFERENCES users(id)`,在生产库(`foreign_keys=ON`)会失败 → 400。handler 单测用 stub 凭证面,所以看着是 200。
+- 语义上"纯核销"没有归属主体:邀请码的用途是建号,不建号就没有"谁用了这张码"。
+- 两个选项:①**去掉纯核销**(username/password 必填,缺 → 400),语义最干净,顺带消掉这条偏差;②`invites.redeemed_by` 允许 NULL,保留模式但核销记录没有主体。**后端倾向 ①**。
+
 ## 执行顺序与验收(本批)
 1. 文档:API.md 补 §1.7-§1.11 与 CORS 配置节;ERRORS.md 同步;PROTOCOL.md 补 G-10/G-11/G-13 三处口径
 2. 代码批 A:控制面(决定 1 + 决定 2 + logout)

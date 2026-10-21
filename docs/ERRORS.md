@@ -85,7 +85,7 @@ imtree 有两条独立的错误通道,各有一套 retryable 判定:
 | `ERR_RATE_LIMITED` | 429 | **true** | `KindHTTP` 240/分钟;或邀请每周配额超限(auth 层映射) | 按 message 中的 ms 退避;邀请配额需等下周/换管理员 |
 | `ERR_BAD_REQUEST` | 400 / 405 / 404 | false | 参数非法、JSON 非法、方法不符(405)、未知路由(404) | 修请求;不要按状态码猜码 |
 | `ERR_NOT_FOUND` | 404 | false | 设备不存在/非本人;邀请不存在 | 刷新列表;不重试 |
-| `ERR_CONFLICT` | 409 | false | `conv_id`/成员唯一键冲突 | 换 `conv_id` 或去重成员 |
+| `ERR_CONFLICT` | 409 | false | `conv_id`/成员唯一键冲突;**用户名已存在**(建号与邀请核销建号) | 换 `conv_id`/去重成员/换用户名 |
 | `ERR_INTERNAL` | 500 | false | 落库/哈希/装配失败 | 展示通用错误;人工排查,**不自动重试** |
 
 ## 4. HTTP 层:`/files/*`(云盘)

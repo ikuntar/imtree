@@ -7,6 +7,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -81,6 +82,13 @@ func Open(ctx context.Context, cfg *config.Config) (*DB, error) {
 	// files.chunk_size 列迁移(审计 H-2):同样对新库/存量库都执行——新库 schema.sql
 	// 已带该列(此处为幂等空操作),存量库靠它补列,否则自定义片长上传永久越界。
 	if err := migrateFilesChunkSize(w); err != nil {
+		_ = w.Close()
+		_ = r.Close()
+		return nil, err
+	}
+	// users.name 唯一索引(G-17,2026-10-21 拍板):新库在 schema.sql 建,存量库
+	// 由此补建;存在重名账号时拒绝启动(登录按 name 查会有歧义,不能静默放过)。
+	if err := migrateUsersNameUnique(w); err != nil {
 		_ = w.Close()
 		_ = r.Close()
 		return nil, err
@@ -243,6 +251,35 @@ func migrateFilesChunkSize(w *sql.DB) error {
 	if _, err := w.Exec(
 		`ALTER TABLE files ADD COLUMN chunk_size INTEGER NOT NULL DEFAULT 0 CHECK (chunk_size >= 0)`); err != nil {
 		return fmt.Errorf("store: 迁移 files.chunk_size: %w", err)
+	}
+	return nil
+}
+
+// migrateUsersNameUnique 给 users.name 建唯一索引(G-17,2026-10-21 拍板)。
+//
+// 背景:登录按 name 查用户(SELECT ... WHERE name=?),无 UNIQUE 时管理员可建出
+// 两个同名账号,登录落到哪一行取决于扫描顺序 —— 歧义登录。用户已拍板「不可重名」。
+//
+// 语义:新库由 schema.sql 直接建;存量库在此补建。若存量库已有重名,建索引会
+// 失败:此时**不静默跳过**,列出前 5 个重名直接拒绝启动(管理员改名后重启即可)。
+// 静默降级会让约束看起来存在、实际不生效,比启动失败更难查。
+func migrateUsersNameUnique(w *sql.DB) error {
+	var (
+		name  string
+		count int
+	)
+	err := w.QueryRow(`SELECT name, COUNT(*) c FROM users GROUP BY name HAVING c > 1 LIMIT 1`).
+		Scan(&name, &count)
+	if err == nil {
+		return fmt.Errorf(
+			"store: users.name 存在重名(例:%q ×%d),无法建唯一索引;请先改名再启动"+
+				"(UPDATE users SET name='<新名>' WHERE id='<id>')", name, count)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("store: 查 users.name 重名: %w", err)
+	}
+	if _, err := w.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS ux_users_name ON users(name)`); err != nil {
+		return fmt.Errorf("store: 建 users.name 唯一索引: %w", err)
 	}
 	return nil
 }
