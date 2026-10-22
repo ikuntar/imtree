@@ -8,7 +8,8 @@
 - [x] 代码批 C 引擎库化第一步:`internal/clid` → `pkg/imtreeclient`;StateStore(Load/Save,**refresh 轮换先 Save 再使用**);稳定 device_id(`eng-<hex>`,不再默认 "clid");`cmd/imtree-cli` 改为只依赖公共包——2026-10-21(CLI 无 L1 + 有 state 时不再强求 L1)
 - [x] 文档批:API.md §1.13-§1.18(/v1/convs|me|users|logout + CORS 节)与 §0.6 索引、§0.7 时间单位表;ERRORS.md ERR_SCOPE_DENIED 新场景;PROTOCOL.md G-10 edit 例外/G-11 心跳 15/G-13 未读口径——2026-10-21
 - [x] 验收脚本(可复跑):`scripts/e2e/contract_controlplane.py`(23 项:两 member 账号建 p2p 幂等/建群/用户目录/L1 自助与越权 403/登出失效/邀请码注册与纯核销 400/邀请防双花)、`scripts/e2e/restart_engine.py`(9 项:引擎重启免新 L1、device_id 与私钥稳定、refresh 轮换落盘)、`scripts/e2e/smoke-cors-ws.sh`(CORS 预检/实际请求头、WS Origin 403/101)——2026-10-21 全绿
-- [ ] 引擎库化第二步(接口稳定后):module 路径改可解析 Gitea 地址 + 打 v0.x tag + GOPRIVATE,全仓 import/CI/release.sh 同步
+- [x] 引擎分发形态定档(2026-10-22):**自用不发布**——前端与本仓同机/同网,用 go.work+replace 引用,tag 已打到 v0.1.2 可锁版本。module 改名(可解析 Gitea 地址 + GOPRIVATE)降为「需要外地 go get 时再做」,当前不做
+- [x] Android 集成形态定档(2026-10-22):**走守护模式,不做 gomobile AAR**——`GOOS=android GOARCH=arm64 CGO_ENABLED=0` 构建 imtree-cli 已验证通过(纯 Go,7.8MB);Android 侧由前端用前台服务跑引擎 + 走 E-7 的本地 JSON 控制面。gomobile 降为「将来要进程内嵌时再验」
 - [x] G-5 服务清单入口(2026-10-21):`GET /v1/services` —— 四来源合并(owner > grant > conv_share > share_acl)、`node_online`/`direct_hint`/`lan`/`via`、无来源不输出;API §1.20;main.go 已注入注册表活表
 - [x] 服务注册落库(2026-10-21):SVC_REG → `services` 表(全量覆盖 + 软摘除 + 复活,`local_addr` 取 node.lan→node.addr);v1 无 `bind_conv` 故 `conv_share` 仍不可达,待协议 v2
 - [x] E-7 守护模式(2026-10-21):`imtree-cli daemon` + unix socket JSON 行协议(status/services/map/unmap/stop),socket 0600、TCP 仅回环;RUNBOOK 已写;真链验收 12 项(`scripts/e2e/daemon_smoke.py`);Windows 命名管道留后续
