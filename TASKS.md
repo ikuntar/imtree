@@ -21,6 +21,7 @@
 - [x] G-16 纯核销移除(2026-10-21 拍板):注册只经邀请码——`/v1/invites/redeem` 的 username/password 必填,缺 → 400;`auth.RedeemInvite` 前置拦截空主体;API §1.1/§5-11、DESIGN §8 同步
 - [x] 前端契约余项:G-4 群名(`conversations.name` + `POST /v1/convs/{id}/name`,owner/群 admin 可改,审计 conv_rename)、G-6 对端已读(`members_read`)、G-8 设备 `current` 标记——2026-10-21;API §1.13/§1.19/§1.2 同步,契约 e2e 扩到 27 项
 - [x] G-14 撤回授权落地(2026-10-22):修**安全缺口**——此前撤回不做任何授权判定(任何成员可撤他人消息)。现作者本人 120s 内(可配 `tokens.retract_window`)/管理员不限时,其余 403;目标不存在 404;编辑仍仅作者
+- [ ] schema 评审:`services.bind_conv` 是 `ON DELETE CASCADE` —— 删会话会**连带删服务行**(而非只清绑定),需评估改 SET NULL 或应用层先解绑
 
 ## P0 设计完善(当前)
 - [x] 多方验证 Q1-Q16 完成,拍板值落 docs/PARAMS.md(2026-10-12,5 路一般解调研)
