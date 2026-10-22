@@ -57,7 +57,7 @@
 
 ## P3 消费件(进行中)
 - [x] 小客户端 imtree-cli:L1 口令委托、服务表输出、本地端口映射(旅程一真链贯通 2026-10-13)
-- [x] 跨平台构建(make release:cli/node/certgen × linux amd64+arm64/windows/darwin 双架,15 件+SHA256SUMS,魔数验过;imtreed 留 linux/sqlite)
+- [x] 跨平台构建(make release:cli/node/certgen × linux amd64+arm64/windows/darwin 双架,15 件+SHA256SUMS,魔数验过;imtreed 留 linux/sqlite)——2026-10-22 改动后复跑:15 件全出、SHA256 15 条全过、三平台魔数(ELF/PE/Mach-O)逐个核对、linux 二进制 `--help` 与 `daemon` 子命令冒烟通过
 - [x] 节点 LAN 通告(direct_hint 铺垫):SVC_REG 带 lan 地址,服务表透传
 - [ ] 网页临时口令流程(文本+二维码,首用绑设备;前端另立项目,后端 API 已备)
 - [x] 直传短路(§6.2 三段式,按服务 opt-in):noded 服务粒度 lan 通告+clid 探测直传/失败回落,J4 真链验字节不进云
