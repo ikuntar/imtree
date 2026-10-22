@@ -592,8 +592,9 @@ func (srv *Server) handleSvcReg(sess *Session, f *frame.Frame) {
 	if srv.streams != nil {
 		srv.streams.noteRegistered(sess, *p.NodeID)
 	}
-	// nodes/shares 两表消费:节点上线 + 共享目录声明落库(观测面,失败只记日志)。
-	srv.persistNodeRegistration(&p)
+	// nodes/services/shares 三表消费:节点上线 + 服务声明 + 共享目录声明落库
+	// (观测面,失败只记日志)。registeredBy=节点会话主体,供 services.registered_by。
+	srv.persistNodeRegistration(&p, sess.UserID())
 	// 审计(Q9 分级必录:节点注册/摘除):actor=节点会话主体,security=true。
 	srv.auditEvent(sess.UserID(), audit.ActionNodeRegister, "node:"+*p.NodeID,
 		nodeAuditDetail(len(p.Services), len(p.Shares)), true)

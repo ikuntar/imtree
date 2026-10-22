@@ -260,6 +260,12 @@ Web 前端只做"发口令 / 授权 / 一键打开本地映射",`/proxy/*` 保�
 - **E-4**:引擎改为结构化事件 —— `Event{Kind, State, ServiceID, LocalAddr, ServiceIDs, Reason, TS}` + `Client.OnEvent` 回调;`OnEvent==nil` 时退回原人读打印(CLI/测试零改动)。事件点:state(connecting/online/offline/auth_failed)、services(整表)、mapping(监听就绪给真实端口)、direct(命中/降级含原因)、error。回调同步执行且 recover 包裹,宿主必须快速返回。
 - 落档:docs/API.md §1.20、pkg/imtreeclient/events.go、internal/adminapi/services_list.go。
 
+## 决定 10:E-7 守护模式 / 服务注册落库(2026-10-21 拍板)
+- **E-7**:`imtree-cli daemon` 常驻 + 本机控制面 JSON 行协议(status/services/map/unmap/stop)。unix socket 缺省 `$XDG_RUNTIME_DIR/imtree-engine.sock`、0600;`tcp:` 模式只允许回环(非回环硬拒);**控制面不做应用层令牌**(同 uid 进程本就能读状态/杀进程),Windows 暂退化为 TCP 回环,命名管道留后续。CLI 打印 `imtree-engine 监听 <addr> (pid N)`,脚本从这里读端口。
+- **服务注册落库**:SVC_REG 时把服务写进 `services` 表(id/name/proto/local_addr/required_scope/access/direct_hint/desc/registered_by),全量覆盖语义 —— 本次未声明的同节点行置 `removed_at`(软摘除,保留 id 位),重注册同 id 复活且不动 `registered_at`。`local_addr` 取 `node.lan` 再回落 `node.addr`。
+- **边界**:v1 载荷无 `bind_conv` → `services.bind_conv` 恒空,G-5 的 `conv_share` 在 v1 下不可达(按群分享服务由 grant `conv:` 承载);已写入 TASKS 待协议 v2 再定。
+- 落档:docs/RUNBOOK.md「引擎守护模式」、docs/API.md §1.20 边界、internal/store/services_reg.go、pkg/imtreeclient/daemon*.go;真链验收 `scripts/e2e/daemon_smoke.py`(12 项)。
+
 ## 执行顺序与验收(本批)
 1. 文档:API.md 补 §1.7-§1.11 与 CORS 配置节;ERRORS.md 同步;PROTOCOL.md 补 G-10/G-11/G-13 三处口径
 2. 代码批 A:控制面(决定 1 + 决定 2 + logout)

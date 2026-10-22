@@ -57,3 +57,24 @@
 - 磁盘水位 <85%(告警)
 - 审计链每日抽验 chain_ok
 - 备份:冷备目录每日有新文件;restic 仓库每周 `restic check`
+
+## 引擎守护模式(`imtree-cli daemon`,E-7)
+
+给桌面壳/脚本提供"管进程不背 Go 依赖"的接法:引擎常驻,控制走本机 socket 的 JSON 行协议。
+
+```
+imtree-cli daemon --cloud <云端帧地址> --ca <根CA.pem> [--state <状态文件>] \
+                  [--sock <unix路径|tcp:127.0.0.1:0>] [--l1 <一次性码>]
+```
+
+- 默认 socket:`$XDG_RUNTIME_DIR/imtree-engine.sock`,无该变量则 `$TMPDIR/imtree-engine-<uid>.sock`;建好后 `chmod 0600`。
+- 首次需 `--l1`;已有 `--state` 里的 refresh 时可省略(L1 只在首配时要一次)。
+- 启动后 stdout 打印一行 `imtree-engine 监听 <addr> (pid N)`;`tcp:127.0.0.1:0` 时端口由内核分配,从这行读。
+- 协议(每行一个 JSON 请求/响应):
+  `{"cmd":"status"}` → `{"ok":true,"data":{"state","device_id","services","mappings":[{"service_id","local_addr"}]}}`
+  `{"cmd":"services"}` → 服务 id 数组
+  `{"cmd":"map","service_id":"node:webdav"}` → `{"local_addr":"127.0.0.1:PORT"}`
+  `{"cmd":"unmap","service_id":"..."}` / `{"cmd":"stop"}`
+- 安全边界:控制面**没有应用层令牌** —— 同 uid 进程本来就能读状态文件、杀进程,叠一层令牌是虚假安全感。unix socket 靠 0600 与目录权限;`tcp:` 模式只允许回环绑定(非回环地址直接拒),多用户主机上不要用 TCP。
+- Windows:目前退化为 TCP 回环 + 会合文件(无命名管道),已知缺口。
+- 已知行为:引擎掉线后映射监听保留,重连恢复同端口(DESIGN §6 直传/中继不变)。

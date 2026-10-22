@@ -1,0 +1,171 @@
+// services_reg.go:services 表的写路径 —— SVC_REG 服务声明落库(补 schema 申报区
+// A13「services 表无 store 写/读路径」的写半边;读半边见 service_acl.go)。
+//
+// 语义(与 nodes/shares 落库同级:观测/持久化面,不做鉴权裁决):
+//  1. 每个声明 UPSERT 一行;冲突时刷新声明字段并**复活**(removed_at=NULL)。
+//     registered_at 不动(首次注册时间 = 该 id 的稳定位起点;protocol 稳定 id
+//     语义,见 db/schema.sql services 表注释)。
+//  2. 本节点名下「本次未声明」的活跃行置 removed_at=now(软摘除,不删行):
+//     保留 id 位,节点下次重注册同一 id 即复活,不给同 id 造第二次生命周期。
+//  3. decls 为空 = 节点声明「我现在没有服务」→ 只做软摘除;nodeID 空 → 错误。
+//
+// 已知边界(不在本文件修复,属协议/DDL 缺口):
+//   - v1 SVC_REG 载荷不带 bind_conv → services.bind_conv 暂不会写入,
+//     G-5(/v1/services)的 conv_share 来源暂不可达(仅 owner/grant/share_acl 可出)。
+//   - 载荷也未单列 local_addr:调用方用 Node["lan"] / Node["addr"] 兜底(见
+//     internal/api/shares.go 的 decls 构造);两者皆空时写空串以满足 NOT NULL,
+//     「地址未知」由空串表达,不拒整批(否则一条残缺条目会拖垮全部服务落库)。
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// SvcDecl 一条服务声明(store 侧形态;api 侧 api.SvcRegDecl 由 adapters 转换,
+// 与 ShareSpec/ShareDecl 同构,保持 api 包不 import store)。
+type SvcDecl struct {
+	ID            string
+	Name          string
+	Proto         string // tcp|udp|http|ws(白名单外不落行)
+	LocalAddr     string // 节点局域网监听地址:port;空=未知(写空串)
+	BindConv      string // 保留位:v1 SVC_REG 不带该字段,恒空
+	RequiredScope string
+	Access        string
+	DirectHint    string
+	Desc          string
+}
+
+// svcProtoOK services.proto 的 DDL 白名单(与 db/schema.sql CHECK 一致)。
+func svcProtoOK(p string) bool {
+	switch p {
+	case "tcp", "udp", "http", "ws":
+		return true
+	}
+	return false
+}
+
+// UpsertNodeServices 一次 SVC_REG 的服务声明全量落库(单事务):
+// 逐条 UPSERT + 软摘除本节点未声明的活跃行。
+//
+// registeredBy 接受裸 uid 或 "user:<uid>"(节点会话主体形式);非 user 主体
+// (agent:/空)写 NULL —— services.registered_by 外键指向 users(id),写错形态
+// 在 foreign_keys=ON 下会被拒,进而拖垮整批落库。
+//
+// 注意 DDL 的 ux_services_node_addr(node_id,proto,local_addr WHERE removed_at
+// IS NULL):同节点同协议同端口的两个不同 id 会撞唯一索引 → 整批回滚(不在
+// 本层合并/改名,那属调用方违约;日志由 api 侧记「服务声明落库失败」)。
+func (d *DB) UpsertNodeServices(ctx context.Context, nodeID, registeredBy string,
+	decls []SvcDecl, now int64) error {
+	if nodeID == "" {
+		return errors.New("store: 服务声明落库的 node_id 不能为空")
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	regBy := registeredUser(registeredBy)
+
+	kept := make([]string, 0, len(decls)) // 本次声明成功落行的 id(软摘除的排除集)
+	return d.InTx(ctx, func(tx *sql.Tx) error {
+		for _, dc := range decls {
+			if dc.ID == "" {
+				continue // 无稳定 id 即无法定位行(protocol id 是主键)
+			}
+			if !svcProtoOK(dc.Proto) {
+				continue // 白名单外 proto 会被 CHECK 拒;跳过而非拖垮整批
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO services
+				(id,node_id,name,proto,local_addr,bind_conv,required_scope,access,
+				 direct_hint,desc,registered_by,registered_at,removed_at)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL)
+				ON CONFLICT(id) DO UPDATE SET
+					node_id=excluded.node_id,
+					name=excluded.name,
+					proto=excluded.proto,
+					local_addr=excluded.local_addr,
+					bind_conv=excluded.bind_conv,
+					required_scope=excluded.required_scope,
+					access=excluded.access,
+					direct_hint=excluded.direct_hint,
+					desc=excluded.desc,
+					registered_by=excluded.registered_by,
+					removed_at=NULL`,
+				dc.ID, nodeID, nullStr(dc.Name), dc.Proto, dc.LocalAddr,
+				nullStr(dc.BindConv), svcScope(dc.RequiredScope), svcAccess(dc.Access),
+				svcDirectHint(dc.DirectHint), nullStr(dc.Desc), regBy, now); err != nil {
+				return fmt.Errorf("store: 服务声明落库(%s): %w", dc.ID, err)
+			}
+			kept = append(kept, dc.ID)
+		}
+		return d.softRemoveServices(ctx, tx, nodeID, kept, now)
+	})
+}
+
+// softRemoveServices 把本节点名下「本次未声明」的活跃服务行软摘除(removed_at
+// 置 now;已摘除的行保持原 removed_at,不被反复刷新)。
+func (d *DB) softRemoveServices(ctx context.Context, tx *sql.Tx, nodeID string,
+	kept []string, now int64) error {
+	q := `UPDATE services SET removed_at=? WHERE node_id=? AND removed_at IS NULL`
+	args := make([]any, 0, len(kept)+3)
+	args = append(args, now, nodeID)
+	if len(kept) > 0 {
+		q += ` AND id NOT IN (?` + strings.Repeat(",?", len(kept)-1) + `)`
+		for _, id := range kept {
+			args = append(args, id)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+		return fmt.Errorf("store: 服务软摘除(%s): %w", nodeID, err)
+	}
+	return nil
+}
+
+// registeredUser 归一化注册者形态:裸 uid 直通;"user:<uid>" 去前缀;其余(agent:/
+// 空/未知前缀)= NULL(外键只认 users 行)。
+func registeredUser(principal string) any {
+	if principal == "" {
+		return nil
+	}
+	uid := principal
+	if i := strings.IndexByte(principal, ':'); i >= 0 {
+		if principal[:i] != "user" {
+			return nil
+		}
+		uid = principal[i+1:]
+	}
+	if uid == "" {
+		return nil
+	}
+	return uid
+}
+
+// svcScope required_scope 归一:白名单只有 'svc:connect'(Q11 禁 admin:*),
+// 空/未知一律落缺省最安全值。
+func svcScope(s string) string {
+	switch s {
+	case "svc:connect":
+		return s
+	}
+	return "svc:connect" // 白名单唯一值;空/未知一律落缺省
+}
+
+// svcAccess access 归一:空/未知→'auth'(缺省=最安全)。
+func svcAccess(s string) string {
+	if s == "public" {
+		return s
+	}
+	return "auth"
+}
+
+// svcDirectHint direct_hint 归一:空/未知→'auto'(与 DDL DEFAULT 一致)。
+func svcDirectHint(s string) string {
+	switch s {
+	case "lan", "relay":
+		return s
+	}
+	return "auto"
+}

@@ -11,8 +11,10 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"imtree/pkg/imtreeclient"
 )
@@ -25,7 +27,7 @@ func main() {
 }
 
 // dispatch 子命令路由:mount / trust-ca 走 Windows 挂载体验(Q1),
-// 其余(含全部旧 flag 形态)保持原会话映射入口不变。
+// daemon 是常驻控制面(E-7),其余(含全部旧 flag 形态)保持原会话映射入口不变。
 func dispatch() error {
 	if len(os.Args) > 1 {
 		var err error
@@ -34,6 +36,8 @@ func dispatch() error {
 			err = runMount(os.Args[2:])
 		case "trust-ca":
 			err = runTrustCA(os.Args[2:])
+		case "daemon":
+			err = runDaemon(os.Args[2:])
 		default:
 			return run()
 		}
@@ -80,6 +84,108 @@ func runTrustCA(args []string) error {
 		return errors.New("缺必填:ca/IMTREE_CA(根 CA PEM 路径)")
 	}
 	return imtreeclient.RunTrustCA(imtreeclient.TrustOptions{CAPath: path, PrintOnly: *printOnly}, os.Stdout)
+}
+
+// runDaemon:imtree-cli daemon —— 常驻引擎 + 本机 socket 控制面(E-7)。
+//
+// 脚本/桌面壳按行收发 JSON 管进程:status / services / map / unmap / stop。
+// 进程不背 Go 依赖,只认 socket 路径(默认 $XDG_RUNTIME_DIR/imtree-engine.sock)。
+func runDaemon(args []string) error {
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	cloud := fs.String("cloud", "", "云端帧地址 host:port(或 IMTREE_CLOUD_ADDR)")
+	ca := fs.String("ca", "", "根 CA PEM 路径(或 IMTREE_CA)")
+	state := fs.String("state", "", "引擎状态文件(或 IMTREE_STATE;留空=仅内存)")
+	sock := fs.String("sock", "", "控制面:unix socket 路径或 tcp:127.0.0.1:0(或 IMTREE_SOCK)")
+	l1 := fs.String("l1", "", "一次性 L1 码(或 IMTREE_L1;--state 已有 refresh 时可省)")
+	device := fs.String("device", "", "稳定设备号(或 IMTREE_DEVICE_ID)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg := imtreeclient.Config{
+		CloudAddr: envOr(*cloud, "IMTREE_CLOUD_ADDR", ""),
+		CAPath:    envOr(*ca, "IMTREE_CA", ""),
+		Store:     stateStore(envOr(*state, "IMTREE_STATE", "")),
+		L1Code:    envOr(*l1, "IMTREE_L1", ""),
+		DeviceID:  envOr(*device, "IMTREE_DEVICE_ID", ""),
+		Logger:    slog.Default(),
+		// 引擎事件转 slog(留痕在日志):不给 OnEvent 时引擎会往 stdout 打人读文本,
+		// 会污染「地址 + PID」那一行——守护模式下 stdout 只留给地址,便于脚本抓。
+		OnEvent: func(ev imtreeclient.Event) {
+			slog.Info("引擎事件", "kind", ev.Kind, "state", ev.State, "service", ev.ServiceID,
+				"local_addr", ev.LocalAddr, "reason", ev.Reason)
+		},
+	}
+	if cfg.CloudAddr == "" || cfg.CAPath == "" {
+		return errors.New("缺必填:cloud/IMTREE_CLOUD_ADDR 与 ca/IMTREE_CA")
+	}
+	// 与主命令同一口径:有 --state 且已存 refresh 就不强制 L1(首启仍需一次)。
+	if cfg.L1Code == "" && !storeHasRefresh(cfg.Store) {
+		return errors.New("缺必填:l1/IMTREE_L1(首次登录用;已有 --state 里的 refresh 可省略)")
+	}
+
+	d, err := imtreeclient.NewDaemon(cfg, envOr(*sock, "IMTREE_SOCK", defaultSockPath()))
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	go func() {
+		sig := <-sigCh
+		slog.Info("收到退出信号", "signal", sig.String())
+		cancel()
+	}()
+
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+
+	// 地址必须等 Run 绑定完才有(sock 用 tcp:...:0 时端口由内核分配);打一行
+	// 「地址 + PID」给脚本抓。Run 提前失败(bind 失败/路径被占)则把错误原样上抛。
+	addr, runErr, ready := awaitAddr(d, done, 3*time.Second)
+	if runErr != nil {
+		return runErr
+	}
+	if ready {
+		fmt.Printf("imtree-engine 监听 %s (pid %d)\n", addr, os.Getpid())
+	}
+	return <-done
+}
+
+// awaitAddr 等控制面绑定完成(10ms 轮询,最多 timeout)。
+// Run 先退出时返回其错误;超时返回 ready=false(极端慢机器:不打印地址,继续等)。
+func awaitAddr(d *imtreeclient.Daemon, done <-chan error, timeout time.Duration) (addr string, err error, ready bool) {
+	deadline := time.After(timeout)
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if a := d.Addr(); a != "" {
+			return a, nil, true
+		}
+		select {
+		case err := <-done:
+			return "", err, false
+		case <-tick.C:
+		case <-deadline:
+			return "", nil, false
+		}
+	}
+}
+
+// defaultSockPath 控制面默认位置:$XDG_RUNTIME_DIR(用户私有 0700 目录)优先,
+// 无则 /tmp/imtree-engine-<uid>.sock(权限靠 daemon 建 socket 后 chmod 0600)。
+func defaultSockPath() string {
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		return filepath.Join(dir, "imtree-engine.sock")
+	}
+	uid := os.Getuid()
+	if uid < 0 { // Windows 无 uid 语义:用 pid 区分(该平台落的是会合文件)
+		uid = os.Getpid()
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("imtree-engine-%d.sock", uid))
 }
 
 // storeHasRefresh 判断状态文件里是否已有可续期的 refresh(有则本次无需 L1)。

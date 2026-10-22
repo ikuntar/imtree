@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"time"
 
 	"imtree/internal/frame"
 	"imtree/internal/services"
@@ -41,9 +42,28 @@ type shareACL interface {
 	ShareByService(ctx context.Context, nodeID, serviceID, serviceName string) (ShareInfo, bool, error)
 }
 
-// nodeRegStore SVC_REG 成功后落 nodes/shares 两表的最小写面;会话拆除时置离线。
+// SvcRegDecl 节点注册里声明的一条服务(SVC_REG.services 元素的 api 形态)。
+// 与 ShareDecl 同理:不直接用 frame.SvcEntry(适配器需要与 frame 解耦的稳定结构),
+// 也不引 store.SvcDecl(本包不 import internal/store,见 doc.go 设计约束),
+// 转换在 adapters.StoreAdapter.UpsertNodeServices。
+type SvcRegDecl struct {
+	ID            string
+	Name          string
+	Proto         string
+	LocalAddr     string // 节点局域网监听地址:port(SVC_REG 未单列,见 persistNodeRegistration)
+	BindConv      string // 保留位:v1 SVC_REG 无该字段,恒空
+	RequiredScope string
+	Access        string
+	DirectHint    string
+	Desc          string
+}
+
+// nodeRegStore SVC_REG 成功后落 nodes/services/shares 三表的最小写面;会话拆除时置离线。
 type nodeRegStore interface {
 	UpsertNode(ctx context.Context, id, name, addr string) error
+	// UpsertNodeServices 全量覆盖式服务声明落库:逐条 upsert(软摘除的 id 复活),
+	// 本节点本次未声明的活跃行置 removed_at(软摘除)。decls 为空=本节点已无服务。
+	UpsertNodeServices(ctx context.Context, nodeID, registeredBy string, decls []SvcRegDecl, now int64) error
 	UpsertNodeShares(ctx context.Context, nodeID string, shares []ShareDecl) error
 	SetNodeOffline(ctx context.Context, id string) error
 }
@@ -97,10 +117,14 @@ func (srv *Server) shareMember(userID string, ent *services.Entry) bool {
 	return err == nil && member
 }
 
-// persistNodeRegistration SVC_REG 成功后的 nodes/shares 落库(观测面,不影响
-// 注册结果:落库失败只记日志 —— 服务注册已是内存真相,不回滚)。
-// shares 为空=节点未声明共享目录,不落行。
-func (srv *Server) persistNodeRegistration(p *frame.SvcRegPayload) {
+// persistNodeRegistration SVC_REG 成功后的 nodes/services/shares 落库(观测面,
+// 不影响注册结果:落库失败只记日志 —— 服务注册已是内存真相,不回滚)。
+//
+// 三段的顺序=nodes 先(services/shares 都有 node_id 外键),services 再(全量
+// 覆盖式,空列表=本节点已无服务→软摘除),shares 最后。
+// registeredBy=节点会话主体("user:<uid>"/"agent:<uid>");store 侧把 user: 前缀
+// 归一为裸 uid,非 user 主体写 NULL。
+func (srv *Server) persistNodeRegistration(p *frame.SvcRegPayload, registeredBy string) {
 	if srv.store == nil || p == nil || p.NodeID == nil || *p.NodeID == "" {
 		return
 	}
@@ -109,9 +133,15 @@ func (srv *Server) persistNodeRegistration(p *frame.SvcRegPayload) {
 		return // 存储面未实现该扩展:静默降级(测试桩/只读装配)
 	}
 	nodeID := *p.NodeID
+	now := time.Now().Unix()
 	name, addr := nodeMeta(p)
 	if err := st.UpsertNode(context.Background(), nodeID, name, addr); err != nil {
 		log.Printf("api: 节点注册落库失败(%s): %v", nodeID, err)
+	}
+	// 服务声明:空列表也要调(节点声明「我现在没有服务」→ 软摘除旧行)。
+	if err := st.UpsertNodeServices(context.Background(), nodeID, registeredBy,
+		svcRegDecls(p), now); err != nil {
+		log.Printf("api: 服务声明落库失败(%s): %v", nodeID, err)
 	}
 	if len(p.Shares) == 0 {
 		return
@@ -129,6 +159,50 @@ func (srv *Server) persistNodeRegistration(p *frame.SvcRegPayload) {
 	if err := st.UpsertNodeShares(context.Background(), nodeID, decls); err != nil {
 		log.Printf("api: 共享目录落库失败(%s): %v", nodeID, err)
 	}
+}
+
+// svcRegDecls 把 SVC_REG 的服务条目映射为落库声明(store 侧 SvcDecl 的 api 形态)。
+//
+// local_addr:载荷未单列该字段,按条目 Node 子键兜底优先 "lan"(同网直连候选),
+// 否则 "addr",都没有则空串(DDL NOT NULL,空串=地址未知;不因单条残缺拒整批)。
+// bind_conv:v1 载荷无此字段,留空 —— 故 services.bind_conv 暂不写入,G-5 的
+// conv_share 来源暂不可达(已知边界,schema 申报区 A13 关联)。
+func svcRegDecls(p *frame.SvcRegPayload) []SvcRegDecl {
+	if p == nil || len(p.Services) == 0 {
+		return nil
+	}
+	out := make([]SvcRegDecl, 0, len(p.Services))
+	for _, e := range p.Services {
+		if e.ID == "" {
+			continue // 无稳定 id 的行无法 upsert(主键);空 ID 条目不落库
+		}
+		out = append(out, SvcRegDecl{
+			ID:            e.ID,
+			Name:          e.Name,
+			Proto:         e.Proto,
+			LocalAddr:     nodeAddrOf(e.Node),
+			BindConv:      "", // v1 载荷未带(见上)
+			RequiredScope: e.RequiredScope,
+			Access:        e.Access,
+			DirectHint:    e.DirectHint,
+			Desc:          e.Desc,
+		})
+	}
+	return out
+}
+
+// nodeAddrOf 条目 node 子键里的局域网地址:lan 优先,其次 addr,都无则空串。
+func nodeAddrOf(node map[string]any) string {
+	if node == nil {
+		return ""
+	}
+	if v, ok := node["lan"].(string); ok && v != "" {
+		return v
+	}
+	if v, ok := node["addr"].(string); ok {
+		return v
+	}
+	return ""
 }
 
 // nodeMeta 从服务条目的 Node 子键取节点展示名/地址(SVC_REG 未单列这两个字段;
