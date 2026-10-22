@@ -7,9 +7,11 @@
 ## 功能清单
 
 - **邀请制账号**:首管理员离线自举 → 管理员签发邀请码 → 成员核销建号;无公开注册。
-- **消息**:WS/裸 TCP 同一帧协议;会话内 `seq` 单调、`client_msg_id` 30 天幂等、断线补拉、已读游标、编辑/撤回墓碑。
+- **消息**:WS/裸 TCP 同一帧协议;会话内 `seq` 单调、`client_msg_id` 30 天幂等、断线补拉、已读游标(含对端已读)、群名;编辑仅作者,撤回=作者 120 秒内或管理员(墓碑原地改写)。
 - **云盘**:initiate → 分片 PUT → complete(整体 sha256)→ ready/linked;断点续传、hold 续命、GC、两档缩略图(256/1024 JPEG)。
-- **服务转发**:局域网节点出站 yamux 隧道接入;`STREAM_OPEN` 或 `GET /proxy/<service_id>/...` 七层代理;授权 = 属主 / 显式 grant / 会话分享(`conv:` principal)/ 共享目录会话 ACL。
+- **服务转发**:局域网节点出站 yamux 隧道接入;`STREAM_OPEN` 或 `GET /proxy/<service_id>/...` 七层代理;授权 = 属主 / 显式 grant / **服务绑群(`bind_conv`)** / 会话分享(`conv:` principal)/ 共享目录会话 ACL。
+- **控制面 HTTP**:会话列表(未读/对端已读/群名)、用户查找、自助建私聊(幂等)/建群、自助签发 L1、登出、CORS 白名单;独立域名前端直连即可。
+- **引擎公共包**:`pkg/imtreeclient`(桌面壳/安卓/Linux 复用):L1 登录、运行期端口映射、直传短路、WebDAV 挂载、状态持久化(重启免新 L1)、结构化事件、`imtree-cli daemon` 守护模式(unix socket / Windows 命名管道)。
 - **账号安全**:L2 access 2h + refresh 7d 滑动轮换;改密全端下线;设备列表/单设备吊销;argon2id 口令;TLS 1.3(客户端 pin 根 CA SPKI)。
 - **运维**:分项令牌桶限速、磁盘水位四档(90% 云盘写保护 / 96% 只读)、审计哈希链、每日 `VACUUM INTO` 冷备 + manifest、WAL checkpoint / integrity_check。
 
@@ -394,6 +396,9 @@ journalctl -u imtreed -f
 | [docs/DESIGN.md](docs/DESIGN.md) | 产品定义、三平面架构、角色、安全模型、数据模型、已决事项与验收标准 |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | 应用协议 v1(冻结):帧布局、AUTH、消息语义、文件分片、服务转发、§7 错误码表 |
 | [docs/API.md](docs/API.md) | **HTTP API 参考**:`/v1/*`、`/files/*`、`/proxy/*`、`/ws` 逐端点契约(鉴权/请求/响应/错误码) |
+| [docs/MODULES.md](docs/MODULES.md) | 模块职责导读(每个目录/包做什么、依赖方向) |
+| [docs/RUNBOOK.md](docs/RUNBOOK.md) | 运维手册:日常、水位、升级、故障、引擎守护模式 |
+| [docs/BACKEND-GAPS.md](docs/BACKEND-GAPS.md) | 前端契约请求 + 后端裁决与状态快照 |
 | [docs/ERRORS.md](docs/ERRORS.md) | **错误码对照表**:帧层 vs HTTP 信封、retryable 两层口径、客户端动作 |
 | [docs/PARAMS.md](docs/PARAMS.md) | Q4–Q16 已决参数(限速、水位、备份、消息/文件上限、PKI) |
 | [docs/BACKUP.md](docs/BACKUP.md) | 三层备份、manifest 对账、离场仓库与恢复演练 |

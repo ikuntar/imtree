@@ -27,6 +27,43 @@ Web 前端**独立域名部署**(已拍板),因此需要 CORS。
 
 ---
 
+# 状态快照(后端维护,2026-10-22)
+
+> 前两部分是前端来件的原文,保留以追溯原始诉求;实际状态以下表为准。所有「已交付」条目均有 `go test` 与 `scripts/e2e/` 下的真连脚本覆盖。
+
+| 条目 | 状态 | 落地位置 |
+|---|---|---|
+| G-1 会话列表 | 已交付 | `GET /v1/convs`(API §1.13) |
+| G-2 用户目录 | 已交付 | `GET /v1/me`(§1.15)、`GET /v1/users`(§1.16) |
+| G-3 自助建会话 | 已交付 | `POST /v1/convs`(p2p 幂等,群 ≤50) |
+| G-4 群名 | 已交付 | `conversations.name` + `POST /v1/convs/{id}/name`(§1.19) |
+| G-5 服务清单入口 | 已交付 | `GET /v1/services`(§1.20);四来源 + 在线/LAN 提示 |
+| G-6 对端已读 | 已交付 | `GET /v1/convs` 的 `members_read` |
+| G-7 CORS / WS Origin | 已交付 | `allowed_origins`(API §1.18) |
+| G-8 当前设备标记 | 已交付 | `GET /v1/devices` 的 `current` |
+| G-9 `/proxy/*` 浏览器用法 | 拍板 ③ 不做 | 纯网页无转发能力,见 DESIGN §8 |
+| G-10 edit 帧文档例外 | 已勘误 | PROTOCOL §2.3 |
+| G-11 心跳示意值 | 已统一 15s | PROTOCOL §2.3 / PARAMS |
+| G-12 交付 OPEN-QUESTIONS.md | 文件在仓 | `docs/OPEN-QUESTIONS.md`(需前端拉取) |
+| G-13 未读口径 | 已写入 | PROTOCOL §4.4 / API §1.13 |
+| G-14 撤回/编辑权限 | 已实现 | 作者 120s(可配)/管理员不限时/其余 403;PROTOCOL §4.3 |
+| G-15 clid 公共化 | 已交付 | `pkg/imtreeclient` |
+| G-16 纯核销邀请 | 已移除 | 注册只经邀请码(API §1.1 / §5-11) |
+| G-17 用户名唯一 | 已实现 | `ux_users_name`;重名 409 |
+| G-18 登出 | 已交付 | `POST /v1/logout`(§1.17) |
+| G-19 时间单位表 | 已交付 | API §0.7 |
+| G-20 自助签发 L1 | 已交付 | 非 admin 只能给自己(§1.5) |
+| E-1 公共包 + module 路径 | 已交付 / module 不改 | `pkg/imtreeclient`;2026-10-22 定档:自用 replace + tag,不做全局改名 |
+| E-2 StateStore | 已交付 | `State`/`StateStore`/`FileStore`;refresh 先落盘后使用 |
+| E-3 运行期生命周期 | 已交付 | `Map`/`Unmap`/`Status`(会话不断增删映射;`Run(ctx)` 即 Start/Stop) |
+| E-4 结构化事件 | 已交付 | `Event` + `Client.OnEvent` |
+| E-5 稳定 device_id | 已交付 | `eng-<hex16>` 持久化 |
+| E-6 gomobile | 不做(改路线) | Android 走守护模式;`GOOS=android GOARCH=arm64` 交叉编译已验证 |
+| E-7 daemon + 本地控制接口 | 已交付 | `imtree-cli daemon`(JSON 行协议;unix socket / Windows 命名管道) |
+| E-8 CA 字节传入 | 已交付 | `Config.CAPEM` |
+
+---
+
 # 第一部分:协议与 HTTP 契约缺口(G 系列)
 
 ## P0
