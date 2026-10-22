@@ -172,6 +172,7 @@ func run() error {
 	apiSrv := api.NewServer(adapters.NewStoreAdapter(db), adapters.NewAuthAdapter(authSvc, db))
 	// M-5:附件上限读配置(config.Messages.AttachmentsMax,缺省 8),不在 api 层硬编码。
 	apiSrv.SetAttachmentsMax(cfg.Messages.AttachmentsMax)
+	apiSrv.SetRetractWindow(int64(cfg.Tokens.RetractWindow.Duration / time.Second)) // G-14:作者撤回窗口
 	filesH, err := files.NewHandler(cfg, db)
 	if err != nil {
 		return err

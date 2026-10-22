@@ -97,6 +97,29 @@ func (a *StoreAdapter) EditMessage(convID, senderID string, targetSeq uint64,
 		int64(targetSeq), body, head, editedAt)
 }
 
+// MessageMeta 撤回授权元信息(G-14):sender 剥前缀与库里裸 id 对齐。
+func (a *StoreAdapter) MessageMeta(convID string, targetSeq uint64) (string, int64, bool, error) {
+	sender, createdAt, found, err := a.DB.MessageMeta(context.Background(), convID, int64(targetSeq))
+	if err != nil {
+		return "", 0, false, err
+	}
+	return sender, createdAt, found, nil
+}
+
+// UserRole 用户角色(撤回的「管理员可撤他人消息」判定)。
+func (a *StoreAdapter) UserRole(userID string) (string, error) {
+	var role string
+	err := a.DB.QueryRow(context.Background(), `SELECT role FROM users WHERE id=?`,
+		stripPrincipal(userID)).Scan(&role)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil // 用户不存在 → 空串(按非管理员处理)
+		}
+		return "", err
+	}
+	return role, nil
+}
+
 // AdvanceReadSeq 已读水位推进(store.AdvanceReadSeq,§2.3);userID 剥前缀。
 func (a *StoreAdapter) AdvanceReadSeq(convID, userID string, seq uint64) error {
 	return a.DB.AdvanceReadSeq(context.Background(), convID, stripPrincipal(userID), int64(seq))

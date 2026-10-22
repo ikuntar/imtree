@@ -561,7 +561,7 @@ Query:
   - `share_acl`:共享目录按会话 ACL(或 `file:read`/`dav:mount` 授权)对我开放且能对应到该服务,`via`=share id。
 - 同一 `service_id` 只出一行;排序 `node_online` 优先,再 `node_id` ASC、`service_id` ASC;空结果 `[]`。
 - 与 `/v1/shares` 的分工:`/v1/shares` 是**共享目录**(挂载发现),本端点是**可连接服务**(含转发类服务);WebDAV 挂载点 URL 见 docs/WINDOWS-MOUNT.md。
-- 已知边界(2026-10-21 起):SVC_REG 注册会把服务写进 `services` 表(含软摘除与复活),`registered_by` 属主兜底与离线可见性已有数据;但 **v1 的 SVC_REG 载荷不带 `bind_conv`**,`services.bind_conv` 恒为空 → **`conv_share` 来源在 v1 下不可达**(真正的「按群分享服务」由 grant 的 `conv:<会话>` 形态承载)。node 在线/LAN 仍以活表为准。
+- 已知边界(2026-10-22 更新):SVC_REG 注册会把服务写进 `services` 表(含软摘除与复活);`bind_conv` 已随协议 v1.1 可选字段落地,**`conv_share` 来源已可用**(服务绑定到会话后,该会话成员可连,SVC_LIST 同样放行)。绑定到不存在会话时注册仍成功、绑定被丢弃(不因一条坏绑定拖垮整批)。node 在线/LAN 仍以活表为准。
 
 错误:401;405(非 GET);429;500。
 

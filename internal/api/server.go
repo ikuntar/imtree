@@ -51,6 +51,27 @@ type Server struct {
 	// 启动装配期经 SetAttachmentsMax(config.Messages.AttachmentsMax) 注入,
 	// 运行期只读。
 	attachmentsMax int
+	// retractWindow 作者撤回窗口(秒;G-14 拍板:作者 120 秒,管理员不受限)。
+	// 0=用 RetractWindowDefaultSecs;启动装配期 SetRetractWindow 注入,运行期只读。
+	retractWindow int64
+}
+
+// RetractWindowDefaultSecs 作者撤回窗口缺省值(G-14:120 秒)。
+const RetractWindowDefaultSecs int64 = 120
+
+// SetRetractWindow 注入作者撤回窗口(秒;≤0 保持缺省)。启动装配期调用。
+func (s *Server) SetRetractWindow(secs int64) {
+	if secs > 0 {
+		s.retractWindow = secs
+	}
+}
+
+// retractWindowSecs 当前生效撤回窗口(秒)。
+func (srv *Server) retractWindowSecs() int64 {
+	if srv.retractWindow > 0 {
+		return srv.retractWindow
+	}
+	return RetractWindowDefaultSecs
 }
 
 // NewServer 建会话服务器。store/auth 允许为 nil(只测协商/心跳路径);

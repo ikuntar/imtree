@@ -160,8 +160,10 @@ func (s *Server) SetStreamAuthorizer(a StreamAuthorizer) {
 }
 
 // canConnect 判定 userID 能否连接服务条目 ent:有授权器表则用其(经 streams),
-// 否则回内置默认模型(仅属主)+ grants 显式授权(拍板1共享入口:非属主
-// 持 'svc:connect' 未撤销未过期授权也放行)。streams 未装配时同此判定。
+// 否则回内置默认模型(仅属主)+ 服务绑群(bind_conv 成员)+ grants 显式授权
+// (拍板1共享入口:非属主持 'svc:connect' 未撤销未过期授权也放行)。
+// streams 未装配时同此判定。放行顺序:属主 → 绑定会话成员 → 共享目录会话成员
+// → 显式 grant,任一命中即放行(各分支互不短路其它分支的取数)。
 //
 // devicePubkey=会话设备公钥(§6 cnf):grant 带 cnf 绑定时仅绑定设备放行;
 // 取不到会话公钥时传空 → 绑定授权一律拒(安全方向)。会话设备公钥的接线点是
@@ -174,6 +176,12 @@ func (s *Server) canConnect(userID, devicePubkey string, ent *services.Entry) bo
 		return s.streams.authz.CanConnect(userID, ent)
 	}
 	if defaultCanConnect(userID, ent) {
+		return true
+	}
+	// 第二条放行路径(§6.1 服务 ACL 随会话,G-5 的 conv_share):服务 bind_conv
+	// 非空且请求者是该会话成员 → 放行。成员资格每次现查(退群立即失效);
+	// 取数/成员判定失败一律不放行(失败方向=拒)。
+	if s.svcConvMember(userID, ent) {
 		return true
 	}
 	// 第三条放行路径(§4 共享目录 ACL=会话):目标服务对应 shares 行且
@@ -577,6 +585,9 @@ func (srv *Server) handleSvcReg(sess *Session, f *frame.Frame) {
 		sess.Enqueue(errFromCode(ErrBadFrameCode, err.Error(), f.RID))
 		return
 	}
+	// 服务绑群(v1.1 可选字段 bind_conv):进注册表前摘掉「绑定到不存在会话」的
+	// 条目,使 SVC_LIST 的字段来源与 DB 授权口径一致;坏绑定不拒注册(可用性优先)。
+	srv.cleanSvcEntries(*p.NodeID, p.Services)
 	prov := services.Provider{
 		Ref: sess,
 		// 哑管道:原帧透传进提供方发送队列,不解析不改写

@@ -179,7 +179,14 @@ type stubStore struct {
 	// (key=convID+"/"+userID),files=附件与状态(file_id→{owner,status})。
 	types map[string]string
 	roles map[string]string
-	files map[string]*stubFile
+
+	// 撤回授权桩(G-14):metaMissing=目标不存在;metaAuthor/metaAt 覆写作者与创建时间;
+	// userRoles 按用户 id(可带 user: 前缀)给角色(缺省按 member)。
+	metaMissing bool
+	metaAuthor  string
+	metaAt      int64
+	userRoles   map[string]string
+	files       map[string]*stubFile
 
 	// nodes/shares 桩(挂载发现与 ACL=会话):nodes=节点 id→状态(up|down);
 	// shares=服务键(nodeID+"/"+服务名或短名)→ 共享行。
@@ -277,6 +284,31 @@ func (s *stubStore) InsertMessage(convID, senderID, clientMsgID, kind, body, att
 
 func (s *stubStore) RevokeTarget(convID string, targetSeq uint64, now int64) (uint64, error) {
 	return targetSeq, nil
+}
+
+// MessageMeta 撤回授权桩:默认「存在、作者=u1、刚创建」,用例可按需覆写。
+func (s *stubStore) MessageMeta(convID string, targetSeq uint64) (string, int64, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.metaMissing {
+		return "", 0, false, nil
+	}
+	if s.metaAuthor != "" || s.metaAt != 0 {
+		return s.metaAuthor, s.metaAt, true, nil
+	}
+	// 缺省:作者 u1、刚创建(撤回窗口内)—— 既有用例(pre-G-14)依赖「成员可撤」,
+	// 默认给窗口内时间才能保持原语义;要测超窗由用例设 metaAt。
+	return "u1", time.Now().Unix(), true, nil
+}
+
+// UserRole 角色桩(默认 member;用例可设 userRoles["user:u-admin"]="admin")。
+func (s *stubStore) UserRole(userID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r, ok := s.userRoles[userID]; ok {
+		return r, nil
+	}
+	return "member", nil
 }
 
 // EditMessage 编辑桩(§4.3 语义:found/author 区分,原地改 editRec)。

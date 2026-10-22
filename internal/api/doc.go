@@ -75,6 +75,15 @@ type Store interface {
 	// 返回被墓碑化的原 seq;目标行/会话不存在返回 ErrConvNotFound。
 	RevokeTarget(convID string, targetSeq uint64, now int64) (seq uint64, err error)
 
+	// MessageMeta 撤回授权所需的目标行元信息(G-14:作者 120 秒窗口 / 管理员不限)。
+	// found=false 表示目标消息不存在(上层回 ERR_MSG_NOT_FOUND);senderID 空=
+	// 系统消息(无作者,任何人都不算作者)。
+	MessageMeta(convID string, targetSeq uint64) (senderID string, createdAt int64, found bool, err error)
+
+	// UserRole 取用户角色(admin|member),撤回的「管理员可撤他人消息」判定用。
+	// 用户不存在返回空串(按非管理员处理)。
+	UserRole(userID string) (string, error)
+
 	// EditMessage 原地更新编辑(§4.3):仅原 sender 可编辑,不产生新 seq、不改
 	// client_msg_id;head JSON 与列同步 edited_at(epoch 毫秒)/edit_count。
 	// found=false=目标消息不存在;found=true 且 author=false=非作者被拒;

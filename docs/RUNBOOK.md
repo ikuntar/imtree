@@ -76,5 +76,5 @@ imtree-cli daemon --cloud <云端帧地址> --ca <根CA.pem> [--state <状态文
   `{"cmd":"map","service_id":"node:webdav"}` → `{"local_addr":"127.0.0.1:PORT"}`
   `{"cmd":"unmap","service_id":"..."}` / `{"cmd":"stop"}`
 - 安全边界:控制面**没有应用层令牌** —— 同 uid 进程本来就能读状态文件、杀进程,叠一层令牌是虚假安全感。unix socket 靠 0600 与目录权限;`tcp:` 模式只允许回环绑定(非回环地址直接拒),多用户主机上不要用 TCP。
-- Windows:目前退化为 TCP 回环 + 会合文件(无命名管道),已知缺口。
+- Windows:控制面走**命名管道**(`\\.\pipe\imtree-engine-<用户名>`,ACL 只给当前用户 + SYSTEM/Administrators);`tcp:` 模式仍可用但仅建议调试(回环端口无文件权限语义)。
 - 已知行为:引擎掉线后映射监听保留,重连恢复同端口(DESIGN §6 直传/中继不变)。

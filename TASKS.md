@@ -11,14 +11,16 @@
 - [x] 引擎分发形态定档(2026-10-22):**自用不发布**——前端与本仓同机/同网,用 go.work+replace 引用,tag 已打到 v0.1.2 可锁版本。module 改名(可解析 Gitea 地址 + GOPRIVATE)降为「需要外地 go get 时再做」,当前不做
 - [x] Android 集成形态定档(2026-10-22):**走守护模式,不做 gomobile AAR**——`GOOS=android GOARCH=arm64 CGO_ENABLED=0` 构建 imtree-cli 已验证通过(纯 Go,7.8MB);Android 侧由前端用前台服务跑引擎 + 走 E-7 的本地 JSON 控制面。gomobile 降为「将来要进程内嵌时再验」
 - [x] G-5 服务清单入口(2026-10-21):`GET /v1/services` —— 四来源合并(owner > grant > conv_share > share_acl)、`node_online`/`direct_hint`/`lan`/`via`、无来源不输出;API §1.20;main.go 已注入注册表活表
-- [x] 服务注册落库(2026-10-21):SVC_REG → `services` 表(全量覆盖 + 软摘除 + 复活,`local_addr` 取 node.lan→node.addr);v1 无 `bind_conv` 故 `conv_share` 仍不可达,待协议 v2
-- [x] E-7 守护模式(2026-10-21):`imtree-cli daemon` + unix socket JSON 行协议(status/services/map/unmap/stop),socket 0600、TCP 仅回环;RUNBOOK 已写;真链验收 12 项(`scripts/e2e/daemon_smoke.py`);Windows 命名管道留后续
+- [x] 服务注册落库(2026-10-21):SVC_REG → `services` 表(全量覆盖 + 软摘除 + 复活,`local_addr` 取 node.lan→node.addr)
+- [x] 服务绑群协议扩展(2026-10-22,协议 v1.1 只增字段):`SvcEntry.bind_conv` 可选 → 落 `services.bind_conv`(会话不存在=丢绑定继续注册,不拒)→ `canConnect` 新增「绑定会话成员可连」放行分支(退群立即失效),G-5 的 `conv_share` 由此可达;节点侧 `node_service_binds` / `IMTREE_SVC_BINDS` 配置下发;PROTOCOL §6.1/§6.3 已补说明
+- [x] E-7 守护模式(2026-10-21):`imtree-cli daemon` + unix socket JSON 行协议(status/services/map/unmap/stop),socket 0600、TCP 仅回环;RUNBOOK 已写;真链验收 12 项(`scripts/e2e/daemon_smoke.py`)
+- [x] Windows 命名管道(2026-10-22):daemon 控制面走 `\.\pipe\imtree-engine-<用户名>`(go-winio,ACL 限当前用户,SID 取不到则 fail-closed);CLI Windows 默认路径即管道名;`tcp:` 保留作调试。**未在真机 Windows 验证**(构建通过),`daemon_test` Windows 平台跳过
 - [x] E-3 运行期映射(2026-10-21):`Map/Unmap/Status`,监听与会话解耦(重连期间映射仍在、恢复后同端口可收发);顺带修掉「会话掉线后 Run 不返回 → 退避重连实际不生效」的旧缺陷;-race 绿
 - [x] E-4 引擎事件化(2026-10-21):`Event` + `Client.OnEvent`(state/services/mapping/direct/error),`OnEvent==nil` 退回原打印;回调 recover 包裹、同步执行
 - [x] 前端契约确认项:G-14 编辑/撤回权限(撤回=作者或管理员,作者窗口 120 秒,管理员不限;编辑仅作者)、G-17 用户名唯一(UNIQUE + 重名 409 + 存量库重名拒绝启动)——2026-10-21 落档(PROTOCOL §4.3 / PARAMS / API §1.6 与 §5 / ERRORS);G-14 实现属二期
 - [x] G-16 纯核销移除(2026-10-21 拍板):注册只经邀请码——`/v1/invites/redeem` 的 username/password 必填,缺 → 400;`auth.RedeemInvite` 前置拦截空主体;API §1.1/§5-11、DESIGN §8 同步
 - [x] 前端契约余项:G-4 群名(`conversations.name` + `POST /v1/convs/{id}/name`,owner/群 admin 可改,审计 conv_rename)、G-6 对端已读(`members_read`)、G-8 设备 `current` 标记——2026-10-21;API §1.13/§1.19/§1.2 同步,契约 e2e 扩到 27 项
-- [ ] 二期实现:编辑/撤回帧(作者+管理员授权、作者 120 秒窗口、墓碑原地更新)按 G-14 拍板实现
+- [x] G-14 撤回授权落地(2026-10-22):修**安全缺口**——此前撤回不做任何授权判定(任何成员可撤他人消息)。现作者本人 120s 内(可配 `tokens.retract_window`)/管理员不限时,其余 403;目标不存在 404;编辑仍仅作者
 
 ## P0 设计完善(当前)
 - [x] 多方验证 Q1-Q16 完成,拍板值落 docs/PARAMS.md(2026-10-12,5 路一般解调研)

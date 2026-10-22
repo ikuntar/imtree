@@ -40,6 +40,12 @@ type NodeCore struct {
 	SvcProto map[string]string
 	LANAddr  string            // 节点局域网地址 IP:port(兼容保留;svcReg 已改按 SVCLan 服务粒度通告,本字段不再进 Node.lan)
 	SVCLan   map[string]string // 直传 opt-in(§6.2):service_id → 局域网可达地址(缺失/空 = 该服务永远 relay)
+	// SvcBinds 可选:service_id → 会话 id(服务绑群;SVC_REG 的 v1.1 可选字段
+	// bind_conv)。命中的服务在 SVC_REG 条目里带 bind_conv,云端把该服务绑定到
+	// 此会话(会话成员即可连接);未配置/空 = 不绑会话,与 v1 行为完全一致。
+	// 配置来源:config.node_service_binds,或环境变量 IMTREE_SVC_BINDS(JSON
+	// 对象,如 {"node:webdav":"c-xxxx"});本字段非空时优先(见 svcBinds)。
+	SvcBinds map[string]string
 	// SvcShares 可选:节点共享目录声明,原样进 SVC_REG.shares(云端落 shares 表
 	// 并用于挂载发现/ACL=会话)。缺省 nil → 帧里不带该字段 → 云端不落行。
 	// 节点侧配置树尚未裁决共享目录字段,故由装配处(或测试)直接填入。

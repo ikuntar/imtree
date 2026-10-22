@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"runtime"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -197,6 +198,38 @@ func (srv *Server) handleRevoke(sess *Session, f *frame.Frame, p *frame.MsgPaylo
 		sess.Enqueue(errFromCode(ErrBadFrameCode,
 			"撤回须 head.reply=原 seq(§4.3)", f.RID))
 		return
+	}
+	// 授权(G-14 拍板):作者本人在窗口内,或管理员(不限时间)。
+	// 此前这里不做任何授权判定 —— 任何成员都能撤他人消息(消息完整性缺口)。
+	author, createdAt, found, err := srv.store.MessageMeta(conv, target)
+	if err != nil {
+		srv.enqueueInternalErr(sess, f, err)
+		return
+	}
+	if !found {
+		sess.Enqueue(errFromCode(ErrMsgNotFound, "撤回目标消息不存在(§7)", f.RID))
+		return
+	}
+	me := strings.TrimPrefix(uid, "user:")
+	isAuthor := author != "" && author == me
+	if isAuthor {
+		if window := srv.retractWindowSecs(); window > 0 {
+			if elapsed := time.Now().Unix() - createdAt; elapsed > window {
+				sess.Enqueue(errFromCode(ErrScopeDenied,
+					fmt.Sprintf("作者撤回窗口已过(%d 秒,§4.3)", window), f.RID))
+				return
+			}
+		}
+	} else {
+		role, rerr := srv.store.UserRole(uid)
+		if rerr != nil {
+			srv.enqueueInternalErr(sess, f, rerr)
+			return
+		}
+		if role != "admin" {
+			sess.Enqueue(errFromCode(ErrScopeDenied, "仅作者或管理员可撤回该消息(§4.3)", f.RID))
+			return
+		}
 	}
 	origSeq, err := srv.store.RevokeTarget(conv, target, time.Now().Unix())
 	if err != nil {

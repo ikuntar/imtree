@@ -10,8 +10,9 @@
 //  3. decls 为空 = 节点声明「我现在没有服务」→ 只做软摘除;nodeID 空 → 错误。
 //
 // 已知边界(不在本文件修复,属协议/DDL 缺口):
-//   - v1 SVC_REG 载荷不带 bind_conv → services.bind_conv 暂不会写入,
-//     G-5(/v1/services)的 conv_share 来源暂不可达(仅 owner/grant/share_acl 可出)。
+//   - bind_conv(v1.1 只增字段)已可写入:非空值经 conversations 表校验后落列,
+//     会话不存在 → 落 NULL(不因单条坏绑定拖垮整批)。读半边见 ServiceBindConv。
+//     旧节点(v1 载荷)不发该字段 → 恒 NULL,与原行为一致。
 //   - 载荷也未单列 local_addr:调用方用 Node["lan"] / Node["addr"] 兜底(见
 //     internal/api/shares.go 的 decls 构造);两者皆空时写空串以满足 NOT NULL,
 //     「地址未知」由空串表达,不拒整批(否则一条残缺条目会拖垮全部服务落库)。
@@ -33,7 +34,7 @@ type SvcDecl struct {
 	Name          string
 	Proto         string // tcp|udp|http|ws(白名单外不落行)
 	LocalAddr     string // 节点局域网监听地址:port;空=未知(写空串)
-	BindConv      string // 保留位:v1 SVC_REG 不带该字段,恒空
+	BindConv      string // 绑定会话 id(空=NULL=不绑会话;不存在→NULL,见 UpsertNodeServices)
 	RequiredScope string
 	Access        string
 	DirectHint    string
@@ -59,6 +60,10 @@ func svcProtoOK(p string) bool {
 // 注意 DDL 的 ux_services_node_addr(node_id,proto,local_addr WHERE removed_at
 // IS NULL):同节点同协议同端口的两个不同 id 会撞唯一索引 → 整批回滚(不在
 // 本层合并/改名,那属调用方违约;日志由 api 侧记「服务声明落库失败」)。
+//
+// bind_conv:空 → NULL(不绑会话);非空用标量子查询落到 conversations 行,
+// 会话不存在则表达式得 NULL —— 单条坏绑定只丢绑定,不触发 FK 失败、不拖垮
+// 整批(注册可用性优先;api 侧另有存在性校验 + 日志)。
 func (d *DB) UpsertNodeServices(ctx context.Context, nodeID, registeredBy string,
 	decls []SvcDecl, now int64) error {
 	if nodeID == "" {
@@ -81,7 +86,9 @@ func (d *DB) UpsertNodeServices(ctx context.Context, nodeID, registeredBy string
 			if _, err := tx.ExecContext(ctx, `INSERT INTO services
 				(id,node_id,name,proto,local_addr,bind_conv,required_scope,access,
 				 direct_hint,desc,registered_by,registered_at,removed_at)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL)
+				VALUES (?,?,?,?,?,
+				 CASE WHEN ?='' THEN NULL ELSE (SELECT id FROM conversations WHERE id=?) END,
+				 ?,?,?,?,?,?,NULL)
 				ON CONFLICT(id) DO UPDATE SET
 					node_id=excluded.node_id,
 					name=excluded.name,
@@ -95,7 +102,8 @@ func (d *DB) UpsertNodeServices(ctx context.Context, nodeID, registeredBy string
 					registered_by=excluded.registered_by,
 					removed_at=NULL`,
 				dc.ID, nodeID, nullStr(dc.Name), dc.Proto, dc.LocalAddr,
-				nullStr(dc.BindConv), svcScope(dc.RequiredScope), svcAccess(dc.Access),
+				dc.BindConv, dc.BindConv,
+				svcScope(dc.RequiredScope), svcAccess(dc.Access),
 				svcDirectHint(dc.DirectHint), nullStr(dc.Desc), regBy, now); err != nil {
 				return fmt.Errorf("store: 服务声明落库(%s): %w", dc.ID, err)
 			}
@@ -141,6 +149,23 @@ func registeredUser(principal string) any {
 		return nil
 	}
 	return uid
+}
+
+// ServiceBindConv 读一条活跃服务的 bind_conv(空串=未绑会话或无从属行)。
+// 这是 STREAM_OPEN/SVC_LIST 授权路径的取数面(api.canConnect 的 conv_share 分支):
+// 成员资格不在此判定(调用方按 conversation_members 动态求,退群立即失效)。
+// 只读,不产生错误语义:行不存在/已软摘除 → ("", nil)。
+func (d *DB) ServiceBindConv(ctx context.Context, serviceID string) (string, error) {
+	var conv string
+	err := d.QueryRow(ctx, `SELECT COALESCE(bind_conv,'') FROM services
+		WHERE id=? AND removed_at IS NULL`, serviceID).Scan(&conv)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("store: 读服务绑定会话(%s): %w", serviceID, err)
+	}
+	return conv, nil
 }
 
 // svcScope required_scope 归一:白名单只有 'svc:connect'(Q11 禁 admin:*),

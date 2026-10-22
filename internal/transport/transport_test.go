@@ -35,7 +35,11 @@ func (stubStore) InsertMessage(_, _, _, _, _, _, _ string, _ int64) (uint64, boo
 	return 1, false, nil
 }
 func (stubStore) RevokeTarget(_ string, _ uint64, _ int64) (uint64, error) { return 1, nil }
-func (stubStore) ConvExists(_ string) (bool, error)                        { return true, nil }
+func (stubStore) MessageMeta(_ string, _ uint64) (string, int64, bool, error) {
+	return "", 0, true, nil
+}
+func (stubStore) UserRole(_ string) (string, error) { return "member", nil }
+func (stubStore) ConvExists(_ string) (bool, error) { return true, nil }
 func (stubStore) EditMessage(_, _ string, _ uint64, _, _ string, _ int64) (bool, bool, int64, error) {
 	return true, true, 1, nil
 }

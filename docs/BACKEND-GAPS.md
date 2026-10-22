@@ -261,10 +261,16 @@ Web 前端只做"发口令 / 授权 / 一键打开本地映射",`/proxy/*` 保�
 - 落档:docs/API.md §1.20、pkg/imtreeclient/events.go、internal/adminapi/services_list.go。
 
 ## 决定 10:E-7 守护模式 / 服务注册落库(2026-10-21 拍板)
-- **E-7**:`imtree-cli daemon` 常驻 + 本机控制面 JSON 行协议(status/services/map/unmap/stop)。unix socket 缺省 `$XDG_RUNTIME_DIR/imtree-engine.sock`、0600;`tcp:` 模式只允许回环(非回环硬拒);**控制面不做应用层令牌**(同 uid 进程本就能读状态/杀进程),Windows 暂退化为 TCP 回环,命名管道留后续。CLI 打印 `imtree-engine 监听 <addr> (pid N)`,脚本从这里读端口。
+- **E-7**:`imtree-cli daemon` 常驻 + 本机控制面 JSON 行协议(status/services/map/unmap/stop)。unix socket 缺省 `$XDG_RUNTIME_DIR/imtree-engine.sock`、0600;`tcp:` 模式只允许回环(非回环硬拒);**控制面不做应用层令牌**(同 uid 进程本就能读状态/杀进程),Windows 现走命名管道(go-winio,ACL 限当前用户),见决定 11。CLI 打印 `imtree-engine 监听 <addr> (pid N)`,脚本从这里读端口。
 - **服务注册落库**:SVC_REG 时把服务写进 `services` 表(id/name/proto/local_addr/required_scope/access/direct_hint/desc/registered_by),全量覆盖语义 —— 本次未声明的同节点行置 `removed_at`(软摘除,保留 id 位),重注册同 id 复活且不动 `registered_at`。`local_addr` 取 `node.lan` 再回落 `node.addr`。
-- **边界**:v1 载荷无 `bind_conv` → `services.bind_conv` 恒空,G-5 的 `conv_share` 在 v1 下不可达(按群分享服务由 grant `conv:` 承载);已写入 TASKS 待协议 v2 再定。
+- ~~边界(已被决定 11 取代)~~:v1 载荷无 `bind_conv`;协议 v1.1 已补该可选字段,`conv_share` 现可用。
 - 落档:docs/RUNBOOK.md「引擎守护模式」、docs/API.md §1.20 边界、internal/store/services_reg.go、pkg/imtreeclient/daemon*.go;真链验收 `scripts/e2e/daemon_smoke.py`(12 项)。
+
+## 决定 11:G-14 撤回授权落地 / 服务绑群 v1.1 / Windows 命名管道(2026-10-22)
+- **撤回授权(安全缺口修复)**:实现此前对撤回**不做任何授权判定**——任何会话成员都能撤他人消息(消息完整性缺口)。现按 G-14:作者本人在 `retract_window`(缺省 120s,`config.tokens.retract_window`)内可撤;**管理员可撤任何人消息、不限时**;其余 → 403 `ERR_SCOPE_DENIED`;目标不存在 → 404 `ERR_MSG_NOT_FOUND`。编辑仍仅作者。授权判定在 api 层,store 只提供 `MessageMeta`/`UserRole` 两个只读查询(不掺策略)。
+- **服务绑群(协议 v1.1 可选字段)**:`SvcEntry.bind_conv`(`omitempty`,旧节点字节不变)。链路:节点 `node_service_binds` / `IMTREE_SVC_BINDS` → SVC_REG → `services.bind_conv` 落库(绑定会话不存在时写 NULL 且注册照常成功)→ `canConnect` 新增「服务绑定会话的成员」放行分支(SVC_LIST / STREAM_OPEN / /proxy 同口径,成员资格每次现查、退群立即失效)。G-5 的 `conv_share` 自此真实可达。
+- **Windows 控制面**:daemon 改用命名管道(`\\.\pipe\imtree-engine-<用户名>`,go-winio),ACL 只给当前用户 + SYSTEM/Administrators(`os/user` SID,拿不到 SID 则 fail-closed);CLI 在 Windows 默认路径即管道名。`tcp:` 回环仍保留但仅建议调试。已知:未在真机 Windows 上跑过(构建通过),`daemon_test` 在 Windows 平台跳过。
+- 落档:docs/PROTOCOL.md §4.3/§6.1/§6.3、docs/PARAMS.md、docs/ERRORS.md、docs/API.md §1.20、docs/RUNBOOK.md。
 
 ## 执行顺序与验收(本批)
 1. 文档:API.md 补 §1.7-§1.11 与 CORS 配置节;ERRORS.md 同步;PROTOCOL.md 补 G-10/G-11/G-13 三处口径

@@ -5,8 +5,9 @@
 //
 // 威胁边界(必读,改动前先想清楚):
 //   - 控制面能被连上 = 能 map/unmap 端口、能让引擎停机。因此**不做应用层令牌**,
-//     只在 OS 层隔离:unix socket 建好后 chmod 0600(仅同用户进程可连);TCP 模式
-//     只允许绑回环地址(见 listenTCP)。任何能以该用户身份连上本机 socket 的进程,
+//     只在 OS 层隔离:unix socket 建好后 chmod 0600(仅同用户进程可连);Windows 用
+//     命名管道 + 仅当前用户的 DACL(见 pipe_windows.go);TCP 模式只允许绑回环地址
+//     (见 listenTCP),所有平台上都只建议调试。任何能以该用户身份连上的进程,
 //     本来就能读状态文件、能 kill 本进程,再叠一层令牌只是虚假的安全感;
 //   - 跨机访问一律不提供:控制面不含 TLS,也不做身份校验,绑到对外地址等于把
 //     map/unmap/stop 交给全网,故 listenTCP 显式拒绝非回环 host;
@@ -101,8 +102,10 @@ type Daemon struct {
 
 // NewDaemon 装配守护进程:cfg 即引擎配置,sockPath 为控制面地址。
 //
-//	sockPath 以 "tcp:" 开头 → TCP 回环监听(如 tcp:127.0.0.1:0 取内核分配端口);
-//	否则 → unix socket 文件路径(Windows 上退化为 TCP 回环,见 daemon_windows.go)。
+//	sockPath 以 "tcp:" 开头 → TCP 回环监听(如 tcp:127.0.0.1:0 取内核分配端口;
+//	                      **仅建议调试**:端口没有 ACL,本机任何用户都能连);
+//	否则 → 平台本地 socket:unix 上是 socket 文件(建好后 0600);Windows 上是命名
+//	       管道,接受 \\.\pipe\name 或短名 name(自动补 \\.\pipe\),DACL 只给当前用户。
 //
 // 不做网络绑定,故 NewDaemon 不会失败于端口占用;绑定错误由 Run 返回。
 func NewDaemon(cfg Config, sockPath string) (*Daemon, error) {
@@ -136,7 +139,7 @@ func (d *Daemon) Addr() string {
 // 不算故障,CLI 不必为此判失败)。收尾固定顺序:
 //  1. 取消引擎 ctx(引擎自己关会话、关映射监听);
 //  2. 关控制面监听与全部活跃控制连接(解除阻塞读);
-//  3. 删 socket 文件(仅本地文件模式;tcp 模式无文件);
+//  3. 删 socket 文件(仅 unix 本地文件模式;tcp 与 Windows 命名管道无文件);
 //  4. 等各协程退出后返回。
 func (d *Daemon) Run(ctx context.Context) error {
 	listen := d.listen
@@ -393,8 +396,9 @@ func (d *Daemon) statusData() daemonStatus {
 
 // ---------------------------------------------------------------- 监听装配
 
-// listenDaemon 按 sockPath 建控制面监听:"tcp:host:port" 走 TCP 回环,其余走
-// 平台本地 socket(unix / Windows 退化实现,见 daemon_{unix,windows}.go)。
+// listenDaemon 按 sockPath 建控制面监听:"tcp:host:port" 走 TCP 回环(调试用),其余
+// 走平台本地 socket —— unix domain socket 或 Windows 命名管道
+// (见 daemon_unix.go、daemon_windows.go + pipe_windows.go)。
 func listenDaemon(sockPath string) (net.Listener, error) {
 	if addr, ok := strings.CutPrefix(sockPath, daemonTCPPrefix); ok {
 		return listenTCP(addr)
@@ -402,8 +406,9 @@ func listenDaemon(sockPath string) (net.Listener, error) {
 	return listenLocal(sockPath)
 }
 
-// cleanupDaemon 停机收尾:关监听;本地文件模式还要删 socket 文件(否则下次
-// 启动会撞「address already in use」,且留下一个可被误连的死文件)。
+// cleanupDaemon 停机收尾:关监听;unix 本地文件模式还要删 socket 文件(否则下次
+// 启动会撞「address already in use」,且留下一个可被误连的死文件);Windows 命名
+// 管道是内核对象、随句柄关闭消失,只关监听。
 func cleanupDaemon(sockPath string, ln net.Listener) {
 	if strings.HasPrefix(sockPath, daemonTCPPrefix) {
 		_ = ln.Close()

@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"strings"
 	"time"
 
 	"imtree/internal/frame"
@@ -51,7 +52,7 @@ type SvcRegDecl struct {
 	Name          string
 	Proto         string
 	LocalAddr     string // 节点局域网监听地址:port(SVC_REG 未单列,见 persistNodeRegistration)
-	BindConv      string // 保留位:v1 SVC_REG 无该字段,恒空
+	BindConv      string // 绑定会话 id(v1.1 可选字段;空=不绑会话)
 	RequiredScope string
 	Access        string
 	DirectHint    string
@@ -117,6 +118,37 @@ func (srv *Server) shareMember(userID string, ent *services.Entry) bool {
 	return err == nil && member
 }
 
+// svcBindConvReader services.bind_conv 取数面(由 adapters.StoreAdapter 实现)。
+// 与 shareACL 同构:api 包不 import store,取数面用最小接口断言,未装配则静默
+// 降级为「无 conv_share 放行路径」。
+type svcBindConvReader interface {
+	// ServiceBindConv 返回服务的绑定会话 id;空=未绑会话(行不存在同此)。
+	ServiceBindConv(ctx context.Context, serviceID string) (string, error)
+}
+
+// svcConvMember 服务绑群判定(§6.1「ACL 随会话」,G-5 的 conv_share 来源):
+// 服务 bind_conv 非空且请求者是该会话成员即放行 —— 与「属主」「有效 grant」
+// 并列的一条放行规则。
+//
+// 两条取数各管一件事:bind_conv 来自 services 表(服务声明侧);成员资格每次
+// 都用 conversation_members 现查(**不用缓存**),故退群后下一次连接立即失效。
+// 任一步取不到数据都回 false —— 失败方向=拒(不因存储故障放宽权限)。
+func (srv *Server) svcConvMember(userID string, ent *services.Entry) bool {
+	if srv.store == nil || ent == nil || userID == "" || ent.ID == "" {
+		return false
+	}
+	r, ok := srv.store.(svcBindConvReader)
+	if !ok {
+		return false
+	}
+	conv, err := r.ServiceBindConv(context.Background(), ent.ID)
+	if err != nil || conv == "" {
+		return false
+	}
+	member, err := srv.store.IsMember(conv, userID)
+	return err == nil && member
+}
+
 // persistNodeRegistration SVC_REG 成功后的 nodes/services/shares 落库(观测面,
 // 不影响注册结果:落库失败只记日志 —— 服务注册已是内存真相,不回滚)。
 //
@@ -139,8 +171,9 @@ func (srv *Server) persistNodeRegistration(p *frame.SvcRegPayload, registeredBy 
 		log.Printf("api: 节点注册落库失败(%s): %v", nodeID, err)
 	}
 	// 服务声明:空列表也要调(节点声明「我现在没有服务」→ 软摘除旧行)。
+	// bind_conv 先在 api 侧过一遍存在性(不存在=丢绑定继续,不拒注册)。
 	if err := st.UpsertNodeServices(context.Background(), nodeID, registeredBy,
-		svcRegDecls(p), now); err != nil {
+		srv.bindCheckedSvcDecls(svcRegDecls(p), nodeID), now); err != nil {
 		log.Printf("api: 服务声明落库失败(%s): %v", nodeID, err)
 	}
 	if len(p.Shares) == 0 {
@@ -165,8 +198,8 @@ func (srv *Server) persistNodeRegistration(p *frame.SvcRegPayload, registeredBy 
 //
 // local_addr:载荷未单列该字段,按条目 Node 子键兜底优先 "lan"(同网直连候选),
 // 否则 "addr",都没有则空串(DDL NOT NULL,空串=地址未知;不因单条残缺拒整批)。
-// bind_conv:v1 载荷无此字段,留空 —— 故 services.bind_conv 暂不写入,G-5 的
-// conv_share 来源暂不可达(已知边界,schema 申报区 A13 关联)。
+// bind_conv:v1.1 可选字段(SvcEntry.BindConv),原样搬运;空=不绑会话,旧节点
+// 不发该字段即为空 → 行为与 v1 完全一致。存在性校验在 bindCheckedSvcDecls。
 func svcRegDecls(p *frame.SvcRegPayload) []SvcRegDecl {
 	if p == nil || len(p.Services) == 0 {
 		return nil
@@ -181,12 +214,77 @@ func svcRegDecls(p *frame.SvcRegPayload) []SvcRegDecl {
 			Name:          e.Name,
 			Proto:         e.Proto,
 			LocalAddr:     nodeAddrOf(e.Node),
-			BindConv:      "", // v1 载荷未带(见上)
+			BindConv:      strings.TrimSpace(e.BindConv),
 			RequiredScope: e.RequiredScope,
 			Access:        e.Access,
 			DirectHint:    e.DirectHint,
 			Desc:          e.Desc,
 		})
+	}
+	return out
+}
+
+// sanitizeSvcBind 校验单条服务绑定,返回「可生效」的会话 id:空=不绑;非空且
+// conversations 表里存在→原样返回;不存在/取数失败→空串 + 记日志(失败方向=
+// 不绑:宁可少一条放行路径,不可凭空绑一个会话)。
+func (srv *Server) sanitizeSvcBind(nodeID, serviceID, conv string) string {
+	conv = strings.TrimSpace(conv)
+	if conv == "" {
+		return ""
+	}
+	ok, err := srv.store.ConvExists(conv)
+	switch {
+	case err != nil:
+		log.Printf("api: 服务绑定会话校验失败(%s/%s),本轮忽略绑定: %v", nodeID, serviceID, err)
+		return ""
+	case !ok:
+		log.Printf("api: 服务 %s 声明的 bind_conv=%q 不存在,忽略该绑定(注册继续)",
+			serviceID, conv)
+		return ""
+	}
+	return conv
+}
+
+// cleanSvcEntries 就地把「绑定到不存在的会话」的 bind_conv 从注册表条目里摘掉,
+// 使内存快照(SVC_LIST 的字段来源)与 DB 落库口径一致 —— 否则 SVC_LIST 会回一个
+// 谁都用不上的 bind_conv。返回摘除条数(仅用于日志/测试观测)。
+func (srv *Server) cleanSvcEntries(nodeID string, entries []frame.SvcEntry) int {
+	if srv.store == nil || len(entries) == 0 {
+		return 0
+	}
+	dropped := 0
+	for i := range entries {
+		if entries[i].BindConv == "" {
+			continue
+		}
+		// 无论校验通过与否都写回 clean:绑到不存在会话时必须**清空**字段,
+		// 否则坏绑定会留在注册表里,SVC_LIST 会把一个谁都连不上的 bind_conv
+		// 发给客户端(测试 TestCleanSvcEntriesDropsMissingConv 钉住这一点)。
+		clean := srv.sanitizeSvcBind(nodeID, entries[i].ID, entries[i].BindConv)
+		if clean == "" {
+			dropped++
+		}
+		entries[i].BindConv = clean
+	}
+	return dropped
+}
+
+// bindCheckedSvcDecls 落库前校验每条声明的 bind_conv:空=不绑(保留空串→NULL);
+// 非空必须是 conversations 表中**存在**的会话,不存在则清空绑定并记日志,
+// **不因此拒注册**(注册可用性优先),也不让一条坏绑定触发 services.bind_conv
+// 外键失败拖垮整批落库。
+//
+// 校验用会话表而非成员表:绑定对象是「会话」这个资源,存在性与成员构成无关;
+// 成员资格在每次 STREAM_OPEN/SVC_LIST 授权时动态判定(见 svcConvMember),
+// 退群立即失效。
+func (srv *Server) bindCheckedSvcDecls(decls []SvcRegDecl, nodeID string) []SvcRegDecl {
+	if len(decls) == 0 {
+		return decls
+	}
+	out := make([]SvcRegDecl, 0, len(decls))
+	for _, d := range decls {
+		d.BindConv = srv.sanitizeSvcBind(nodeID, d.ID, d.BindConv)
+		out = append(out, d)
 	}
 	return out
 }

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -178,11 +179,20 @@ func awaitAddr(d *imtreeclient.Daemon, done <-chan error, timeout time.Duration)
 // defaultSockPath 控制面默认位置:$XDG_RUNTIME_DIR(用户私有 0700 目录)优先,
 // 无则 /tmp/imtree-engine-<uid>.sock(权限靠 daemon 建 socket 后 chmod 0600)。
 func defaultSockPath() string {
+	if runtime.GOOS == "windows" {
+		// Windows 默认走命名管道(go-winio,ACL 只给当前用户);用用户名做后缀,
+		// 同一用户重复启动会撞名 → 明确报「已有实例占用」,不会静默开第二份。
+		who := os.Getenv("USERNAME")
+		if who == "" {
+			who = "default"
+		}
+		return `\\.\pipe\imtree-engine-` + who
+	}
 	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
 		return filepath.Join(dir, "imtree-engine.sock")
 	}
 	uid := os.Getuid()
-	if uid < 0 { // Windows 无 uid 语义:用 pid 区分(该平台落的是会合文件)
+	if uid < 0 { // 无 uid 语义的其他平台:用 pid 区分
 		uid = os.Getpid()
 	}
 	return filepath.Join(os.TempDir(), fmt.Sprintf("imtree-engine-%d.sock", uid))

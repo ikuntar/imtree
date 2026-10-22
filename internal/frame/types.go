@@ -366,6 +366,12 @@ type SvcEntry struct {
 	DirectHint    string         `json:"direct_hint,omitempty"` // lan|relay;缺省 relay
 	Limits        map[string]any `json:"limits,omitempty"`
 	Desc          string         `json:"desc,omitempty"` // 人类描述,永不参与鉴权
+	// BindConv 可选(v1.1 只增字段):把该服务绑定到一个会话,该会话成员即可
+	// 连接(与「属主」「有效 grant」并列的第三条放行路径,G-5 conv_share 来源)。
+	// 空=不绑会话(行为与 v1 完全一致);非空必须是**存在**的会话 id —— 服务端
+	// 在落库前用 conversations 表校验,不存在则忽略该绑定并记日志,**不因此拒
+	// 注册**(注册可用性优先)。旧节点不发该字段 → 零行为变化。
+	BindConv string `json:"bind_conv,omitempty"`
 }
 
 // SvcShare SVC_REG 可选共享目录声明(只增字段,不改既有语义)。

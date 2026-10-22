@@ -261,6 +261,8 @@ initiate ──▶ uploading ──(complete+sha256 校验通过)──▶ ready
 - 节点侧:`SVC_REG` 上报本节点全部服务条目;变更(增/删/改)重发全量或增量(v1 冻结:全量覆盖,node 每次注册带完整 services 数组,幂等)。
 - 节点断线:其服务在 SVC_LIST 中标 `node.online=false`(保留条目,发现不消失);节点证书到期不续签=永久吊销。
 
+> **v1.1 可选字段 `bind_conv`(只增,向后兼容)**:`SVC_REG.services[]` 条目可带 `bind_conv`(会话 id),把该服务的 ACL 绑到一个会话。空/缺省 = 不绑会话,行为与 v1 **完全一致**;非空且调用者是该会话成员 → 允许连接,这是与「属主」「有效 `svc:connect` 授权」并列的**第三条放行规则**(G-5 的 `conv_share` 来源)。服务端落库前用**会话表**校验该 id 存在:不存在则忽略该绑定并记日志,**不因此拒绝注册**(注册可用性优先);成员资格**每次连接时动态判定**,退群立即失效(存量连接不断,§6.2 ACL 变更语义)。`svc_schema` 不变(=1),旧节点不发该字段、旧客户端忽略未知字段即可。节点侧配置:`node_service_binds`(`{"node:webdav":"c-xxxx"}`),或环境变量 `IMTREE_SVC_BINDS` 的同形 JSON。
+
 ### 6.2 流路径
 1. 客户端 `STREAM_OPEN(stream_id, service_id)` → 网关验 grant/scope(`svc:connect`)+会话 ACL;
 2. 通过 → 回 `ACK(rid_ref)`;网关经该节点的 yamux 隧道开出数据流,把 stream_id 绑定到该隧道流;
@@ -285,12 +287,15 @@ initiate ──▶ uploading ──(complete+sha256 校验通过)──▶ ready
       "access": "conv|public_invited",
       "direct_hint": "lan|relay",
       "limits": { "rps": 0, "conns": 0 },
-      "desc": "人类描述,永不参与鉴权"
+      "desc": "人类描述,永不参与鉴权",
+      "bind_conv": "v1.1 可选:绑定会话 id(空/缺省=不绑会话)"
     }
   ]
 }
 ```
 原则(逐条冻结):id 稳定 name 可弃;机器执行字段全在 spec 区且**缺省=最安全**(缺 limits=按全局默认、缺 direct_hint=relay、未知 proto=不可用);desc 等描述字段永不参与鉴权;经现有会话帧拉取,带 **svc_schema 兼容窗**:客户端必须忽略未知字段、对未知 enum 值取最安全缺省;schema 不兼容变更才升 svc_schema 号。well-known HTTP 发现二期且必带鉴权。
+
+> **v1.1 可选字段说明**:`bind_conv` 是**只增字段**,不升 `svc_schema`。语义与 §6.1 同:空/缺省 = 不绑会话(信封字节与 v1 一致);非空 = 仅该会话成员可连接。客户端可原样透传用于「按群分享」展示,但**机器不得据此自行放行**——授权裁决在网关(`STREAM_OPEN`),SVC_LIST 只回调用者已可连接的服务。
 
 ## 7. 错误码表(统一 `ERR_*` 命名)
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -59,6 +60,7 @@ func Default() *Config {
 		AgentMaxTTL:         Duration{1 * time.Hour},       // agent TTL≤1h(Q11)
 		InviteTTL:           Duration{7 * 24 * time.Hour},  // 邀请码 7d(Q10)
 		IdempotencyWindow:   Duration{30 * 24 * time.Hour}, // client_msg_id 幂等窗 30d(§4.2)
+		RetractWindow:       Duration{120 * time.Second},   // 作者撤回窗口 120s(G-14)
 	}
 
 	// ---- Q12 消息上限:body ≤4000 rune、附件 ≤8、整条 ≤64KB ----
@@ -142,6 +144,18 @@ func Load(path string) (*Config, error) {
 	// 关键运维字段的环境变量兜底(容器部署常用)
 	if v := os.Getenv("IMTREE_LISTEN_ADDR"); v != "" {
 		cfg.ListenAddr = v
+	}
+
+	// 节点侧服务绑群(v1.1 可选字段 bind_conv):IMTREE_SVC_BINDS 为 JSON 对象,
+	// 形如 {"node:webdav":"c-xxxx"};整体覆盖配置文件里的 node_service_binds。
+	// 解析失败=启动失败(配置打错必须立刻暴露,而不是静默退回「不绑会话」)。
+	if v := strings.TrimSpace(os.Getenv("IMTREE_SVC_BINDS")); v != "" {
+		binds := map[string]string{}
+		if err := json.Unmarshal([]byte(v), &binds); err != nil {
+			return nil, fmt.Errorf("解析 IMTREE_SVC_BINDS 失败(需 JSON 对象,"+
+				`如 {"node:webdav":"c-xxxx"}): %w`, err)
+		}
+		cfg.NodeServiceBinds = binds
 	}
 
 	if err := cfg.Validate(); err != nil {

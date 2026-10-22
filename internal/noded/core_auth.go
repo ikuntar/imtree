@@ -2,11 +2,14 @@
 package noded
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sort"
+	"strings"
 
 	"imtree/internal/frame"
 )
@@ -47,9 +50,30 @@ func (n *NodeCore) buildAuthPayload() frame.AuthPayload {
 	}
 }
 
+// svcBinds 解析「服务 → 绑定会话」表:SvcBinds(装配处从 config.node_service_binds
+// 填入)优先;未填则读环境变量 IMTREE_SVC_BINDS(JSON 对象)。返回 nil=不绑任何
+// 会话(SVC_REG 各条 bind_conv 空 → 帧里省略该字段 → 云端行为与 v1 一致)。
+// 解析失败只记日志并按「不绑」处理:绑群是可选增强,坏配置不得拖住服务注册。
+func (n *NodeCore) svcBinds() map[string]string {
+	if len(n.SvcBinds) > 0 {
+		return n.SvcBinds
+	}
+	raw := strings.TrimSpace(os.Getenv("IMTREE_SVC_BINDS"))
+	if raw == "" {
+		return nil
+	}
+	out := map[string]string{}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		n.logger().Warn("noded: IMTREE_SVC_BINDS 解析失败,本轮按「不绑会话」处理", "err", err)
+		return nil
+	}
+	return out
+}
+
 // svcReg 全量覆盖式服务注册(§6.1;幂等),等 ACK。
 // service_id 形如 "node:<名字>"(配置键原样),Proto 固定 tcp(本地地址=TCP)。
 func (n *NodeCore) svcReg(ctrl net.Conn, rid *ridRef) error {
+	binds := n.svcBinds()
 	ids := make([]string, 0, len(n.Services))
 	for id := range n.Services {
 		ids = append(ids, id)
@@ -73,7 +97,11 @@ func (n *NodeCore) svcReg(ctrl net.Conn, rid *ridRef) error {
 		if pr := n.SvcProto[id]; pr != "" {
 			proto = pr
 		}
-		entries = append(entries, frame.SvcEntry{ID: id, Proto: proto, Node: node, DirectHint: hint})
+		// 绑群(v1.1 可选):SvcBinds 命中则带 bind_conv,空则字段被 omitempty 省略,
+		// 帧字节与 v1 完全一致(旧云端不认该字段也能正常解析)。
+		bind := strings.TrimSpace(binds[id])
+		entries = append(entries, frame.SvcEntry{ID: id, Proto: proto, Node: node,
+			DirectHint: hint, BindConv: bind})
 	}
 	nodeID := n.NodeID
 	ridNow := rid.rid()

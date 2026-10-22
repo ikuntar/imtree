@@ -58,6 +58,13 @@ type Config struct {
 	BWLimit        BWLimit  `json:"bw_limit"`   // PARAMS Q15 三层字节限速(节点档出口)
 	Backup         Backup   `json:"backup"`     // PARAMS 运维节:定时冷备周期/保留份数
 	Shutdown       Duration `json:"shutdown_timeout"`
+
+	// NodeServiceBinds 节点侧「服务 → 绑定会话」配置(节点程序读,imtreed 不使用):
+	// map[service_id]conv_id,如 {"node:webdav":"c-xxxx"}。命中的服务在 SVC_REG
+	// 条目里带 v1.1 可选字段 bind_conv(该会话成员即可连接);缺省/空值=不绑会话,
+	// 与 v1 行为完全一致。环境变量 IMTREE_SVC_BINDS(同形 JSON)可整体覆盖。
+	// 仅影响节点进程装配(见 internal/noded),不进任何鉴权判定。
+	NodeServiceBinds map[string]string `json:"node_service_binds,omitempty"`
 }
 
 // Disk —— PARAMS Q14 水位阈值:75 提示 / 85(或<4G)预测告警 /
@@ -121,6 +128,9 @@ type Tokens struct {
 	AgentMaxTTL         Duration `json:"agent_max_ttl"`         // 1h(agent≤1h,Q11/§3.2)
 	InviteTTL           Duration `json:"invite_ttl"`            // 7d(Q10)
 	IdempotencyWindow   Duration `json:"idempotency_window"`    // 30d client_msg_id 幂等窗(§4.2)
+	// RetractWindow 作者撤回窗口(G-14 拍板:120s)。管理员撤他人消息不受此限。
+	// ≤0 视为用协议缺省(api.RetractWindowDefaultSecs),不在此处夹取。
+	RetractWindow Duration `json:"retract_window"`
 }
 
 // Messages —— PARAMS Q12:body ≤4000 rune(超长拒收不拆分)、

@@ -190,6 +190,24 @@ func (d *DB) RevokeMessage(ctx context.Context, convID string, targetSeq int64, 
 	})
 }
 
+// MessageMeta 取撤回授权所需的目标行元信息(sender/创建时间/kind)。
+//
+// 为什么单独一条:撤回的授权规则是「作者(120 秒内)或管理员」,必须在改写墓碑
+// **之前**判定;把判定所需的最小列单独读出,避免在 store 层掺入角色/策略。
+// 目标行不存在 → found=false(上层按 ERR_MSG_NOT_FOUND 处理)。
+func (d *DB) MessageMeta(ctx context.Context, convID string, seq int64) (senderID string, createdAt int64, found bool, err error) {
+	var s sql.NullString
+	e := d.QueryRow(ctx, `SELECT sender_id, created_at FROM messages WHERE conv_id=? AND seq=?`,
+		convID, seq).Scan(&s, &createdAt)
+	if errors.Is(e, sql.ErrNoRows) {
+		return "", 0, false, nil
+	}
+	if e != nil {
+		return "", 0, false, fmt.Errorf("store: 读消息元信息(seq=%d): %w", seq, e)
+	}
+	return s.String, createdAt, true, nil // 系统消息 sender_id 为 NULL → 空串(无人是作者)
+}
+
 // EditMessage 编辑 = 原地 UPDATE(§4.3,Q12「单真相,不用 Matrix 追加式」):
 // 不产生新 seq、不改 client_msg_id;仅原 sender 可编辑。单写队列内先探测目标行
 // (存在性/作者/当前 head/edit_count),再条件 UPDATE(WHERE conv_id+seq+sender_id);
