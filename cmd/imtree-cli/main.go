@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -99,6 +100,7 @@ func runDaemon(args []string) error {
 	sock := fs.String("sock", "", "控制面:unix socket 路径或 tcp:127.0.0.1:0(或 IMTREE_SOCK)")
 	l1 := fs.String("l1", "", "一次性 L1 码(或 IMTREE_L1;--state 已有 refresh 时可省)")
 	device := fs.String("device", "", "稳定设备号(或 IMTREE_DEVICE_ID)")
+	parentPID := fs.Int("parent-pid", 0, "父进程看门(0=关;或 IMTREE_PARENT_PID):父进程消失后引擎自行退出")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -112,6 +114,7 @@ func runDaemon(args []string) error {
 		Logger:    slog.Default(),
 		// 引擎事件转 slog(留痕在日志):不给 OnEvent 时引擎会往 stdout 打人读文本,
 		// 会污染「地址 + PID」那一行——守护模式下 stdout 只留给地址,便于脚本抓。
+		ParentPID: envInt(*parentPID, "IMTREE_PARENT_PID"),
 		OnEvent: func(ev imtreeclient.Event) {
 			slog.Info("引擎事件", "kind", ev.Kind, "state", ev.State, "service", ev.ServiceID,
 				"local_addr", ev.LocalAddr, "reason", ev.Reason)
@@ -209,6 +212,19 @@ func storeHasRefresh(st imtreeclient.StateStore) bool {
 		return false
 	}
 	return s.Refresh != ""
+}
+
+// envInt 整数环境变量兜底:flag>0 直接用,否则读 IMTREE_*,解析失败按 0(关闭)。
+func envInt(flagVal int, envKey string) int {
+	if flagVal > 0 {
+		return flagVal
+	}
+	if v := os.Getenv(envKey); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
 }
 
 // envOr 环境变量兜底:flag 留空取 IMTREE_*,再留空取 def。

@@ -13,6 +13,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -451,5 +452,43 @@ func TestDaemonTCPMode(t *testing.T) {
 	}
 	if _, err := NewDaemon(Config{}, "tcp:not-a-port"); err == nil {
 		t.Fatal("非法 TCP 地址应在 NewDaemon 被拒")
+	}
+}
+
+// TestDaemonMapFixedPort 控制面 map 带 port:指定即得该端口,占用时明确失败。
+func TestDaemonMapFixedPort(t *testing.T) {
+	fc := newFakeCloud(t)
+	h := startDaemonAt(t, fc, "tcp:127.0.0.1:0")
+	// tcp: 模式:按 Addr() 直接拨回环
+	deadline := time.Now().Add(3 * time.Second)
+	var conn net.Conn
+	var derr error
+	for time.Now().Before(deadline) {
+		conn, derr = net.DialTimeout("tcp", h.d.Addr(), 200*time.Millisecond)
+		if derr == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if derr != nil {
+		t.Fatalf("拨控制面 TCP: %v", derr)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	dc := &daemonConn{c: conn, r: bufio.NewReader(conn)}
+	dc.waitService(t, "node:echo")
+
+	port := freePort(t)
+	res := dc.do(t, fmt.Sprintf(`{"cmd":"map","service_id":"node:echo","port":%d}`, port))
+	if !res.OK {
+		t.Fatalf("map 指定端口应 ok,得到 %+v", res)
+	}
+	var mp struct {
+		LocalAddr string `json:"local_addr"`
+	}
+	if err := json.Unmarshal(res.Data, &mp); err != nil {
+		t.Fatalf("map data 非法: %v", err)
+	}
+	if want := fmt.Sprintf("127.0.0.1:%d", port); mp.LocalAddr != want {
+		t.Fatalf("应得到 %s,实际 %s", want, mp.LocalAddr)
 	}
 }

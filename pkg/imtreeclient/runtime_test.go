@@ -128,7 +128,7 @@ func mappingOf(st Status, svcID string) (string, bool) {
 // mustMap Map 并要求成功,返回地址。
 func mustMap(t *testing.T, c *Client, svcID string) string {
 	t.Helper()
-	addr, err := c.Map(svcID)
+	addr, err := c.Map(svcID, 0)
 	if err != nil {
 		t.Fatalf("Map %s: %v", svcID, err)
 	}
@@ -193,7 +193,7 @@ func TestRuntimeMapAndStatus(t *testing.T) {
 	}
 
 	// 幂等:回同一地址、不新建监听(映射表仍 1 条)
-	again, err := c.Map("node:echo")
+	again, err := c.Map("node:echo", 0)
 	if err != nil {
 		t.Fatalf("重复 Map 不应报错: %v", err)
 	}
@@ -250,7 +250,7 @@ func TestRuntimeMapUnknownService(t *testing.T) {
 	runClient(t, c)
 	waitReady(t, c)
 
-	if _, err := c.Map("node:nope"); err == nil || !strings.Contains(err.Error(), "服务不可用") {
+	if _, err := c.Map("node:nope", 0); err == nil || !strings.Contains(err.Error(), "服务不可用") {
 		t.Fatalf("Map 未知服务应报「服务不可用」,实际 %v", err)
 	}
 	if n := len(c.Status().Mappings); n != 0 {
@@ -368,5 +368,73 @@ func TestRuntimeMappingSurvivesReconnect(t *testing.T) {
 	fc.mu.Unlock()
 	if n < 2 {
 		t.Fatalf("应至少认证 2 次(首连+重连),实际 %d", n)
+	}
+}
+
+// TestRuntimeMapFixedPort 指定端口(G-2 第二批需求):Map(svc, port) 得到该端口;
+// 同一服务改端口必须明确报错(不静默返回旧地址);port=0 仍自动分配。
+func TestRuntimeMapFixedPort(t *testing.T) {
+	fc := newFakeCloud(t)
+	c := newTestClient(fc, nil)
+	runClient(t, c)
+	waitReady(t, c)
+
+	port := freePort(t)
+	addr, err := c.Map("node:echo", port)
+	if err != nil {
+		t.Fatalf("指定端口 Map: %v", err)
+	}
+	if want := "127.0.0.1:" + strconv.Itoa(port); addr != want {
+		t.Fatalf("应得到 %s,实际 %s", want, addr)
+	}
+
+	// 改端口:明确报错且不动已有映射。
+	other := freePort(t)
+	if _, err := c.Map("node:echo", other); err == nil || !strings.Contains(err.Error(), "已映射") {
+		t.Fatalf("换端口应报「已映射」,实际 err=%v", err)
+	}
+	if got, ok := mappingOf(c.Status(), "node:echo"); !ok || got != addr {
+		t.Fatalf("报错后映射应保持 %s,实际 %s(存在=%v)", addr, got, ok)
+	}
+
+	// 同服务同端口:幂等成功。
+	if again, err := c.Map("node:echo", port); err != nil || again != addr {
+		t.Fatalf("同端口重复 Map 应幂等,%s / %v", again, err)
+	}
+}
+
+// TestRuntimeMapPortBusy 端口被外部占用:返回监听错误,不留半个映射。
+func TestRuntimeMapPortBusy(t *testing.T) {
+	fc := newFakeCloud(t)
+	c := newTestClient(fc, nil)
+	runClient(t, c)
+	waitReady(t, c)
+
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("占端口: %v", err)
+	}
+	defer busy.Close()
+	port := busy.Addr().(*net.TCPAddr).Port
+
+	if _, err := c.Map("node:echo", port); err == nil || !strings.Contains(err.Error(), "监听") {
+		t.Fatalf("占用端口应报监听失败,实际 err=%v", err)
+	}
+	if _, ok := mappingOf(c.Status(), "node:echo"); ok {
+		t.Fatal("监听失败不应留下映射")
+	}
+}
+
+// TestRuntimeMapInvalidPort 越界端口直接拒绝(不落到 net.Listen)。
+func TestRuntimeMapInvalidPort(t *testing.T) {
+	fc := newFakeCloud(t)
+	c := newTestClient(fc, nil)
+	runClient(t, c)
+	waitReady(t, c)
+	if _, err := c.Map("node:echo", 70000); err == nil || !strings.Contains(err.Error(), "非法") {
+		t.Fatalf("越界端口应报非法,实际 err=%v", err)
+	}
+	if _, err := c.Map("node:echo", -1); err == nil {
+		t.Fatal("负端口应报错")
 	}
 }

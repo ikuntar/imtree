@@ -18,7 +18,9 @@
 //
 //	→ {"cmd":"status"}                            ← {"ok":true,"data":{"state":"online","device_id":"…","services":[…],"mappings":[…]}}
 //	→ {"cmd":"services"}                          ← {"ok":true,"data":{"services":["node:webdav"]}}
-//	→ {"cmd":"map","service_id":"node:webdav"}    ← {"ok":true,"data":{"service_id":"node:webdav","local_addr":"127.0.0.1:41234"}}
+//	→ {"cmd":"map","service_id":"node:webdav","port":0}
+//	   ← {"ok":true,"data":{"service_id":"node:webdav","local_addr":"127.0.0.1:41234"}}
+//	   port 可省(=0 自动分配);1-65535 = 固定本地端口
 //	→ {"cmd":"unmap","service_id":"node:webdav"}  ← {"ok":true,"data":{"service_id":"node:webdav","unmapped":true}}
 //	→ {"cmd":"stop"}                              ← {"ok":true,"data":{"stopping":true}}(随后进程优雅退出)
 //	未知 cmd / 缺 service_id / 非法 JSON / 超长行  ← {"ok":false,"error":"…"}(非法 JSON 与超长行回完即断)
@@ -35,6 +37,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -61,6 +64,10 @@ type Config struct {
 	// OnEvent 引擎事件回调(可空):控制面本身不消费事件,留给宿主在进程内挂
 	// 「事件 → socket 推送」的扩展;nil 时引擎退回人读 stdout 打印。
 	OnEvent func(Event)
+	// ParentPID 父进程看门(0=不看门):宿主进程消失后引擎自行退出,避免
+	// Android 上 App 被回收后留下孤儿引擎(继续占会话/端口,下次启动撞「第二实例」)。
+	// 目前仅 unix/Android 支持;Windows 见到非 0 会在 NewDaemon 直接报错。
+	ParentPID int
 
 	// testDial 仅供包内测试注入假云端拨号(不经 TLS)。生产路径恒为 nil。
 	testDial func(ctx context.Context) (net.Conn, error)
@@ -79,6 +86,7 @@ func (cfg Config) client() *Client {
 		Mappings:    cfg.Mappings,
 		Logger:      cfg.Logger,
 		OnEvent:     cfg.OnEvent,
+		ParentPID:   cfg.ParentPID,
 		testDial:    cfg.testDial,
 	}
 }
@@ -111,6 +119,9 @@ type Daemon struct {
 func NewDaemon(cfg Config, sockPath string) (*Daemon, error) {
 	if strings.TrimSpace(sockPath) == "" {
 		return nil, errors.New("imtreeclient: daemon 控制面地址为空")
+	}
+	if cfg.ParentPID > 0 && !parentWatchSupported {
+		return nil, errors.New("imtreeclient: 当前平台不支持父进程看门(--parent-pid)")
 	}
 	if addr, ok := strings.CutPrefix(sockPath, daemonTCPPrefix); ok {
 		if _, _, err := net.SplitHostPort(addr); err != nil {
@@ -156,6 +167,25 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if pid := d.client.ParentPID; pid > 0 {
+		// 父进程看门:1s 一次探测;父进程消失即走与 stop 命令同一条优雅停机路径。
+		go func() {
+			tk := time.NewTicker(time.Second)
+			defer tk.Stop()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case <-tk.C:
+					if !parentAlive(pid) {
+						d.client.logger().Warn("imtreeclient: 父进程已消失,引擎自行退出", "parent_pid", pid)
+						d.requestStop()
+						return
+					}
+				}
+			}
+		}()
+	}
 	engineDone := make(chan struct{})
 	go func() {
 		defer close(engineDone)
@@ -245,6 +275,8 @@ func (d *Daemon) requestStop() {
 type daemonRequest struct {
 	Cmd       string `json:"cmd"`        // status|services|map|unmap|stop
 	ServiceID string `json:"service_id"` // map/unmap 必填
+	// Port 仅 map 用:0/缺省=自动分配;1-65535=固定本地端口(桌面壳做书签/固定地址)。
+	Port int `json:"port,omitempty"`
 }
 
 // daemonResponse 一条响应(每行一个 JSON)。失败时 data 省略、error 非空。
@@ -343,7 +375,7 @@ func (d *Daemon) handle(line []byte) (daemonResponse, daemonAction) {
 		if req.ServiceID == "" {
 			return daemonResponse{Error: "map: 缺 service_id"}, daemonContinue
 		}
-		addr, err := d.client.Map(req.ServiceID)
+		addr, err := d.client.Map(req.ServiceID, req.Port)
 		if err != nil {
 			return daemonResponse{Error: err.Error()}, daemonContinue
 		}

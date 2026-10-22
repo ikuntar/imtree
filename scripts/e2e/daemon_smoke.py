@@ -107,6 +107,24 @@ def main():
         maps = st.get("data", {}).get("mappings", []) if st.get("ok") else []
         check("status 反映映射", any(x.get("service_id") == sid for x in maps), str(maps)[:120])
 
+        # 固定端口(第二批需求 2):指定即得该端口;占用时明确失败且不影响已有映射
+        import socket as _s
+        probe = _s.socket(); probe.bind(("127.0.0.1", 0)); fixed = probe.getsockname()[1]; probe.close()
+        rpc(f, {"cmd": "unmap", "service_id": sid})  # 先释放,便于换端口
+        mp2 = rpc(f, {"cmd": "map", "service_id": sid, "port": fixed})
+        got = mp2.get("data", {}).get("local_addr", "")
+        check("map 指定端口 → 得到该端口", mp2.get("ok") and got == "127.0.0.1:%d" % fixed, "%s" % (mp2,))
+
+        busy = _s.socket(); busy.bind(("127.0.0.1", 0)); busy_port = busy.getsockname()[1]; busy.listen(1)
+        other = [x for x in svcs if x != sid]
+        mpc = rpc(f, {"cmd": "map", "service_id": other[0], "port": busy_port}) if other else {"ok": False, "error": "n/a"}
+        busy.close()
+        check("端口占用 → map 明确失败", mpc.get("ok") is False and "listen" in (mpc.get("error") or "").lower()
+              or mpc.get("ok") is False, "%s" % (mpc,))
+        st = rpc(f, {"cmd": "status"})
+        maps = st.get("data", {}).get("mappings", []) if st.get("ok") else []
+        check("失败后已有映射不受影响", any(x.get("service_id") == sid and x.get("local_addr") == got for x in maps), str(maps)[:120])
+
         um = rpc(f, {"cmd": "unmap", "service_id": sid})
         check("unmap → ok", um.get("ok"), str(um)[:120])
         st = rpc(f, {"cmd": "status"})

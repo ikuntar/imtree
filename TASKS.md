@@ -23,6 +23,15 @@
 - [x] G-14 撤回授权落地(2026-10-22):修**安全缺口**——此前撤回不做任何授权判定(任何成员可撤他人消息)。现作者本人 120s 内(可配 `tokens.retract_window`)/管理员不限时,其余 403;目标不存在 404;编辑仍仅作者
 - [ ] schema 评审:`services.bind_conv` 是 `ON DELETE CASCADE` —— 删会话会**连带删服务行**(而非只清绑定),需评估改 SET NULL 或应用层先解绑
 
+## 第二批前端来件(BACKEND-CHANGES-2026-10-22,全部处置完毕)
+- [x] #1 投递帧 rid=0(P1,协议不变量):`deliver()` 复制帧头并置 0;单测钉住接收方 rid==0,发送方 ACK 仍带原 rid——2026-10-22
+- [x] #2 `Map(serviceID, port)` 指定本地端口(0=自动):冲突明确报错且不动已有映射;daemon `map` 支持可选 `port`;e2e 补固定端口/占用两例——2026-10-22
+- [x] #3 `db/schema.sql` 的 `users.name` 注释改为「唯一(ux_users_name)」——2026-10-22
+- [x] #4 module 路径:答复**暂不做**(自用 replace + tag;CI 需 checkout 后端),触发条件写进 BACKEND-GAPS 决定 12——2026-10-22
+- [x] #5a `--parent-pid` 父进程看门(unix/Android 支持,Windows 装配期显式拒绝);实测父进程死后 ≤1s 退出——2026-10-22
+- [x] #5b `make release` 增 `android/arm64`(仅 cli,矩阵 16 件)——2026-10-22
+- [x] #6 安卓回环可见性落档(DESIGN 监听绑定 + RUNBOOK 守护模式节)——2026-10-22
+
 ## P0 设计完善(当前)
 - [x] 多方验证 Q1-Q16 完成,拍板值落 docs/PARAMS.md(2026-10-12,5 路一般解调研)
 - [x] L2 长会话凭证生命周期拍板:access 2h+refresh 7d 滑动/重用检测,见 PARAMS.md「凭证与 PKI」

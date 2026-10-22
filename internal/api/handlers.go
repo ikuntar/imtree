@@ -562,12 +562,17 @@ func (srv *Server) deliver(conv string, fr *frame.Frame, skip *Session) {
 	if err != nil {
 		return
 	}
+	// 广播投递帧 rid 恒 0(PROTOCOL §2.1:rid=0 保留给无请求关联的服务端主动帧;
+	// 跨连接投递必须复制并改写 RID)。此前原样转发发送方的 rid,接收端会把自己
+	// 某次请求的 rid 与投递帧撞号,把别人的消息误判成应答(前端已实测复现)。
+	// 载荷只读,可共享底层数组;每次投递一份独立帧头,避免同一指针被多会话排队后
+	// 被任何一方改写。
 	for _, id := range ids {
 		for _, s := range srv.registry.SessionsOf(id) {
 			if s == skip {
 				continue
 			}
-			s.Enqueue(fr)
+			s.Enqueue(&frame.Frame{Header: frame.Header{Ver: fr.Ver, Type: fr.Type, Flags: fr.Flags, RID: 0}, Payload: fr.Payload})
 		}
 	}
 }

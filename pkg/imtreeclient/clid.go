@@ -53,8 +53,10 @@ type Client struct {
 	L1Code   string            // 管理员签发的一次性 L1 码(首用;换 refresh 后可续)
 	DeviceID string            // 稳定设备号(显式配置优先;留空=从 Store 恢复,再空则生成 eng-<hex16>)
 	Mappings map[string]string // service_id(形如 "node:webdav")→ 本地端口
-	ListOnly bool              // true=只打印服务表,不起映射(--list)
-	Logger   *slog.Logger      // nil = slog.Default()
+	// ParentPID 父进程看门(0=关;daemon 模式由宿主传入):父进程消失后引擎自行退出。
+	ParentPID int
+	ListOnly  bool         // true=只打印服务表,不起映射(--list)
+	Logger    *slog.Logger // nil = slog.Default()
 	// OnEvent 结构化事件回调(桌面壳/Android/CLI 各自格式化展示;契约见 events.go)。
 	// nil = 不回调:引擎退回旧的人读 stdout 打印(向后兼容,文本与旧版一致)。
 	// 回调在引擎当前上下文同步执行——必须快速返回,且可能被多个 goroutine 并发调用

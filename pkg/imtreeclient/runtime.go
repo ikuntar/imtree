@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 
 	"imtree/internal/frame"
@@ -181,16 +183,25 @@ func (c *Client) upstream() *upstream {
 // Map 为 serviceID 起一条本地回环监听并立即返回真实地址(127.0.0.1:<端口>)。
 //
 //   - 服务须在最近一次 SVC_LIST 里,否则返回含「服务不可用」的错误;
-//   - 幂等:同一服务重复 Map 返回既有地址,不新建监听、不重复发事件;
+//   - port=0 自动分配(与原行为一致),1-65535 指定端口(冲突时返回监听错误,不动已有映射);
+//   - 幂等:同一服务 + 同一端口重复 Map 返回既有地址,不新建监听、不重复发事件;
 //   - 监听属于宿主:会话断开/重连不影响它,只是暂无上游(新连接会被关)。
-func (c *Client) Map(serviceID string) (string, error) {
+func (c *Client) Map(serviceID string, port int) (string, error) {
+	if port < 0 || port > 65535 {
+		return "", fmt.Errorf("本地端口非法: %d(0=自动分配,1-65535=指定)", port)
+	}
 	if addr, ok := c.mappingAddr(serviceID); ok {
-		return addr, nil // 幂等:已在映射中,直接回既有地址
+		// 幂等:同一服务重复 Map 返回既有地址;但若这次要求了不同端口,静默返回旧
+		// 地址会让宿主以为换端口成功了 —— 明确报错,由宿主先 Unmap 再 Map。
+		if port != 0 && !strings.HasSuffix(addr, ":"+strconv.Itoa(port)) {
+			return "", fmt.Errorf("%s 已映射到 %s,与请求端口 %d 不同;先 Unmap 再 Map", serviceID, addr, port)
+		}
+		return addr, nil
 	}
 	if !c.serviceAvailable(serviceID) {
 		return "", fmt.Errorf("服务不可用: %s 不在最近一次 SVC_LIST 内", serviceID)
 	}
-	return c.startMapping(serviceID, "0")
+	return c.startMapping(serviceID, strconv.Itoa(port))
 }
 
 // Unmap 关闭该服务的本地监听并从映射表摘除;端口 0 由内核分配的地址随即释放,

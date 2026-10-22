@@ -53,7 +53,7 @@
 -- ----------------------------------------------------------------------------
 CREATE TABLE users (
   id           TEXT PRIMARY KEY,               -- 应用生成 UUID/ULID
-  name         TEXT NOT NULL,                  -- 展示名;唯一性裁决未定,不加 UNIQUE
+  name         TEXT NOT NULL,                  -- 展示名;**唯一**(ux_users_name,2026-10-21 G-17 拍板:重名建号 409、存量重名拒绝启动)
   pass_hash    TEXT NOT NULL,                  -- argon2id/bcrypt 编码串,格式由应用约定
   role         TEXT NOT NULL DEFAULT 'member'
                CHECK (role IN ('admin','member')),

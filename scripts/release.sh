@@ -10,12 +10,17 @@ VERSION=${VERSION:-$(git describe --tags --always 2>/dev/null || echo dev)}
 DIST=dist
 BINS="imtree-cli imtree-node imtree-certgen"
 TARGETS="linux/amd64 linux/arm64 windows/amd64 darwin/amd64 darwin/arm64"
+# 安卓只要引擎小客户端(守护模式随 APK 分发,作为 lib<name>.so 落地);
+# node/certgen 在手机上没有使用场景,不产 android 件。
+CLI_EXTRA_TARGETS="android/arm64"
 
 rm -rf "$DIST"
 mkdir -p "$DIST"
 
 for bin in $BINS; do
-  for target in $TARGETS; do
+  targets="$TARGETS"
+  [ "$bin" = "imtree-cli" ] && targets="$TARGETS $CLI_EXTRA_TARGETS"
+  for target in $targets; do
     os=${target%/*}
     arch=${target#*/}
     ext=""
