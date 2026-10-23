@@ -7,7 +7,7 @@
 //   - GC 就绪宽限 GCReadyGrace 默认 48h(TV-09 拨钟 49h 触发回收,与任务书一致)。
 //   - gc.logf 签名 func(format string, args ...any);gc.Once(ctx) 返回回收数 int。
 //   - GET /files/{id}:uploading→409,deleted→410,ready→200 体;
-//     故 status=ready/deleted 分别以 200/410+ERR_FILE_RECYCLED 观测。
+//     故 status=ready/deleted 分别以 200/410+ERR_FILE_DELETED 观测(墓碑统一码)。
 package files
 
 import (
@@ -272,8 +272,8 @@ func TestTV09HoldGCImmune(t *testing.T) {
 	if code, _ := do(t, h, http.MethodGet, "/files/"+f1, "u1", nil); code != http.StatusOK {
 		t.Fatalf("F1 hold 中应存活(TV-09),实际 %d", code)
 	}
-	if code, body := do(t, h, http.MethodGet, "/files/"+f2, "u1", nil); code != http.StatusGone || errCode(t, body) != ErrFileRecycled {
-		t.Fatalf("F2 应 410+ERR_FILE_RECYCLED,实际 %d %s", code, body)
+	if code, body := do(t, h, http.MethodGet, "/files/"+f2, "u1", nil); code != http.StatusGone || errCode(t, body) != ErrFileDeleted {
+		t.Fatalf("F2 应 410+ERR_FILE_DELETED,实际 %d %s", code, body)
 	}
 }
 
@@ -302,8 +302,8 @@ func TestDownloadStateGuards(t *testing.T) {
 	gc.logf = func(string, ...any) {}
 	gc.Once(context.Background())
 	code, body = do(t, h, http.MethodGet, "/files/"+id, "u1", nil)
-	if code != http.StatusGone || errCode(t, body) != ErrFileRecycled {
-		t.Fatalf("deleted 下载:期望 410+ERR_FILE_RECYCLED,实际 %d %s", code, body)
+	if code != http.StatusGone || errCode(t, body) != ErrFileDeleted {
+		t.Fatalf("deleted 下载:期望 410+ERR_FILE_DELETED,实际 %d %s", code, body)
 	}
 }
 
@@ -427,7 +427,7 @@ func TestGCCompleteRaceKeepsMain(t *testing.T) {
 }
 
 // TestGCReapsExpiredUploading GC 对超 24h 未完成的 uploading 仍应正常回收(抢占成功),
-// 且回收后行=deleted、下载 410+ERR_UPLOAD_EXPIRED——防止抢占过度拦截正常回收。
+// 且回收后行=deleted、下载 410+ERR_FILE_DELETED——防止抢占过度拦截正常回收。
 func TestGCReapsExpiredUploading(t *testing.T) {
 	h, db := newHandler(t, nil)
 	now := clockOf(t, h)
@@ -451,7 +451,7 @@ func TestGCReapsExpiredUploading(t *testing.T) {
 	if st != "deleted" {
 		t.Fatalf("回收后应 deleted,实际 %q", st)
 	}
-	if code, body := do(t, h, http.MethodGet, "/files/"+id, "u1", nil); code != http.StatusGone || errCode(t, body) != ErrUploadExpired {
-		t.Fatalf("回收后下载应 410+ERR_UPLOAD_EXPIRED,实际 %d %s", code, body)
+	if code, body := do(t, h, http.MethodGet, "/files/"+id, "u1", nil); code != http.StatusGone || errCode(t, body) != ErrFileDeleted {
+		t.Fatalf("回收后下载应 410+ERR_FILE_DELETED,实际 %d %s", code, body)
 	}
 }

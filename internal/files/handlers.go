@@ -2,6 +2,8 @@
 // 路由(前缀 /files,§5.1 的 POST /files 等端点即此):
 //
 //	POST /files                     initiate(预检:大小/配额/水位)
+//	GET  /files                     我的文件列表(?status=&limit=&cursor=,只列本人)
+//	DELETE /files/{id}              属主删除(软删墓碑 + 立即释放磁盘/配额)
 //	PUT  /files/{id}/chunks/{idx}   分片上传(同 idx 覆盖=断点续传,§5.1)
 //	POST /files/{id}/complete       整体 sha256 校验→ready;失败回 bad_chunks
 //	POST /files/{id}/hold           outbox 续命 GCHoldDuration(默认 30 天,Q13)
@@ -25,6 +27,8 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -212,6 +216,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case rest == "" && r.Method == http.MethodPost:
 		h.initiate(w, r)
+	case rest == "" && r.Method == http.MethodGet:
+		h.list(w, r) // 我的文件列表(前端第三批 #4;只列本人)
+	case rest == "" && r.Method == http.MethodDelete:
+		// DELETE /files 没有目标文件:明确拒,而不是落到「未知端点」误导客户端。
+		writeErr(w, newErr(ErrBadRequest, "DELETE 需带 file_id:/files/{id}"))
 	case len(segs) == 3 && segs[1] == "chunks" && r.Method == http.MethodPut:
 		h.putChunk(w, r, segs[0], segs[2])
 	case len(segs) == 2 && segs[1] == "complete" && r.Method == http.MethodPost:
@@ -224,6 +233,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.thumb(w, r, segs[0]) // Q12:GET /files/{id}/thumb?size=256|1024
 	case len(segs) == 1 && r.Method == http.MethodGet:
 		h.download(w, r, segs[0])
+	case len(segs) == 1 && r.Method == http.MethodDelete:
+		h.deleteFile(w, r, segs[0]) // 属主软删 + 立即释放(前端第三批 #4)
 	default:
 		writeErr(w, newErr(ErrBadRequest, "未知端点或方法"))
 	}
@@ -381,7 +392,9 @@ func (h *Handler) storageCheck(size int64) *APIError {
 // loadOwnFile 读文件行 + 授权判定(§5.4)。属主永远可访问;非属主但文件已挂接到
 // 会话(status=linked 且 conv_id 非空)且请求者为该会话成员时亦可(下载鉴权=会话
 // 成员资格,Q12/§5.4);未挂接文件维持仅属主。其余一律 ERR_FILE_NOT_FOUND(404,
-// 不泄露存在性;IDOR 防护不回退)。回收态在此映射 410 两码。
+// 不泄露存在性;IDOR 防护不回退)。墓碑态在此统一拦截:410 ERR_FILE_DELETED
+// (带 name/size),所有读内容的分支(下载/缩略图/分片/complete/hold/release)
+// 共用本函数后都走同一拦截点,不再各自判状态、也绝不碰磁盘。
 func (h *Handler) loadOwnFile(ctx context.Context, id, uid string) (fileRow, *APIError) {
 	r, err := getFile(ctx, h.db, id)
 	if err != nil {
@@ -391,9 +404,11 @@ func (h *Handler) loadOwnFile(ctx context.Context, id, uid string) (fileRow, *AP
 		return fileRow{}, newErr(ErrInternal, "读 files 行: "+err.Error())
 	}
 	if r.OwnerID != uid {
-		// 非属主:仅「已挂接(linked)+ conv_id 非空 + 会话成员」放行;
+		// 非属主:已挂接(linked)或「挂接后被删的墓碑(deleted ∧ conv_id 非空)」
+		// 且请求者为会话成员时放行到状态判定——后者让历史消息的接收者拿到
+		// 410+name/size(渲染「文件名 · 已删除」)而不是 404。
 		// 未挂接 / 非成员维持 404(IDOR 防护,存在性不泄露)。
-		if r.ConvID.String == "" || r.Status != "linked" {
+		if r.ConvID.String == "" || (r.Status != "linked" && r.Status != "deleted") {
 			return fileRow{}, newErr(ErrFileNotFound, "file_id 不存在或无权限(§7)")
 		}
 		ok, err := h.db.IsMember(ctx, r.ConvID.String, uid)
@@ -405,12 +420,9 @@ func (h *Handler) loadOwnFile(ctx context.Context, id, uid string) (fileRow, *AP
 		}
 	}
 	if r.Status == "deleted" {
-		// completed_at NULL ⇒ 死于 uploading 期(24h GC)→ ERR_UPLOAD_EXPIRED;
-		// 否则曾 ready/linked 被回收 → ERR_FILE_RECYCLED(§7 两码语义分界)。
-		if !r.CompletedAt.Valid {
-			return fileRow{}, newErr(ErrUploadExpired, "上传会话超 24h 已回收,重新 initiate(§5.2)")
-		}
-		return fileRow{}, newErr(ErrFileRecycled, "文件已被回收,引导重传、禁止自动重试(§5.2)")
+		// 墓碑(用户删除 或 GC 回收):410 + name/size,供前端渲染「文件名 · 已删除」。
+		// 状态判定在鉴权之后:未挂接文件与群外用户仍拿 404,不因墓碑泄露存在性。
+		return fileRow{}, errFileDeleted(r.Name, r.Size)
 	}
 	return r, nil
 }
@@ -690,8 +702,8 @@ func (h *Handler) hold(w http.ResponseWriter, r *http.Request, id string) {
 		writeErr(w, e)
 		return
 	}
-	if row.Status == "deleted" {
-		writeErr(w, newErr(ErrFileRecycled, "文件已回收,hold 无效(§5.2;引导重传)"))
+	if row.Status == "deleted" { // 防御:loadOwnFile 已拦截墓碑
+		writeErr(w, errFileDeleted(row.Name, row.Size))
 		return
 	}
 	// 续命量读 config.Files.GCHoldDuration(与 initiate 的 expect_message hold 同源;
@@ -759,8 +771,8 @@ func (h *Handler) download(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	switch row.Status {
-	case "deleted":
-		writeErr(w, newErr(ErrFileRecycled, "文件已回收(§5.2);引导重传,禁止死循环重试"))
+	case "deleted": // 防御:loadOwnFile 已拦截墓碑(410 + name/size,不读盘)
+		writeErr(w, errFileDeleted(row.Name, row.Size))
 		return
 	case "uploading":
 		writeErr(w, newErr(ErrFileNotReady, "文件未 complete(§5.1)"))
@@ -853,5 +865,185 @@ func containsInt(list []int, v int) bool {
 
 // sortInts bad_chunks 升序输出(响应稳定,§5.1)。
 func sortInts(a []int) { sort.Ints(a) }
+
+// ------------------------------------------- 我的文件列表 / 删除(前端第三批 #4)
+
+// fileListItem GET /files 单项(前端云盘页契约;字段顺序与文档一致)。
+type fileListItem struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Size        int64  `json:"size"`
+	MIME        string `json:"mime"`
+	Status      string `json:"status"`
+	ConvID      string `json:"conv_id"`    // 空串=未挂接会话(私有区)
+	CreatedAt   int64  `json:"created_at"` // unix **毫秒**(库里是秒,出口统一毫秒,与消息面一致)
+	HoldUntil   any    `json:"hold_until"` // null=无 hold;否则 unix 毫秒
+	ThumbStatus string `json:"thumb_status"`
+}
+
+// errFileDeleted 墓碑文件的读取拦截:410 + name/size。name/size 让前端在历史
+// 消息里渲染「文件名 · 已删除」而不是「文件不存在」,并据此引导重传。
+// retryable 不在 §7 表内 = false(客户端不得自动重试)。
+func errFileDeleted(name string, size int64) *APIError {
+	return newErr(ErrFileDeleted, "文件已删除(墓碑保留;历史消息仅展示,内容不可读取)").
+		with(map[string]any{"name": name, "size": size})
+}
+
+// list GET /files?status=&limit=&cursor=:只列本人文件(前端第三批 #4)。
+// status 仅 ready|linked|deleted(其它值=不限),uploading 永不入列;翻页是
+// keyset(cursor=上一页最后一行的 id),语义见 store.ListFilesByOwner。
+// 列表项 created_at/hold_until 为 unix 秒;conv_id 空串=未挂接。
+func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
+	uid, e := h.user(r)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	// 限速闸:列表是逐请求读端点,与下载同档(KindHTTP);云盘页首屏 1 次/刷新,
+	// 翻页各 1 次,240/min 足够。
+	if !h.gate(w, uid, h.allowIn) {
+		return
+	}
+	q := r.URL.Query()
+	limit := 0
+	if s := strings.TrimSpace(q.Get("limit")); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 {
+			writeErr(w, newErr(ErrBadRequest, "limit 须为非负整数"))
+			return
+		}
+		limit = n
+	}
+	rows, next, err := h.db.ListFilesByOwner(r.Context(), uid, q.Get("status"), limit, q.Get("cursor"))
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "列我的文件: "+err.Error()))
+		return
+	}
+	items := make([]fileListItem, 0, len(rows)) // 空列表也回 [] 而非 null(前端免判空)
+	for _, row := range rows {
+		items = append(items, h.listItem(row))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": items, "next_cursor": next})
+}
+
+// listItem store.FileRow → 响应项(hold_until 无值时为 null,不落 0 假时刻)。
+func (h *Handler) listItem(r store.FileRow) fileListItem {
+	// 出口时间戳统一毫秒(库内 initiated_at/hold_until 是秒):前端只面对一种单位。
+	var hold any
+	if r.HoldUntil > 0 {
+		hold = r.HoldUntil * 1000
+	}
+	return fileListItem{
+		ID:          r.ID,
+		Name:        r.Name,
+		Size:        r.Size,
+		MIME:        r.Mime,
+		Status:      r.Status,
+		ConvID:      r.ConvID,
+		CreatedAt:   r.CreatedAt * 1000,
+		HoldUntil:   hold,
+		ThumbStatus: h.listThumbStatus(r),
+	}
+}
+
+// listThumbStatus 列表页 thumb_status:墓碑不再有缩略图语义 → 空串;其余与
+// complete/thumb 端点同源推导(mime + 产物 + 终态标记),不读 schema 的预留列
+// (files.thumb_status 无写路径)。列表不判 generating 的超时兜底(需要
+// completed_at,列表查询不取)——超时兜底仍由 thumb 端点/complete 承担。
+func (h *Handler) listThumbStatus(r store.FileRow) string {
+	if r.ThumbStatus != "" {
+		return r.ThumbStatus
+	}
+	if r.Status == "deleted" {
+		return ""
+	}
+	if !thumbableMIME(r.Mime) {
+		return thumbStatusNone
+	}
+	if h.thumbsReady(r.ID) {
+		return thumbStatusReady
+	}
+	if s := thumbTerminal(h.cfg.DataDir, r.ID); s != "" {
+		return s
+	}
+	return thumbStatusGenerating
+}
+
+// deleteFile DELETE /files/{id}:属主删除(软删墓碑 + **立即**释放磁盘与配额)。
+// 语义拍板:即使文件已被消息挂接(linked/ref_count>0)也照删,**不回 409**——
+// 只是行不物理删(墓碑),历史消息里的附件仍能显示「文件名 · 已删除」。
+// 应答:{id,status:"deleted",freed_bytes};已删重删幂等 200/freed_bytes=0。
+// 状态码:404=行不存在或 file_id 非法;403=行存在但请求者非属主(此时必须区分,
+// 属主判定本身就要读到行,无法像下载那样对越权者一并回 404)。
+func (h *Handler) deleteFile(w http.ResponseWriter, r *http.Request, id string) {
+	uid, e := h.user(r)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	// 限速闸:删除是逐请求控制面(KindHTTP)。不另设更低档:云盘页批量清理
+	// 几十个文件属正常操作,10/min 会误伤。
+	if !h.gate(w, uid, h.allowIn) {
+		return
+	}
+	if !validFileID(id) {
+		writeErr(w, newErr(ErrFileNotFound, "file_id 非法"))
+		return
+	}
+	found, isOwner, alreadyDeleted, path, size, err := h.db.MarkFileDeleted(
+		r.Context(), id, uid, h.clock().Unix())
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "删除文件: "+err.Error()))
+		return
+	}
+	switch {
+	case !found:
+		writeErr(w, newErr(ErrFileNotFound, "file_id 不存在(§7)"))
+		return
+	case !isOwner:
+		writeErr(w, newErr(ErrScopeDenied, "只有文件属主可删除"))
+		return
+	case alreadyDeleted:
+		// 幂等:重复删除回 200/freed_bytes=0(客户端重试/双击安全),不再动盘。
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id": id, "status": "deleted", "freed_bytes": 0,
+		})
+		return
+	}
+	// 先翻状态(已提交)再删盘:崩溃最坏留下可回收的孤儿 blob(GC/巡检兜底),
+	// 绝不会出现「行仍 ready、盘已删」→ 下载 500(与 GC 同一顺序裁决)。
+	h.releaseFileBlobs(id, path)
+	h.auditOp(uid, audit.ActionAdminOp, "file:"+id, false) // 资源操作,非安全事件
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": id, "status": "deleted", "freed_bytes": size,
+	})
+}
+
+// releaseFileBlobs 立即释放墓碑文件的物理占用(删除语义:不等 30 天 tombstone
+// 到期)。顺序同 GC(Q13):分片/临时文件先删,主对象后删;再按 files.path 兜底
+// (存量库 path 可能是绝对路径或历史布局),ENOENT 一律视为已释放。缩略图是派生
+// 产物,一并清掉(墓碑不再展示缩略图,留着只是孤儿)。失败只记日志:行已 flipped
+// 为 deleted,孤儿 blob 由 GC/磁盘巡检回收;此处回 500 反而会让客户端以为没删掉。
+func (h *Handler) releaseFileBlobs(id, path string) {
+	if err := h.blobs.dropChunks(id); err != nil {
+		log.Printf("files: %s 清分片失败(留待 GC 兜底): %v", id, err)
+	}
+	if err := h.blobs.dropMain(id); err != nil {
+		log.Printf("files: %s 清主对象失败(留待 GC 兜底): %v", id, err)
+	}
+	if path != "" {
+		p := path
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(h.cfg.DataDir, p) // schema: path 是相对 DataDir 的存储路径
+		}
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("files: %s 按 files.path 删盘失败: %v", id, err)
+		}
+	}
+	clearThumbs(h.cfg.DataDir, id)
+	for _, st := range []string{thumbStatusNone, thumbStatusFailed} {
+		_ = os.Remove(thumbMarkerPath(h.cfg.DataDir, id, st))
+	}
+}
 
 // __APPEND__

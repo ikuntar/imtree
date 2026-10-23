@@ -416,7 +416,8 @@ Query:
   "convs": [
     { "conv_id": "c-…", "type": "grp", "name": "研发群",
       "members": ["u1", "u2"], "members_read": { "u1": 105, "u2": 98 },
-      "max_seq": 105, "last_read_seq": 98, "updated_ts": 1760000000123 }
+      "max_seq": 105, "last_read_seq": 98, "updated_ts": 1760000000123,
+      "rev": 3, "my_role": "member" }
   ],
   "has_more": false
 }
@@ -432,6 +433,8 @@ Query:
 - **未读 = `max_seq − last_read_seq`,由客户端本地计算**(不另设未读接口;墓碑不计入 `max_seq`)。
 - `name` = 群名(G-4);空串 = 未命名。**p2p 会话恒为空串**,仅 grp 有意义。
 - `members_read` = 各成员已读水位(G-6):`user_id → last_read_seq`(与 `members` 同集合);用于「对端已读」显示。头像仍为二期。
+- `rev` = 会话**变更计数**(第三批 #2):编辑/撤回原地改写旧 seq 时 +1。客户端存本地游标,与 `since_rev` 对比即知有无变更,不用逐会话探测。
+- `my_role` = **我在该会话**的角色(`owner|admin|member`,第三批 #5);前端据此决定「改名/加人/踢人」按钮显隐,不必先点一次吃 403。
 - 新会话发现:重连或打开列表时重拉;**服务端不推会话事件**。
 
 错误:400(参数非法);401;429。
@@ -462,10 +465,14 @@ Query:
 响应 `200`:
 
 ```json
-{ "user_id": "u1", "name": "alice", "role": "member", "device_id": "dev-1" }
+{ "user_id": "u1", "name": "alice", "role": "member", "device_id": "dev-1",
+  "storage": { "used_bytes": 123456, "quota_bytes": 2147483648,
+               "max_file_bytes": 104857600, "hard_cap_bytes": 4294967296 } }
 ```
 
 `device_id` = **当前 access token** 所属设备(不是请求头传入值)。
+
+`storage`(第三批 #3,字段只增,未装配时可缺省):`used_bytes` 口径与 initiate 预检一致(**含 `uploading`,不含已删文件**);`quota_bytes` 取 `users.quota_bytes`,为空时回落全局 `files.user_quota_bytes`;`max_file_bytes`/`hard_cap_bytes` 来自配置。客户端据此在**上传前**提示并画配额条,不必等 `POST /files` 回 413/507。
 
 错误:401;429。
 
@@ -768,3 +775,85 @@ ANY /proxy/<service_id>/<upstream-path...>
 9. **`/v1/invites/redeem` 的限流桶是固定键**,不区分 IP/邀请码;高并发核销会共享 240/分钟配额。
 10. **`/files` 的分片 PUT 不走 `KindUpload`**,而走 `KindHTTP`(240/分钟);`KindUpload` 只约束 initiate(10/分钟),这是审计 M-7 的修复结果。
 11. **纯核销邀请已移除**(2026-10-21 拍板,G-16):`POST /v1/invites/redeem` 必须带 `username`/`password`,缺任一 → 400 `ERR_BAD_REQUEST`。原「只核销不建号」路径在 `invites.redeemed_by` 的 FK 下必然失败(handler 单测用 stub 凭证面才显示 200),已随实现删除;`auth.RedeemInvite` 另有前置拦截(空主体直接报错),防未来把死路接回来。
+
+### 1.21 POST `/v1/token/refresh` — HTTP 面续期 [EXT]
+
+鉴权:**无**。refresh token 自身即凭证(access 已过期正是本端点的使用场景)。
+
+请求:
+
+```json
+{ "refresh_token": "<L2 refresh>", "device_id": "eng-1" }
+```
+
+`device_id` 可省,仅用于排障;设备归属以 refresh token 内的声明为准。
+
+响应 `200`:
+
+```json
+{ "access_token": "<新 access>", "refresh_token": "<新 refresh>",
+  "expires_at": "2026-10-23T18:00:00Z" }
+```
+
+语义与帧面 `AUTH(method=access_token, token=<refresh>)` 完全一致:旧 refresh 一次性(轮换后置 `rotated`),旧值重放=泄露信号 → 按 TV-07 **吊销该用户全部会话**。
+
+**与「新开连接 + refresh 做 AUTH」的区别(重要)**:后者会走设备登记,同 `device_id` 下所有 active 凭证被置 `superseded` 并踢掉旧连接(`ERR_SESSION_SUPERSEDED`);本端点**只轮换凭证、不登记设备**,在线 WS 连接不受影响。长开网页标签应优先用本端点续期。
+
+错误:400(缺 `refresh_token`/非 JSON);401 `ERR_TOKEN_EXPIRED`/`ERR_TOKEN_REVOKED`/`ERR_NOT_AUTHENTICATED`;405;429(按来源 IP 限速)。
+
+### 1.22 GET `/files` — 我的文件列表 [EXT]
+
+鉴权:任意登录用户(Bearer)。只列**本人**文件;`uploading` 状态的进行中上传永不出现在列表里。
+
+参数:`status=ready|linked|deleted`(可省=不限)、`limit`(默认 50,上限 200)、`cursor`(上一页 `next_cursor`)。
+
+响应 `200`:
+
+```json
+{ "files": [ { "id": "f1", "name": "a.bin", "size": 1024, "mime": "application/octet-stream",
+               "status": "ready", "conv_id": "", "created_at": 1792664199455,
+               "hold_until": 0, "thumb_status": "" } ],
+  "next_cursor": "" }
+```
+
+### 1.23 DELETE `/files/{id}` — 删除(释放配额)[EXT]
+
+鉴权:文件属主。**即使文件已被消息引用也照删**(产品拍板 2026-10-23:配额是硬约束,引用只是展示问题);磁盘文件立即删除,`used_bytes` 立即回落。
+
+响应 `200`:`{ "id": "f1", "status": "deleted", "freed_bytes": 1024 }`(已删再删返回 `freed_bytes:0`,幂等)。
+
+删除后:
+- 文件行保留为**墓碑**(`status=deleted`,只留 name/size/mime),历史消息里的附件仍可显示「文件名 · 已删除」;
+- 下载/缩略图/续传/complete/hold/release 一律 `410 ERR_FILE_DELETED`,响应走统一错误信封:`{"error":{"code":"ERR_FILE_DELETED","message":…,"name":"a.bin","size":1024,"retryable":false}}`,不得再读磁盘。
+
+错误:403 `ERR_SCOPE_DENIED`(非属主);404 `ERR_FILE_NOT_FOUND`;410 `ERR_FILE_DELETED`(访问已删文件)。
+
+### 1.24 GET `/v1/convs/{id}/changes` — 原地变更同步 [EXT]
+
+鉴权:该会话成员(非成员 404)。**解决「离线期间的编辑/撤回拉不到」**:PULL 只按 seq 区间补新消息,而编辑/撤回是原地改写旧 seq、不产生新 seq。
+
+Query:`since_rev`(默认 0,≥0)、`limit`(默认 200,上限 500)。
+
+响应 `200`:
+
+```json
+{ "conv_id": "c-1", "rev": 7, "has_more": false,
+  "changes": [
+    { "seq": 1, "rev": 5, "kind": "revoke", "sender_id": "u1",
+      "body": "", "created_at": 1792664199455, "updated_at": 1792664300123 },
+    { "seq": 2, "rev": 7, "kind": "text", "sender_id": "u1",
+      "body": "改后正文", "created_at": 1792664199500,
+      "edited_at": 1792664400456, "edit_count": 1, "updated_at": 1792664400456 }
+  ] }
+```
+
+语义:
+
+- 只返回 `rev > since_rev` 的行,按 `rev` 升序;**同一行被改多次只出现一次**(rev 为末次代次,内容已是最新)。
+- `kind=revoke` = 墓碑:客户端据此把该 seq 从本地库里清掉正文/附件(与 §4.3 撤回一致)。
+- `sender_id` 是**裸 id**(与 `members` 同口径;帧面才是 `user:<id>`)。
+- `created_at`/`edited_at`/`updated_at` 均为**毫秒**。
+- 应用方式:本地按 `seq` 覆盖整行(幂等),然后把本地游标置为响应里的 `rev`;`has_more=true` 时用新游标继续拉。
+- 会话本身 `rev` 也出现在 `GET /v1/convs` 列表项里,可先比对再决定是否请求本端点。
+
+错误:400(参数非法);401;404(会话不存在或非成员);429。

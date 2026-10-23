@@ -7,6 +7,7 @@
 
 复用 scripts/e2e/journeys.py 的构建/启动/种子/帧登录基建。
 """
+import hashlib
 import http.client
 import json
 import os
@@ -32,6 +33,14 @@ def login(user, pw, device):
     ok = c.auth(user, pw)
     c.close()
     return ok.get("access_token", "")
+
+
+def login_pair(user, pw, device):
+    """登录并返回完整 AUTH_OK(续期用例要 refresh_token)。"""
+    c = J.FrameClient(device)
+    ok = c.auth(user, pw)
+    c.close()
+    return ok
 
 
 def rest(tok, method, path, body=None):
@@ -161,6 +170,39 @@ def main():
         st, e = rest("", "POST", "/v1/invites/redeem",
                      {"invite_code": code, "username": "e2e-dup", "password": "pw-123456"})
         check("同一邀请码二次核销 → 400(防双花)", st == 400, "%s" % (st,))
+
+        # —— 第三批 #8:心跳下发真实值(此前硬编码 25,实际 15)——
+        ok = login_pair("alice", "alicepw", "e2e-hb")
+        check("AUTH_OK.heartbeat_interval 与实际一致(=15)", ok.get("heartbeat_interval") == 15,
+              "hb=%s" % (ok.get("heartbeat_interval"),))
+
+        # —— 第三批 #3:/v1/me 带云盘额度,上传中文件计入 used_bytes ——
+        # 注意:上面的 logout 用例已把 alice 旧 access 置失效,这里重新登录取新 token。
+        ta = login_pair("alice", "alicepw", "e2e-alice-quota")["access_token"]
+        st, me = rest(ta, "GET", "/v1/me")
+        sto = me.get("storage") if isinstance(me, dict) else None
+        check("/v1/me 带 storage(配额/上限可见)", st == 200 and isinstance(sto, dict) and
+              sto.get("max_file_bytes") == 104857600 and sto.get("hard_cap_bytes") == 4294967296 and
+              sto.get("quota_bytes") == 2147483648, "%s" % (sto,))
+        used0 = sto.get("used_bytes", -1) if isinstance(sto, dict) else -1
+        pay = b"quota-probe-" + os.urandom(32)
+        st, out = rest(ta, "POST", "/files", {"name": "q.bin", "size": len(pay),
+                                             "sha256": hashlib.sha256(pay).hexdigest(),
+                                             "chunk_size": 4096})
+        st2, me2 = rest(ta, "GET", "/v1/me")
+        used1 = me2["storage"]["used_bytes"] if isinstance(me2, dict) and me2.get("storage") else -1
+        check("上传中(uploading)文件计入 used_bytes", st in (200, 201) and used1 >= used0 + len(pay),
+              "%s → %s" % (used0, used1))
+
+        # —— 第三批 #11:HTTP 续期(不新开连接、不顶号)——
+        pair = login_pair("bob", "bobpw", "e2e-bob-refresh")
+        st, r1 = rest("", "POST", "/v1/token/refresh", {"refresh_token": pair.get("refresh_token", "")})
+        check("POST /v1/token/refresh → 200 且回新对", st == 200 and bool(r1.get("access_token"))
+              and bool(r1.get("refresh_token")), "%s" % (st,))
+        st, _ = rest(r1.get("access_token", ""), "GET", "/v1/me")
+        check("续期后的新 access 立即可用", st == 200, "%s" % (st,))
+        st, _ = rest("", "POST", "/v1/token/refresh", {"refresh_token": pair.get("refresh_token", "")})
+        check("旧 refresh 重放 → 401(TV-07 吊销)", st == 401, "%s" % (st,))
     finally:
         for p in J.PROCS:
             try:

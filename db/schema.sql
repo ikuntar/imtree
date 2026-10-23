@@ -91,11 +91,24 @@ CREATE INDEX idx_devices_token ON devices(token_hash);  -- 按 token 反查会�
 -- conversations —— 骨架 DESIGN §7(id,type[p2p|grp],seq)。
 -- seq=会话内已分配的最大 seq,事务内递增(§7 判定点:补拉空洞检测、未读、
 -- 回执游标三路共用这一个真相)。群上限 50 人=应用层(§8)。
+--
+-- rev = 会话级**变更计数**(第三批需求 #2 方案 A,2026-10-23):
+--   产品无推送、客户端离线是常态;PULL 按 since_seq 只补「新增」,而编辑/撤回
+--   是原地改写旧 seq、不产生新 seq —— 离线期间别人编辑/撤回了已拉过的消息,
+--   重连补拉得到 0 条,本地永远保留原文。故用单调计数 rev 当「变更游标」:
+--     · 每次**原地变更**(编辑/撤回)在写事务内 rev = rev + 1,并把该值写回被改
+--       的那一行 messages.rev(行级标记 = 我上次是在哪一代被改的);
+--     · 新消息插队**不** bump rev(新增已由 seq 覆盖,避免双重游标互相追尾);
+--     · 不依赖时钟(created_at/edited_at 都是调用方传入的时间戳,可回拨)。
+--   客户端上报 since_rev,服务端回 rev > since_rev 的行 + 当前 rev(见
+--   store.ListChangesSince)。rev 只增不减,删会话随 CASCADE 一并消失。
+--   rev 非负由应用维护(不加 CHECK,存量库 ALTER 补列时保持最小变更面)。
 -- ----------------------------------------------------------------------------
 CREATE TABLE conversations (
   id         TEXT PRIMARY KEY,
   type       TEXT NOT NULL CHECK (type IN ('p2p','grp')),
   seq        INTEGER NOT NULL DEFAULT 0 CHECK (seq >= 0),  -- seq 从 1 起分配
+  rev        INTEGER NOT NULL DEFAULT 0,               -- 会话级变更计数(见上)
   name       TEXT,                                     -- 群名(G-4):NULL/空=未命名;仅 grp 有意义
   created_by TEXT REFERENCES users(id),
   created_at INTEGER NOT NULL
@@ -127,6 +140,12 @@ CREATE INDEX idx_members_user ON conversation_members(user_id);  -- 反向查"�
 --          禁止物理删行**(否则补拉空洞检测/游标全崩)→ 应用层禁止 DELETE,
 --          DDL 无法强制禁删,在 FTS 触发器里体现为"墓碑不进索引"
 --   created_at: §8 时间戳以服务器为准,仅展示/按时间归档(Q16 全量档按时间分页)
+--   rev/updated_at(第三批需求 #2 方案 A):行级变更标记。
+--     rev=0 → 从未变更;>0 → 该行最近一次原地变更所对应的会话 rev 代次。
+--     updated_at=最近一次编辑/撤回的毫秒时刻(NULL=从未变更)。
+--     ★ updated_at 与 edited_at 不同:edited_at 只记「编辑」,撤回不写;
+--       updated_at 两者都写,给客户端做「这次是编辑还是撤回、什么时候」的展示。
+--   新消息插入不写这两列(取默认 0/NULL),变更只由 EditMessage/RevokeMessage 触发。
 -- 应用层校验(不背进 DDL):body ≤4000 rune、整条落库 ≤64KB、附件 ≤8。
 -- ----------------------------------------------------------------------------
 CREATE TABLE messages (
@@ -141,6 +160,8 @@ CREATE TABLE messages (
   head          TEXT,                              -- JSON:replace/del 位 + reply/mentions 预留(§8)
   edited_at     INTEGER,                           -- Q12 编辑时间,NULL=从未编辑
   edit_count    INTEGER NOT NULL DEFAULT 0 CHECK (edit_count >= 0),  -- Q12 编辑计数
+  rev           INTEGER NOT NULL DEFAULT 0,         -- 行级变更标记:最近一次变更的会话 rev 代次
+  updated_at    INTEGER,                           -- 最近一次编辑/撤回毫秒时刻,NULL=从未变更
   created_at    INTEGER NOT NULL,
   PRIMARY KEY (conv_id, seq)
 );
@@ -156,6 +177,10 @@ CREATE TABLE messages (
 -- 不得回退为 UNIQUE(2026-10-17 schema 收口,见 docs/schema-review-20261017.md)。
 CREATE INDEX ix_messages_client_msg ON messages(conv_id, client_msg_id);
 CREATE INDEX idx_messages_sender ON messages(sender_id, conv_id, seq);
+-- rev 增量补拉支撑(第三批需求 #2 方案 A,store.ListChangesSince):
+--   WHERE conv_id=? AND rev>? ORDER BY rev ASC —— 覆盖索引扫,免全表按会话过滤。
+-- 存量库由 store.migrateChangeRev 以 CREATE INDEX IF NOT EXISTS 补建。
+CREATE INDEX ix_messages_rev ON messages(conv_id, rev);
 
 -- ----------------------------------------------------------------------------
 -- files —— 骨架 DESIGN §7(id,owner_id,conv_id,size,sha256,path,status)。
@@ -481,4 +506,14 @@ CREATE TABLE schema_version (
 -- A14. files.chunk_size —— 审计 H-2 修复新增:initiate 接受自定义片长(≤8MiB),
 --     片长必须随行持久化,putChunk/complete 才有一致上界;0=回配置默认(Q4),
 --     故对既有行与既有调用方语义不变。只增列,不动其他表/索引。
+-- A15. conversations.rev / messages.rev / messages.updated_at + ix_messages_rev
+--     —— 第三批需求 #2「会话级 rev 变更同步」方案 A(2026-10-23 拍板)的数据基础。
+--     裁决要点:无推送产品里「编辑/撤回原地改写旧 seq、不产生新 seq」导致离线
+--     补拉(按 since_seq)永远看不到这些变更;用会话级单调计数 rev 作变更游标,
+--     不依赖时钟。三列默认值 0/0/NULL ⇒ 既有行语义 = 「从未变更」,无回填;
+--     新消息插入不写这三列(bump 只发生在 EditMessage/RevokeMessage 的事务内)。
+--     存量库由 store.migrateChangeRev 幂等补列补索引。均可一行删改,不动其他表。
+--     ★ 遗留边界(未裁决,本文件不擅自定):①编辑成与原文相同的 body 仍算一次
+--     变更(bump 一次);②会话名/成员变动是否也 bump rev(当前不 bump,只覆盖
+--     消息原地变更);③rev 无上界保护(INTEGER 溢出前需切代际,远景问题)。
 -- ============================================================================

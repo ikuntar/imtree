@@ -146,6 +146,16 @@ func Load(path string) (*Config, error) {
 		cfg.ListenAddr = v
 	}
 
+	// 浏览器 HTTPS 口的外部证书(前端第三批 #10)。Certbot 续期脚本可直接用
+	// 环境变量指路,免改 config.json;两个变量分别覆盖各自字段,只设一个会在
+	// Validate 里报「必须同时配置」。
+	if v := strings.TrimSpace(os.Getenv("IMTREE_TLS_CERT_FILE")); v != "" {
+		cfg.TLS.CertFile = v
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_TLS_KEY_FILE")); v != "" {
+		cfg.TLS.KeyFile = v
+	}
+
 	// 节点侧服务绑群(v1.1 可选字段 bind_conv):IMTREE_SVC_BINDS 为 JSON 对象,
 	// 形如 {"node:webdav":"c-xxxx"};整体覆盖配置文件里的 node_service_binds。
 	// 解析失败=启动失败(配置打错必须立刻暴露,而不是静默退回「不绑会话」)。
@@ -225,6 +235,14 @@ func (c *Config) Validate() error {
 	if c.Backup.EveryHours < 0 || c.Backup.KeepCopies < 0 {
 		return fmt.Errorf("config: backup.every_hours/keep_copies 须 ≥0(0=默认),实际 %d/%d",
 			c.Backup.EveryHours, c.Backup.KeepCopies)
+	}
+	// 外部证书(前端第三批 #10):两个路径必须同时给或同时空。只配一个多半是
+	// 手滑——若静默沿用自签叶,浏览器会告警而运维以为已切换成功,故直接拒。
+	c.TLS.CertFile = strings.TrimSpace(c.TLS.CertFile)
+	c.TLS.KeyFile = strings.TrimSpace(c.TLS.KeyFile)
+	if (c.TLS.CertFile == "") != (c.TLS.KeyFile == "") {
+		return fmt.Errorf("config: tls.cert_file 与 tls.key_file 必须同时配置"+
+			"(或都留空=沿用自签叶),当前 cert_file=%q key_file=%q", c.TLS.CertFile, c.TLS.KeyFile)
 	}
 	return nil
 }

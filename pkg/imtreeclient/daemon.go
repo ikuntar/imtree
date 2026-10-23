@@ -59,6 +59,7 @@ type Config struct {
 	Store       StateStore        // 状态持久面(nil=仅内存)
 	L1Code      string            // 一次性 L1 码(首用)
 	DeviceID    string            // 稳定设备号(留空则从 Store 恢复/生成)
+	DeviceName  string            // 可读设备名(留空=「imtree-cli <GOOS>/<GOARCH>」;仅展示)
 	Mappings    map[string]string // 启动期映射(service_id → 本地端口)
 	Logger      *slog.Logger      // nil = slog.Default()
 	// OnEvent 引擎事件回调(可空):控制面本身不消费事件,留给宿主在进程内挂
@@ -87,6 +88,7 @@ func (cfg Config) client() *Client {
 		Logger:      cfg.Logger,
 		OnEvent:     cfg.OnEvent,
 		ParentPID:   cfg.ParentPID,
+		DeviceName:  cfg.DeviceName,
 		testDial:    cfg.testDial,
 	}
 }

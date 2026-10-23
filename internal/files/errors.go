@@ -31,6 +31,18 @@ const (
 	ErrRateLimited = "ERR_RATE_LIMITED" // 429
 )
 
+// 前端第三批 #4(我的文件列表 + 删除)新增码。
+const (
+	// ErrFileDeleted 墓碑文件的读取拦截:下载/缩略图/分片续传/complete/hold/release
+	// 在 status=='deleted' 时一律 410 且**不碰磁盘**,附 name/size 供前端渲染
+	// 「文件名 · 已删除」。用户主动删除与 GC 回收都落 deleted,故本码统一取代此前
+	// 按 completed_at 是否为空分流的 ERR_UPLOAD_EXPIRED/ERR_FILE_RECYCLED
+	// (两个旧码保留在 §7 常量表里,数据面不再发)。
+	ErrFileDeleted = "ERR_FILE_DELETED" // 410
+	// ErrScopeDenied 非属主删除文件(§7 既有 403 通用码,语义=动作不在权限内)。
+	ErrScopeDenied = "ERR_SCOPE_DENIED" // 403
+)
+
 // retryable 表(§7:未列码一律 false=禁止自动重试)。
 // ERR_FILE_NOT_READY=retryable 仅一次(§7 注,次数控制归客户端);其余按表。
 var retryableCodes = map[string]bool{
@@ -56,8 +68,10 @@ func statusOf(code string) int {
 		return http.StatusNotFound
 	case ErrFileNotReady:
 		return http.StatusConflict
-	case ErrFileRecycled, ErrUploadExpired:
+	case ErrFileRecycled, ErrUploadExpired, ErrFileDeleted:
 		return http.StatusGone
+	case ErrScopeDenied:
+		return http.StatusForbidden
 	case ErrFileTooLarge:
 		return http.StatusRequestEntityTooLarge
 	case ErrHashMismatch:

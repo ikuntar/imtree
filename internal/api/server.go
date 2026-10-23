@@ -18,9 +18,10 @@ import (
 	"imtree/internal/services"
 )
 
-// heartbeatSeconds §2.3 AUTH_OK.heartbeat_interval 示意值(PING 间隔秒);
+// heartbeatSeconds §2.3 已废弃:实际值由 heartbeatInterval() 决定并实时下发。
+// 保留常量仅为兼容旧引用(装配/测试注入用 heartbeatInterval),新代码不要读它。
 // PARAMS 未钉死 → 用文档示意 25,主会话接线时可改。
-const heartbeatSeconds = 25
+const heartbeatSeconds = 15
 
 // msgACK §11 MSG_ACK 载荷(§2.3 冻结字段:client_msg_id/seq/conv_id/status/msg_ts)。
 type msgACK struct {
@@ -345,7 +346,12 @@ func authOKPayload(srv *Server, sess *Session, res *AuthenticateResult) *frame.A
 	p.ServerTime = firstInt64(p.ServerTime, i64(time.Now().UnixMilli()))
 	p.MaxFrameBytes = firstInt64(p.MaxFrameBytes, i64(int64(frame.MaxFrameBytes)))
 	if p.HeartbeatInterval == nil {
-		hb := heartbeatSeconds
+		// 下发**真实生效**的间隔(2026-10-23 修:此前硬编码 heartbeatSeconds=25,
+		// 与实际 PING 间隔 15s 自相矛盾;文档一直写的是"以 AUTH_OK 下发值为准")。
+		hb := int(heartbeatInterval() / time.Second)
+		if hb <= 0 {
+			hb = 1
+		}
 		p.HeartbeatInterval = &hb
 	}
 	return &p

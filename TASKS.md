@@ -23,6 +23,19 @@
 - [x] G-14 撤回授权落地(2026-10-22):修**安全缺口**——此前撤回不做任何授权判定(任何成员可撤他人消息)。现作者本人 120s 内(可配 `tokens.retract_window`)/管理员不限时,其余 403;目标不存在 404;编辑仍仅作者
 - [ ] schema 评审:`services.bind_conv` 是 `ON DELETE CASCADE` —— 删会话会**连带删服务行**(而非只清绑定),需评估改 SET NULL 或应用层先解绑
 
+## 第三批前端来件(BACKEND-REQUESTS-batch3,2026-10-23)
+- [x] #1 P0 编辑授权:`EditMessage` 作者比对后补 `author=true`(此前 UPDATE 落库却回 ERR_SCOPE_DENIED 且不重投);store 层三条正反例钉住——2026-10-23
+- [x] #2 会话级 rev 变更同步:conversations.rev / messages.rev+updated_at(撤回时刻首次落库)、编辑撤回同事务 bump、`GET /v1/convs/{id}/changes?since_rev`、列表项带 rev——2026-10-23
+- [x] #3 `GET /v1/me` 增 storage(used/quota/max_file/hard_cap),used 含 uploading 不含已删——2026-10-23
+- [x] #4 `GET /files` 列表(本人/keyset 游标/uploading 不入列)+ `DELETE /files/{id}`(被引用也照删、立即释放磁盘、行留墓碑)+ 读取已删回 410 ERR_FILE_DELETED——2026-10-23
+- [x] #5 `GET /v1/convs` 增 my_role(owner|admin|member)——2026-10-23
+- [ ] #6 管理端读接口(用户/邀请/会话列表、停用账号):**挂起,用户定"最后再考虑"**
+- [x] #7 `AUTH.client_caps.device_name` → devices.ua;引擎默认上报 imtree-cli GOOS/GOARCH——2026-10-23
+- [x] #8 `AUTH_OK.heartbeat_interval` 下发真实值(15,不再硬编码 25)——2026-10-23
+- [x] #9 PROTOCOL §2.3 成文 sender_id 双形态(线协议 principal / 库与 HTTP 裸 id)——2026-10-23
+- [x] #10 HTTPS 外部证书 + 热加载(internal/tlsx,tls.cert_file/key_file 成对;只作用浏览器口;RUNBOOK 补 Certbot IP 证书与反代陷阱)——2026-10-23
+- [x] #11 `POST /v1/token/refresh`:refresh 换新对且**不登记设备**(不顶号),旧值重放按 TV-07 吊销——2026-10-23
+
 ## 第二批前端来件(BACKEND-CHANGES-2026-10-22,全部处置完毕)
 - [x] #1 投递帧 rid=0(P1,协议不变量):`deliver()` 复制帧头并置 0;单测钉住接收方 rid==0,发送方 ACK 仍带原 rid——2026-10-22
 - [x] #2 `Map(serviceID, port)` 指定本地端口(0=自动):冲突明确报错且不动已有映射;daemon `map` 支持可选 `port`;e2e 补固定端口/占用两例——2026-10-22

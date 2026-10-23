@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // InitiateFile 写入 uploading 行(initiated_at 起算,超 24h 未 complete 归 GC,B 判据)。
@@ -131,6 +132,188 @@ func (d *DB) ClaimGCFile(ctx context.Context, id string, now, readyGrace, upload
 		return false, err
 	}
 	return claimed, nil
+}
+
+// ---------------------------------------------------- 我的文件(列表 / 用户删除)
+
+// 列表分页默认值与上限(前端列表页一屏 20-50,取 50;上限 200 防一次拉全库)。
+const (
+	defaultFileListLimit = 50
+	maxFileListLimit     = 200
+)
+
+// FileRow 「我的文件」列表视图(store 只出纯数据,JSON 绑定在 files 包)。
+// 时间列一律 unixepoch 秒(schema 头约定 1)。ThumbStatus 恒为空串:
+// files.thumb_status 是 schema 的**预留列**(无写路径),运行期缩略图状态由
+// files 包按「产物 + 终态标记」推导(internal/files/thumbs.go),故此处不读该列
+// ——既不臆造列,也不让存量库(可能未迁移该列)在列表查询上报错。
+type FileRow struct {
+	ID          string
+	Name        string
+	Mime        string
+	Status      string
+	ConvID      string
+	Size        int64
+	CreatedAt   int64 // = initiated_at(建行时刻)
+	HoldUntil   int64 // 0 = 无 hold
+	ThumbStatus string
+}
+
+// ListFilesByOwner 列某用户的文件(「我的文件」页,前端第三批 #4):
+//   - 只含本人行;uploading **永不出现**(未完成的上传是会话,不是用户资产);
+//   - status 仅接受 ready|linked|deleted,其它值(含 "uploading")按空串=不限,
+//     即非法过滤值退化为「全部可列状态」而不是报错;
+//   - 排序 initiated_at DESC, id DESC;游标是 keyset(先取 cursorID 的
+//     (initiated_at,id) 作上界,返回严格小于它的行),不用 OFFSET——列表在翻页
+//     期间有新增/删除时不会跳行/重复。cursorID 不存在(含属主不符/已被物理删)
+//     = 从头一页开始,客户端可安全重放;
+//   - nextCursor = 本页最后一行的 id;已无更多行时为空串(内部多取一行探测,
+//     故「恰好 limit 条且无后续」也返回空串,不会多给一页空列表)。
+func (d *DB) ListFilesByOwner(ctx context.Context, ownerID, status string, limit int,
+	cursorID string) (rows []FileRow, nextCursor string, err error) {
+
+	switch status { // 只认三个可列状态;uploading 与任何非法值一律按「不限」处理
+	case "ready", "linked", "deleted":
+	default:
+		status = ""
+	}
+	if limit <= 0 {
+		limit = defaultFileListLimit
+	}
+	if limit > maxFileListLimit {
+		limit = maxFileListLimit
+	}
+
+	where := []string{"owner_id = ?", "status <> 'uploading'"}
+	args := []any{ownerID}
+	if status != "" {
+		where = append(where, "status = ?")
+		args = append(args, status)
+	}
+	if cursorID != "" {
+		var at int64
+		// 游标上界必须落在同一属主内:跨属主/不存在的 id 一律当「无游标」,
+		// 既防跨用户游标探测,也保证客户端拿着别人的 id 不会 500。
+		errCur := d.QueryRow(ctx,
+			`SELECT initiated_at FROM files WHERE id=? AND owner_id=?`, cursorID, ownerID).Scan(&at)
+		switch {
+		case errCur == nil:
+			where = append(where, "(initiated_at < ? OR (initiated_at = ? AND id < ?))")
+			args = append(args, at, at, cursorID)
+		case errors.Is(errCur, sql.ErrNoRows):
+			// 游标不存在:从头一页
+		default:
+			return nil, "", fmt.Errorf("store: 读列表游标: %w", errCur)
+		}
+	}
+
+	// 多取一行探测「是否还有下一页」:避免最后一页多给一个空游标。
+	q := `SELECT id, name, mime, status, conv_id, size, initiated_at, hold_until FROM files
+	       WHERE ` + strings.Join(where, " AND ") + `
+	       ORDER BY initiated_at DESC, id DESC LIMIT ?`
+	args = append(args, limit+1)
+	res, err := d.Query(ctx, q, args...)
+	if err != nil {
+		return nil, "", fmt.Errorf("store: 列我的文件: %w", err)
+	}
+	defer res.Close()
+	for res.Next() {
+		var (
+			r      FileRow
+			mime   sql.NullString
+			convID sql.NullString
+			hold   sql.NullInt64
+		)
+		if err := res.Scan(&r.ID, &r.Name, &mime, &r.Status, &convID,
+			&r.Size, &r.CreatedAt, &hold); err != nil {
+			return nil, "", err
+		}
+		r.Mime = mime.String
+		r.ConvID = convID.String
+		r.HoldUntil = hold.Int64
+		rows = append(rows, r)
+	}
+	if err := errors.Join(res.Err()); err != nil {
+		return nil, "", err
+	}
+	if len(rows) > limit {
+		rows = rows[:limit]
+		nextCursor = rows[len(rows)-1].ID
+	}
+	return rows, nextCursor, nil
+}
+
+// MarkFileDeleted 用户主动删除(软删墓碑 + 立即释放):单事务内清 file_chunks
+// 记账(Q13「分片先删」)、把 status 置 deleted、清 hold_until、落 deleted_at
+// (tombstone 起点),**不做引用判定**——
+// 即使文件已被消息挂接(linked)也照删(产品拍板):历史消息里的附件保留
+// name/size 展示为「文件名 · 已删除」,内容不再可读。
+// 立即释放的落点是:配额按 status != 'deleted' 结算(usedBytes),故状态一翻
+// 即归还配额;磁盘由调用方在本函数成功后物理删除(顺序:先翻状态后删盘,与 GC
+// 同一裁决——崩溃最坏留可回收孤儿,而不是 ready 行指向已删数据)。
+// 返回值:
+//   - found=false       行不存在(调用方 404)
+//   - isOwner=false     非属主,**未改任何数据**(调用方 403)
+//   - alreadyDeleted    已是墓碑,**未改任何数据**(幂等:调用方回 200/freed=0)
+//   - path/size         物理删除用(files.path 相对 DataDir;size=声明字节)
+func (d *DB) MarkFileDeleted(ctx context.Context, id, ownerID string, now int64) (
+	found, isOwner, alreadyDeleted bool, path string, size int64, err error) {
+
+	err = d.InTx(ctx, func(tx *sql.Tx) error {
+		var (
+			owner, st, p string
+			sz           int64
+		)
+		errRow := tx.QueryRow(
+			`SELECT owner_id, status, path, size FROM files WHERE id=?`, id).
+			Scan(&owner, &st, &p, &sz)
+		if errors.Is(errRow, sql.ErrNoRows) {
+			return nil // found=false
+		}
+		if errRow != nil {
+			return errRow
+		}
+		found, path, size = true, p, sz
+		if owner != ownerID {
+			return nil // isOwner=false:越权不动数据
+		}
+		isOwner = true
+		if st == "deleted" {
+			alreadyDeleted = true
+			return nil
+		}
+		// 顺序同 GC(Q13「分片先删」):清分片记账再翻状态。ready/linked 的文件
+		// 在 complete 时已清过(空操作);uploading 中被删的文件靠这里收尾,
+		// 否则 file_chunks 行会永远挂在墓碑下。
+		if _, errDel := tx.Exec(`DELETE FROM file_chunks WHERE file_id=?`, id); errDel != nil {
+			return errDel
+		}
+		_, errUp := tx.Exec(
+			`UPDATE files SET status='deleted', hold_until=NULL, deleted_at=?
+			   WHERE id=?`, now, id)
+		return errUp
+	})
+	if err != nil {
+		return false, false, false, "", 0, err
+	}
+	return found, isOwner, alreadyDeleted, path, size, nil
+}
+
+// GetFileStatus 读文件的访问判据(状态/名/路径/大小),供读路径在碰磁盘之前
+// 拦截墓碑(已删 → 410,且能给出 name/size 供前端渲染「已删除」占位)。
+func (d *DB) GetFileStatus(ctx context.Context, id string) (
+	status, name, path string, size int64, found bool, err error) {
+
+	errRow := d.QueryRow(ctx,
+		`SELECT status, name, path, size FROM files WHERE id=?`, id).
+		Scan(&status, &name, &path, &size)
+	if errors.Is(errRow, sql.ErrNoRows) {
+		return "", "", "", 0, false, nil
+	}
+	if errRow != nil {
+		return "", "", "", 0, false, errRow
+	}
+	return status, name, path, size, true, nil
 }
 
 // nullInt64 0 → NULL(可选时间列:initiated/hold_until 等;schema 头约定 1:

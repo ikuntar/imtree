@@ -34,6 +34,11 @@ type ConvStore interface {
 	SearchUsers(ctx context.Context, q string, limit int) ([]store.UserBrief, error)
 	CreateConv(ctx context.Context, convID, convType, createdBy string, memberIDs []string, now int64) error
 	SetConvName(ctx context.Context, convID, name string) error
+	// ListChangesSince 会话级变更同步(第三批 #2):rev > sinceRev 的原地变更行
+	// (编辑/撤回)+ 当前会话 rev。
+	ListChangesSince(ctx context.Context, convID string, sinceRev int64, limit int) ([]store.ChangeRow, int64, error)
+	// IsMember 成员判定(changes 端点的授权闸)。
+	IsMember(ctx context.Context, convID, userID string) (bool, error)
 }
 
 // LogoutService 单设备登出面(生产=*auth.Service.Logout)。
@@ -106,6 +111,8 @@ type convJSON struct {
 	MaxSeq      int64            `json:"max_seq"`
 	LastReadSeq int64            `json:"last_read_seq"`
 	UpdatedTs   int64            `json:"updated_ts"`
+	Rev         int64            `json:"rev"`     // 会话变更计数(第三批 #2)
+	MyRole      string           `json:"my_role"` // 我在该会话的角色(第三批 #5)
 }
 
 // listConvs GET /v1/convs:只列我是成员的会话。limit 默认 100 夹 1..500,
@@ -158,9 +165,94 @@ func (h *Handler) listConvs(w http.ResponseWriter, r *http.Request, uid string) 
 		out = append(out, convJSON{
 			ConvID: c.ConvID, Type: c.Type, Name: c.Name, Members: m, MembersRead: reads,
 			MaxSeq: c.MaxSeq, LastReadSeq: c.LastReadSeq, UpdatedTs: c.UpdatedTs,
+			Rev: c.Rev, MyRole: c.MyRole,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"convs": out, "has_more": hasMore})
+}
+
+// convChangeJSON 一条变更行的线上形态(第三批 #2)。sender_id 是**裸 id**(与
+// 成员数组、messages.sender_id 一致;帧面才是 principal),客户端按会话本地库
+// 直接覆盖同 seq 行即可。
+type convChangeJSON struct {
+	Seq         int64  `json:"seq"`
+	Rev         int64  `json:"rev"`
+	Kind        string `json:"kind"`
+	SenderID    string `json:"sender_id"`
+	Body        string `json:"body"`
+	Attachments string `json:"attachments,omitempty"`
+	Head        string `json:"head,omitempty"`
+	CreatedAt   int64  `json:"created_at"` // 毫秒(库里是秒,出口统一毫秒)
+	EditedAt    int64  `json:"edited_at,omitempty"`
+	EditCount   int64  `json:"edit_count,omitempty"`
+	UpdatedAt   int64  `json:"updated_at"` // 最近一次编辑/撤回时刻(毫秒)
+}
+
+// convChanges GET /v1/convs/{id}/changes?since_rev=N&limit=M
+//
+// 为什么需要:编辑/撤回是**原地改写旧 seq**,不产生新 seq;而 PULL 只按
+// seq 区间补拉。客户端离线期间别人撤回/编辑了它已拉过的消息,重连补拉
+// 0 条,本地永远保留原文。这里用一个不依赖时钟的会话级计数 rev 提供
+// 「我落后了哪些原地变更」(第三批 #2 方案 A)。
+func (h *Handler) convChanges(w http.ResponseWriter, r *http.Request, uid, convID string) {
+	if !checkGET(w, r) {
+		return
+	}
+	cs, e := h.convStore()
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	ok, err := cs.IsMember(r.Context(), convID, uid)
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "查会话成员: %v", err))
+		return
+	}
+	if !ok {
+		writeErr(w, newErr(ErrNotFound, "会话 %q 不存在或你不是成员", convID))
+		return
+	}
+	qv := r.URL.Query()
+	sinceRev := int64(0)
+	if s := strings.TrimSpace(qv.Get("since_rev")); s != "" {
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || n < 0 {
+			writeErr(w, newErr(CodeBadRequest, "since_rev 非法(需 ≥0 的整数)"))
+			return
+		}
+		sinceRev = n
+	}
+	limit := store.ChangesDefaultLimit
+	if s := strings.TrimSpace(qv.Get("limit")); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 1 {
+			writeErr(w, newErr(CodeBadRequest, "limit 非法(需正整数)"))
+			return
+		}
+		limit = n
+	}
+	rows, rev, err := cs.ListChangesSince(r.Context(), convID, sinceRev, limit)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, newErr(ErrNotFound, "会话 %q 不存在", convID))
+			return
+		}
+		writeErr(w, newErr(ErrInternal, "查会话变更: %v", err))
+		return
+	}
+	out := make([]convChangeJSON, 0, len(rows))
+	for _, c := range rows {
+		out = append(out, convChangeJSON{
+			Seq: c.Seq, Rev: c.Rev, Kind: c.Kind, SenderID: c.SenderID,
+			Body: c.Body, Attachments: c.Attachments, Head: c.Head,
+			CreatedAt: c.CreatedAt * 1000, EditedAt: c.EditedAt,
+			EditCount: c.EditCount, UpdatedAt: c.UpdatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"conv_id": convID, "rev": rev, "changes": out,
+		"has_more": len(rows) >= limit,
+	})
 }
 
 // convMaxMembers 群成员上限(含自己;与 store.MaxGroupMembers 同值,解耦声明)。
@@ -323,14 +415,20 @@ func (h *Handler) renameConv(w http.ResponseWriter, r *http.Request, uid, convID
 	writeJSON(w, http.StatusOK, map[string]any{"conv_id": convID, "name": name})
 }
 
-// me GET /v1/me:返回当前 token 主体的 id/name/role 与设备 id。
+// me GET /v1/me:返回当前 token 主体的 id/name/role 与设备 id;装配了云盘额度
+// 口径时附带 storage(第三批 #3,前端上传前提示/配额条用,不必等 initiate 被拒)。
 func (h *Handler) me(w http.ResponseWriter, r *http.Request, uid, deviceID string) {
 	if !checkGET(w, r) {
 		return
 	}
 	var name, role string
-	err := h.users.QueryRow(r.Context(), `SELECT COALESCE(name,''), role FROM users WHERE id=?`, uid).
-		Scan(&name, &role)
+	// quota_bytes 按**文本**读再自行解析:SQLite 是动态类型,历史/测试库里该列
+	// 出现过 ''(空串)这种非 NULL 的空值,直接扫进 NullInt64 会在运行时炸
+	// (2026-10-23 契约 e2e 抓到)。空串与 NULL 一律视为「未单独配额」。
+	var quotaRaw sql.NullString
+	err := h.users.QueryRow(r.Context(),
+		`SELECT COALESCE(name,''), role, quota_bytes FROM users WHERE id=?`, uid).
+		Scan(&name, &role, &quotaRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, newErr(ErrNotAuthenticated, "用户 %q 不存在", uid))
 		return
@@ -339,9 +437,31 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request, uid, deviceID strin
 		writeErr(w, newErr(ErrInternal, "查用户: %v", err))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"user_id": uid, "name": name, "role": role, "device_id": deviceID,
-	})
+	}
+	if h.storage != nil {
+		var used int64
+		if e := h.users.QueryRow(r.Context(),
+			`SELECT COALESCE(SUM(size),0) FROM files WHERE owner_id=? AND status<>'deleted'`, uid).
+			Scan(&used); e != nil {
+			writeErr(w, newErr(ErrInternal, "统计已用空间: %v", e))
+			return
+		}
+		q := h.storage.DefaultQuota
+		if v := strings.TrimSpace(quotaRaw.String); v != "" {
+			if n, perr := strconv.ParseInt(v, 10, 64); perr == nil && n >= 0 {
+				q = n // 用户单独配置的配额优先(users.quota_bytes)
+			}
+		}
+		resp["storage"] = map[string]any{
+			"used_bytes":     used, // 口径同 initiate 预检:含 uploading,不含已删文件
+			"quota_bytes":    q,
+			"max_file_bytes": h.storage.MaxFileBytes,
+			"hard_cap_bytes": h.storage.HardCapBytes,
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // listUsers GET /v1/users:q(name 子串)与 ids(逗号分隔)互斥;二者必居其一。

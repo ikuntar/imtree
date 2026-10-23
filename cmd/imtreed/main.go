@@ -37,6 +37,7 @@ import (
 	"imtree/internal/ratelimit"
 	"imtree/internal/services"
 	"imtree/internal/store"
+	"imtree/internal/tlsx"
 	"imtree/internal/transport"
 	"imtree/internal/tunnel"
 )
@@ -85,8 +86,10 @@ func main() {
 	}
 }
 
-// serverTLS 组装 TLS(§1/§3.3):pki 自产 CA 签叶(Ed25519,叶钥随进程)。
-// 客户端 pin 根 CA SPKI(DESIGN 加密裁决),故叶钥/叶证书可自由换发;
+// serverTLS 组装**自签叶** TLS 基座(§1/§3.3):pki 自产 CA 签叶(Ed25519,叶钥随进程)。
+// 客户端 pin 根 CA SPKI(DESIGN 加密裁决),故叶钥/叶证书可自由换发。
+// 用途有两处:帧口/节点口**恒用**这份(原生端 pin 本 CA、节点口还有 mTLS);
+// 浏览器 HTTPS 口在未配置外部证书(tls.cert_file/key_file)时也用它。
 // TODO: 叶证书落盘+到期前 30 天自动换发(PKI 换发里程碑)。
 func serverTLS(ca *pki.CA) (*tls.Config, error) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -338,9 +341,25 @@ func run() error {
 		return cl.Sub, nil // 已是 "user:<id>" principal(与 services.Entry.Owner 同形态)
 	})
 	httpProxy.SetLimiter(lim) // 补线:/proxy/ 请求按操作者限速(KindHTTP)
+	// 自签叶 TLS 基座:**帧口与节点口恒用**此份(pki 自产 CA 签叶,原生端 pin
+	// 根 CA 的 SPKI,节点口还在此之上开 mTLS)。
 	tlsCfg, err := serverTLS(ca)
 	if err != nil {
 		return err
+	}
+	// 浏览器 HTTPS 口:配了外部证书(Let's Encrypt IP 证书,前端第三批 #10)就用
+	// 外部证书 + 热加载,未配置则与旧版完全一致(自签叶)。从基线 Clone 后再改,
+	// 保证外部证书绝不会随 nodeTLS := tlsCfg.Clone() 泄漏到帧口/节点口。
+	webTLS := tlsCfg.Clone()
+	if cfg.TLS.CertFile != "" || cfg.TLS.KeyFile != "" {
+		reloader, err := tlsx.NewReloader(cfg.TLS.CertFile, cfg.TLS.KeyFile)
+		if err != nil {
+			return err // fail fast:配错证书不静默回落自签(否则浏览器告警而运维不知)
+		}
+		webTLS.Certificates = nil // 只走 GetCertificate,避免自签叶被优先选中
+		webTLS.GetCertificate = reloader.GetCertificate
+		logger.Info("HTTPS 口使用外部证书",
+			"cert", cfg.TLS.CertFile, "key", cfg.TLS.KeyFile, "fingerprint", reloader.Fingerprint())
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -366,8 +385,13 @@ func run() error {
 		}),
 		adminapi.WithGrants(db),
 		adminapi.WithServiceRegistry(svcReg), // G-5:/v1/services 的在线态/LAN 提示/属主真相源(活表)
-		adminapi.WithAudit(auditor),          // Q9:管理面操作落审计 + GET /v1/admin/audit 查询面
-		adminapi.WithLimiter(lim),            // 补线:/v1/* 端点防刷(KindHTTP,按操作者)
+		adminapi.WithStorageLimits(adminapi.StorageLimits{ // 第三批 #3:GET /v1/me 下发云盘额度
+			MaxFileBytes: cfg.Files.MaxFileSizeBytes,
+			HardCapBytes: cfg.Files.HardCapBytes,
+			DefaultQuota: cfg.Files.UserQuotaBytes,
+		}),
+		adminapi.WithAudit(auditor), // Q9:管理面操作落审计 + GET /v1/admin/audit 查询面
+		adminapi.WithLimiter(lim),   // 补线:/v1/* 端点防刷(KindHTTP,按操作者)
 	))
 
 	// 超时策略(审计 L-4):此前只有 ReadHeaderTimeout,慢速 body/坏客户端可长期
@@ -386,7 +410,7 @@ func run() error {
 		ReadTimeout:       120 * time.Second,
 		WriteTimeout:      300 * time.Second,
 		IdleTimeout:       120 * time.Second,
-		TLSConfig:         tlsCfg,
+		TLSConfig:         webTLS, // 浏览器口:外部证书(已配置时)或自签叶
 	}
 
 	errCh := make(chan error, 2)

@@ -129,12 +129,14 @@ func (c *Client) auth(s *sess) error {
 		msg := "imtree-proof-v1|" + auth.HashCode(c.L1Code) + "|" + d
 		proof.Sig = base64.RawURLEncoding.EncodeToString(ed25519.Sign(c.priv, []byte(msg)))
 	}
+	caps := map[string]any{"device_name": c.deviceName()}
 	if err := s.send(frame.MustJSONFrame(frame.TypeAuth, rid, frame.AuthPayload{
 		ProtoVersion: &v,
 		Method:       &method,
 		DeviceID:     &d,
 		Token:        token,
 		Proof:        proof,
+		ClientCaps:   caps,
 	})); err != nil {
 		return err
 	}

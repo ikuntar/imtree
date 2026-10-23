@@ -156,6 +156,12 @@ type MessageDraft struct {
 // RevokeMessage 撤回:原地改写**原行**为墓碑(kind='revoke'、清 body/attachments、
 // head.reply 记录),不占新 seq、禁止物理删行(PROTOCOL §4.3/Q12)。
 // 附带 files.ref_count 维护:被引用文件引用 -1(GC 判据联动,Q13)。
+//
+// 变更计数(第三批需求 #2 方案 A):撤回同样不产生新 seq,离线客户端靠 rev 才能
+// 发现「这条已经被撤了」。故在同一事务内先 bump 会话 rev,再把 rev 与
+// updated_at(revokedAt,毫秒)随墓碑一起写回;updated_at/rev 此前**没落库**
+// (revokedAt 参数被忽略),这里补齐。幂等:已是 revoke 的行直接 return,
+// 不 bump(重复撤回不得制造虚假变更),ref_count 也不再递减。
 func (d *DB) RevokeMessage(ctx context.Context, convID string, targetSeq int64, revokedAt int64) error {
 	return d.InTx(ctx, func(tx *sql.Tx) error {
 		var att sql.NullString
@@ -171,9 +177,15 @@ func (d *DB) RevokeMessage(ctx context.Context, convID string, targetSeq int64, 
 		if kind == "revoke" {
 			return nil // 幂等:重复撤回已墓碑行
 		}
+		// 变更计数:先 bump 会话 rev 并回读,再随墓碑一次写回本行
+		newRev, e := bumpConvRev(tx, convID)
+		if e != nil {
+			return e
+		}
 		// 墓碑改写:body/attachments 置 NULL(FTS 触发器据此摘索引,Q16「墓碑不进索引」)
-		if _, e = tx.Exec(`UPDATE messages SET kind='revoke', body=NULL, attachments=NULL
-			WHERE conv_id=? AND seq=?`, convID, targetSeq); e != nil {
+		if _, e = tx.Exec(`UPDATE messages SET rev=?, updated_at=?, kind='revoke',
+			body=NULL, attachments=NULL
+			WHERE conv_id=? AND seq=?`, newRev, revokedAt, convID, targetSeq); e != nil {
 			return e
 		}
 		// 引用计数递减(GC「引用 0」判据,Q13;JSON 解析在应用层完成属二期,
@@ -232,6 +244,9 @@ func (d *DB) EditMessage(ctx context.Context, convID, senderID string, targetSeq
 		if !curSender.Valid || curSender.String != senderID {
 			return nil // author=false:非作者(含系统消息 sender_id IS NULL)→ ERR_SCOPE_DENIED
 		}
+		// 作者比对通过 → author 必须置 true(2026-10-22 修复:此前漏置,导致
+		// UPDATE 已落库、上层却按 author=false 回 ERR_SCOPE_DENIED,且不重投)。
+		author = true
 		editCount = curCount + 1
 		base := head
 		if base == "" {
@@ -247,6 +262,20 @@ func (d *DB) EditMessage(ctx context.Context, convID, senderID string, targetSeq
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			found, author = true, false // 防御:条件不匹配则降级为非作者
+			return nil
+		}
+		// 变更计数(第三批需求 #2 方案 A):同一事务内 bump 会话 rev → 回读 →
+		// 写回本行的 rev/updated_at。放在 UPDATE **成功之后**:目标不存在、
+		// 非作者、条件不匹配三条路径都已在上面提前 return,绝不会碰 rev
+		// (rev 是离线补拉的唯一线索,误 bump 等于给所有客户端发噪音)。
+		newRev, e := bumpConvRev(tx, convID)
+		if e != nil {
+			return e
+		}
+		if _, e := tx.Exec(
+			`UPDATE messages SET rev=?, updated_at=? WHERE conv_id=? AND seq=?`,
+			newRev, editedAt, convID, targetSeq); e != nil {
+			return fmt.Errorf("store: 编辑变更标记(seq=%d): %w", targetSeq, e)
 		}
 		return nil
 	})

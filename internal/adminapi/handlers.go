@@ -66,12 +66,17 @@ type Handler struct {
 	convs   ConvStore          // 控制面会话/用户数据面(nil=回退 h.users 断言;见 controlplane.go)
 	logouts LogoutService      // 单设备登出面(nil=回退 h.cred 断言;见 controlplane.go)
 	svcList ServiceListFunc    // 服务注册表活表快照(nil=只有 DB 数据源;见 services_list.go)
+	storage *StorageLimits     // 云盘额度口径(nil=不下发 storage;见 options.go)
+	refresh TokenRefresher     // HTTP 续期面(nil=端点回 501;见 options.go)
 }
 
 // NewHandler 装配;cred 为 *auth.Service(或其方法子集实现),users 为 *store.DB;
 // opts 可选(WithAudit/WithLimiter),不传即不启用横切面(向后兼容)。
 func NewHandler(cred CredService, users Store, opts ...Option) *Handler {
 	h := &Handler{cred: cred, users: users}
+	if r, ok := cred.(TokenRefresher); ok {
+		h.refresh = r // *auth.Service 直接满足;测试桩不实现则端点回 501
+	}
 	for _, o := range opts {
 		o(h)
 	}

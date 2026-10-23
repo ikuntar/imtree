@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -50,9 +51,11 @@ type Client struct {
 	// Store 引擎状态持久面(nil=仅内存,进程重启会丢 refresh 与设备私钥)。
 	// 设备号/私钥/refresh 的跨重启稳定性都靠它;宿主可用 FileStore 或系统凭据库实现。
 	Store    StateStore
-	L1Code   string            // 管理员签发的一次性 L1 码(首用;换 refresh 后可续)
-	DeviceID string            // 稳定设备号(显式配置优先;留空=从 Store 恢复,再空则生成 eng-<hex16>)
-	Mappings map[string]string // service_id(形如 "node:webdav")→ 本地端口
+	L1Code   string // 管理员签发的一次性 L1 码(首用;换 refresh 后可续)
+	DeviceID string // 稳定设备号(显式配置优先;留空=从 Store 恢复,再空则生成 eng-<hex16>)
+	// DeviceName 可读设备名(空=自动「imtree-cli <GOOS>/<GOARCH>」)。
+	DeviceName string
+	Mappings   map[string]string // service_id(形如 "node:webdav")→ 本地端口
 	// ParentPID 父进程看门(0=关;daemon 模式由宿主传入):父进程消失后引擎自行退出。
 	ParentPID int
 	ListOnly  bool         // true=只打印服务表,不起映射(--list)
@@ -152,4 +155,12 @@ func (c *Client) Run(ctx context.Context) error {
 			backoff = maxBackoff
 		}
 	}
+}
+
+// deviceName 上报用设备名(展示用途;空则按平台自动生成)。
+func (c *Client) deviceName() string {
+	if c.DeviceName != "" {
+		return c.DeviceName
+	}
+	return "imtree-cli " + runtime.GOOS + "/" + runtime.GOARCH
 }

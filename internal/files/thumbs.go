@@ -330,8 +330,8 @@ func (h *Handler) thumb(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	switch row.Status {
-	case "deleted":
-		writeErr(w, newErr(ErrFileRecycled, "文件已回收(§5.2)"))
+	case "deleted": // 防御:loadOwnFile 已拦截墓碑(410 + name/size,不读盘)
+		writeErr(w, errFileDeleted(row.Name, row.Size))
 		return
 	case "uploading":
 		writeErr(w, newErr(ErrFileNotReady, "文件未 complete(§5.1)"))

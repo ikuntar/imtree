@@ -105,6 +105,8 @@ func TestDefault_PassesValidate(t *testing.T) {
 func TestLoad_NoFileFallsBackToDefaults(t *testing.T) {
 	t.Setenv("IMTREE_DATA_DIR", t.TempDir()) // 空目录 → 无 config.json
 	t.Setenv("IMTREE_LISTEN_ADDR", "")
+	t.Setenv("IMTREE_TLS_CERT_FILE", "") // 前端第三批 #10:防宿主环境残留导致非 hermetic
+	t.Setenv("IMTREE_TLS_KEY_FILE", "")
 	c, err := Load("")
 	if err != nil {
 		t.Fatalf("Load(\"\") 无文件: %v", err)

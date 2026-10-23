@@ -22,7 +22,8 @@ const bodyLimit = 64 << 10
 func (h *Handler) Register(mux *http.ServeMux) { mux.Handle("/v1/", h) }
 
 // ServeHTTP 分发(三层鉴权):
-//   - 无需登录:POST /v1/invites/redeem(邀请码即凭证,§8/Q10);
+//   - 无需登录:POST /v1/invites/redeem(邀请码即凭证,§8/Q10)、
+//     POST /v1/token/refresh(第三批 #11:refresh 换新 access,不顶号);
 //   - 用户自助面(仅需有效 L2 token,任意角色):GET /v1/devices、
 //     DELETE /v1/devices/{id}、POST /v1/password(§3.1/§3.4)、grants/shares、
 //     控制面 GET|POST /v1/convs、GET /v1/me、GET /v1/users、POST /v1/logout、
@@ -40,6 +41,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.redeemInvite(w, r)
+		return
+	}
+
+	// ①b HTTP 续期入口:无需登录(access 过期正是使用场景;refresh 自身即凭证,
+	// 旧值重放按 TV-07 吊销全部会话)。不登记设备,故不会顶号踢掉在线 WS 连接。
+	if rest == "token/refresh" {
+		h.tokenRefresh(w, r)
 		return
 	}
 
@@ -76,9 +84,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// POST /v1/convs/{id}/name(G-4:群名)
 			path := strings.TrimPrefix(rest, "convs/")
 			id, action, ok := strings.Cut(path, "/")
-			if !ok || action != "name" || !validID(id) {
+			if !ok || !validID(id) || (action != "name" && action != "changes") {
 				writeJSON(w, http.StatusNotFound,
 					errEnvelope{Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})
+				return
+			}
+			if action == "changes" {
+				h.convChanges(w, r, uid, id) // 第三批 #2:原地变更(编辑/撤回)同步
 				return
 			}
 			h.renameConv(w, r, uid, id)

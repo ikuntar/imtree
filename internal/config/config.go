@@ -57,6 +57,7 @@ type Config struct {
 	DB             DB       `json:"db"`         // PARAMS Q8
 	BWLimit        BWLimit  `json:"bw_limit"`   // PARAMS Q15 三层字节限速(节点档出口)
 	Backup         Backup   `json:"backup"`     // PARAMS 运维节:定时冷备周期/保留份数
+	TLS            TLS      `json:"tls"`        // 浏览器 HTTPS 口的外部证书(前端第三批 #10)
 	Shutdown       Duration `json:"shutdown_timeout"`
 
 	// NodeServiceBinds 节点侧「服务 → 绑定会话」配置(节点程序读,imtreed 不使用):
@@ -159,6 +160,20 @@ type PKI struct {
 // 并同步 PARAMS.md(文档先行:改默认值先改 PARAMS;0 表示该档不限速)。
 type BWLimit struct {
 	NodeBulkBps int64 `json:"node_bulk_bps"`
+}
+
+// TLS —— 浏览器 HTTPS 口的外部证书(前端第三批 #10:ECS 用 Let's Encrypt
+// IP 证书,shortlived 档约 6 天,须每 2–3 天换)。
+//
+// 作用域红线:仅 HTTP/WS 口(浏览器访问)。帧口 8444 与节点口 8445 恒用 pki
+// 自产 CA 签的叶证书——原生端 pin 根 CA 的 SPKI,节点口还有 mTLS,换成公共
+// 证书会直接断链。
+//
+// 两字段都空 = 不启用外部证书,沿用自签叶(与旧版行为完全一致);只配一个 =
+// 启动报错(见 Validate)。文件变化后热加载,无需重启进程。
+type TLS struct {
+	CertFile string `json:"cert_file"` // 证书链 PEM(可含中间证书,叶在前)
+	KeyFile  string `json:"key_file"`  // 私钥 PEM(PKCS#8 或 PKCS#1/EC)
 }
 
 // DB —— PARAMS Q8 PRAGMA 与应用侧运维参数。

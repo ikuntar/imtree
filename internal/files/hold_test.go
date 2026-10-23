@@ -92,18 +92,18 @@ func TestHoldReleaseEndpoint(t *testing.T) {
 		t.Fatalf("非属主 release 应 404+ERR_FILE_NOT_FOUND,实际 %d %s", code, body)
 	}
 
-	// --- deleted 态:410(completed_at 保留 → ERR_FILE_RECYCLED) ---
+	// --- deleted 态:410 + ERR_FILE_DELETED(墓碑统一码,带 name/size) ---
 	if err := db.InTx(ctx, func(tx *sql.Tx) error {
 		_, e := tx.Exec(`UPDATE files SET status='deleted' WHERE id=?`, id)
 		return e
 	}); err != nil {
 		t.Fatalf("置 deleted: %v", err)
 	}
-	if code, body := doJSON(t, h, http.MethodPost, "/files/"+id+"/hold", "u1", nil); code != http.StatusGone || errCode(t, body) != ErrFileRecycled {
-		t.Fatalf("deleted 态 hold 应 410+ERR_FILE_RECYCLED,实际 %d %s", code, body)
+	if code, body := doJSON(t, h, http.MethodPost, "/files/"+id+"/hold", "u1", nil); code != http.StatusGone || errCode(t, body) != ErrFileDeleted {
+		t.Fatalf("deleted 态 hold 应 410+ERR_FILE_DELETED,实际 %d %s", code, body)
 	}
-	if code, body := doJSON(t, h, http.MethodPost, "/files/"+id+"/release", "u1", nil); code != http.StatusGone || errCode(t, body) != ErrFileRecycled {
-		t.Fatalf("deleted 态 release 应 410+ERR_FILE_RECYCLED,实际 %d %s", code, body)
+	if code, body := doJSON(t, h, http.MethodPost, "/files/"+id+"/release", "u1", nil); code != http.StatusGone || errCode(t, body) != ErrFileDeleted {
+		t.Fatalf("deleted 态 release 应 410+ERR_FILE_DELETED,实际 %d %s", code, body)
 	}
 
 	// --- 非法 file_id:非 [0-9a-f] → 404 ---

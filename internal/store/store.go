@@ -99,6 +99,14 @@ func Open(ctx context.Context, cfg *config.Config) (*DB, error) {
 		_ = r.Close()
 		return nil, err
 	}
+	// 会话级 rev 变更同步(第三批需求 #2 方案 A):conversations.rev /
+	// messages.rev / messages.updated_at + ix_messages_rev。存量库必须补,
+	// 否则按 rev 补拉的查询直接 no such column。
+	if err := migrateChangeRev(w); err != nil {
+		_ = w.Close()
+		_ = r.Close()
+		return nil, err
+	}
 
 	d := &DB{writer: w, reader: r,
 		tasks: make(chan *task, 256),
@@ -275,6 +283,47 @@ func migrateConvName(w *sql.DB) error {
 	}
 	if _, err := w.Exec(`ALTER TABLE conversations ADD COLUMN name TEXT`); err != nil {
 		return fmt.Errorf("store: 迁移 conversations.name: %w", err)
+	}
+	return nil
+}
+
+// migrateChangeRev 给存量库补「会话级 rev 变更同步」所需的列与索引
+// (第三批需求 #2 方案 A,2026-10-23 拍板)。
+//
+// 背景:产品没有推送、客户端离线是常态。PULL 只按 since_seq 返回**新增**消息,
+// 而编辑/撤回是原地改写旧 seq(不产生新 seq)——离线期间别人改了/撤了你已拉过
+// 的消息,重连补拉得到 0 条,本地永远留着原文。解法是会话级单调计数 rev:
+//
+//	conversations.rev   每次原地变更 +1(变更游标);
+//	messages.rev        该行最近一次变更所处的会话 rev 代次(0=从未变更);
+//	messages.updated_at 最近一次编辑/撤回时刻(毫秒,NULL=从未变更)。
+//
+// 仅补结构,不回填:既有行 rev=0/updated_at=NULL 的语义正是「从未变更」。
+//
+// 幂等:ALTER TABLE ADD COLUMN 不支持 IF NOT EXISTS,先 PRAGMA table_info 判列
+// (tableHasColumn);索引用 CREATE INDEX IF NOT EXISTS。新库 schema.sql 已带全部
+// 三项,此处为三连空操作。
+func migrateChangeRev(w *sql.DB) error {
+	cols := []struct{ table, column, ddl string }{
+		{"conversations", "rev", `ALTER TABLE conversations ADD COLUMN rev INTEGER NOT NULL DEFAULT 0`},
+		{"messages", "rev", `ALTER TABLE messages ADD COLUMN rev INTEGER NOT NULL DEFAULT 0`},
+		{"messages", "updated_at", `ALTER TABLE messages ADD COLUMN updated_at INTEGER`},
+	}
+	for _, c := range cols {
+		has, err := tableHasColumn(w, c.table, c.column)
+		if err != nil {
+			return fmt.Errorf("store: 查 %s 列(%s): %w", c.table, c.column, err)
+		}
+		if has {
+			continue
+		}
+		if _, err := w.Exec(c.ddl); err != nil {
+			return fmt.Errorf("store: 迁移 %s.%s: %w", c.table, c.column, err)
+		}
+	}
+	// 补拉主查询:WHERE conv_id=? AND rev>? ORDER BY rev ASC
+	if _, err := w.Exec(`CREATE INDEX IF NOT EXISTS ix_messages_rev ON messages(conv_id, rev)`); err != nil {
+		return fmt.Errorf("store: 建 messages.rev 索引: %w", err)
 	}
 	return nil
 }

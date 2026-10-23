@@ -69,7 +69,7 @@ def seed_users():
             ("u-node", "nodeagent", h("nodepw"), "member")]
     for uid, name, pw, role in rows:
         db.execute("INSERT INTO users (id,name,pass_hash,role,quota_bytes,created_at) "
-                   "VALUES (?,?,?,?,'',1)", (uid, name, pw, role))
+                   "VALUES (?,?,?,?,NULL,1)", (uid, name, pw, role))
     db.commit()
     db.close()
     log("种子用户就绪")

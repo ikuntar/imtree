@@ -7,6 +7,7 @@ import (
 	"net"
 
 	"imtree/internal/audit"
+	"imtree/internal/auth"
 	"imtree/internal/ratelimit"
 	"imtree/internal/store"
 )
@@ -108,4 +109,25 @@ func (h *Handler) allowIn(uid string) (bool, int64) {
 		return true, 0
 	}
 	return h.limiter.Allow(ratelimit.KindHTTP, uid)
+}
+
+// StorageLimits 云盘额度口径(第三批 #3):给 GET /v1/me 下发,前端据此在上传前
+// 提示并画配额条,不必等 initiate 回 413。零值=不下发该字段(未装配)。
+type StorageLimits struct {
+	MaxFileBytes int64 // 单文件上限(Files.MaxFileSizeBytes)
+	HardCapBytes int64 // 全站硬顶(Files.HardCapBytes)
+	DefaultQuota int64 // 未单独配额的用户的默认配额(Files.UserQuotaBytes)
+}
+
+// WithStorageLimits 注入云盘额度口径(nil/零值安全:未注入则 /v1/me 不带 storage)。
+func WithStorageLimits(l StorageLimits) Option {
+	return func(h *Handler) { h.storage = &l }
+}
+
+// TokenRefresher 可选:refresh → 新 access+refresh 的轮换面(第三批 #11 HTTP 续期)。
+// 生产实现=*auth.Service.Rotate,它**只轮换凭证、不登记设备**,所以不会触发
+// 「同 device_id 顶号」把长开的 WS 连接踢掉——这正是 HTTP 续期相对于
+// 「新开连接 + refresh 做 AUTH」的关键差别。
+type TokenRefresher interface {
+	Rotate(ctx context.Context, refreshToken string) (*auth.TokenPair, error)
 }

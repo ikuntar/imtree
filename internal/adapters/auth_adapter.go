@@ -16,6 +16,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"imtree/internal/api"
@@ -115,7 +116,7 @@ func (a *AuthAdapter) authPassword(ctx context.Context, p *frame.AuthPayload, de
 	if auth.IsLegacySHA256Hash(passHash) {
 		a.upgradePassHash(ctx, uid, p.Password)
 	}
-	return a.issuePair(ctx, uid, deviceID)
+	return a.issuePair(ctx, uid, deviceID, deviceUA(p))
 }
 
 // upgradePassHash 登录升级回写:argon2id 重算 + UPDATE users.pass_hash。
@@ -200,13 +201,34 @@ func (a *AuthAdapter) authL1(ctx context.Context, p *frame.AuthPayload, deviceID
 	if err != nil {
 		return nil, err
 	}
-	return a.issuePair(ctx, uid, deviceID)
+	return a.issuePair(ctx, uid, deviceID, deviceUA(p))
+}
+
+// deviceUA 从 AUTH.client_caps 取可读设备名(第三批 #7):优先 device_name,
+// 兼容 ua;都没有则空串(不回退 HTTP User-Agent —— 帧面 TCP 连接没有该头,
+// 两条路径口径会不一致,宁可空着由前端补)。长度按 120 rune 截断防灌库。
+func deviceUA(p *frame.AuthPayload) string {
+	if p == nil {
+		return ""
+	}
+	for _, k := range []string{"device_name", "ua"} {
+		if v, ok := p.ClientCaps[k].(string); ok {
+			if v = strings.TrimSpace(v); v != "" {
+				r := []rune(v)
+				if len(r) > 120 {
+					v = string(r[:120])
+				}
+				return v
+			}
+		}
+	}
+	return ""
 }
 
 // issuePair 登录收尾:设备登记(同 device_id 顶号由 api 注册表踢线,§3.4)→
 // 签发 L2 双凭证(§3.1)。
-func (a *AuthAdapter) issuePair(ctx context.Context, uid, deviceID string) (*api.AuthenticateResult, error) {
-	if _, err := a.Svc.UpsertDevice(ctx, uid, deviceID, "", ""); err != nil {
+func (a *AuthAdapter) issuePair(ctx context.Context, uid, deviceID, ua string) (*api.AuthenticateResult, error) {
+	if _, err := a.Svc.UpsertDevice(ctx, uid, deviceID, "", ua); err != nil {
 		return nil, err
 	}
 	pair, err := a.Svc.IssuePair(ctx, uid, deviceID)
