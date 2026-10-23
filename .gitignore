@@ -15,3 +15,9 @@ __pycache__/
 
 # 本地录屏/会话脚本(个人用,不入库)
 rec_*.sh
+
+# 构建产物(不该入库)
+imtreed
+imtree-cli
+imtree-node
+imtree-certgen
