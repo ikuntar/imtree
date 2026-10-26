@@ -35,7 +35,14 @@ type SessionKicker interface {
 
 // WithSessionKicker 注入会话踢线面(nil 安全:未注入即跳过即时踢线)。
 func WithSessionKicker(k SessionKicker) Option {
-	return func(h *Handler) { h.kicker = k }
+	return func(h *Handler) {
+		h.kicker = k
+		// 同一实现通常也支持按用户踢线(api.Registry 两者都有):顺手接上,
+		// 不给装配层再加一个 Option。
+		if uk, ok := k.(UserKicker); ok {
+			h.ukicker = uk
+		}
+	}
 }
 
 // ServiceOwnerLookup 可选:resource(如 svc:<id>)→ 属主身份(来自服务注册表
@@ -130,4 +137,31 @@ func WithStorageLimits(l StorageLimits) Option {
 // 「新开连接 + refresh 做 AUTH」的关键差别。
 type TokenRefresher interface {
 	Rotate(ctx context.Context, refreshToken string) (*auth.TokenPair, error)
+}
+
+// AdminStore 管理端数据面(生产=*store.DB;docs/ADMIN-DESIGN.md §3)。
+// 单独成接口:adminapi 只依赖"字段级"能力,不 import 整个 store 的其它语义。
+type AdminStore interface {
+	ListAdminUsers(ctx context.Context, q, role, status string, limit int, cursor string) ([]store.AdminUserRow, string, int, error)
+	CountActiveAdmins(ctx context.Context) (int, error)
+	AdminUserDetail(ctx context.Context, id string) (store.AdminUserDetail, bool, error)
+	ListAdminInvites(ctx context.Context, status string, limit int, cursor string) ([]store.AdminInviteRow, string, error)
+	ListAdminConvs(ctx context.Context, typ string, limit int, cursor string) ([]store.AdminConvRow, string, error)
+	SetUserDisabled(ctx context.Context, id string, disabled bool, now int64) (bool, bool, error)
+	SetUserRole(ctx context.Context, id, role string) (bool, error)
+	UserAdminMeta(ctx context.Context, id string) (role string, disabled, found bool, err error)
+	RevokeAllUserCredentials(ctx context.Context, id string) (devices int, tokens int, err error)
+}
+
+// AccountAdmin 账号治理面(生产=*auth.Service):停用/重置口令时的凭证吊销。
+type AccountAdmin interface {
+	RevokeAllForUser(ctx context.Context, userID string) (devices int, tokens int, err error)
+	SetPassword(ctx context.Context, userID, password string) error
+	NewPassword() (string, error)
+}
+
+// UserKicker 按用户踢线(生产=api.Registry;未装配则跳过即时断连)。
+// 与 SessionKicker(按设备)分开声明:加方法到既有接口会破坏所有测试桩。
+type UserKicker interface {
+	KickUser(userID, code, message string) int
 }

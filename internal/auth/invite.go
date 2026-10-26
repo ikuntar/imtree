@@ -61,9 +61,9 @@ func (s *Service) RedeemInvite(ctx context.Context, code, redeemedBy string) (st
 	var id string
 	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `UPDATE invites
-			SET use_count=use_count+1, status='redeemed', redeemed_by=?
+			SET use_count=use_count+1, status='redeemed', redeemed_by=?, redeemed_at=?
 			WHERE code_hash=? AND status='pending' AND use_count<max_uses AND expires_at>?`,
-			redeemedBy, hash, s.Now().Unix())
+			redeemedBy, s.Now().Unix(), hash, s.Now().Unix())
 		if err != nil {
 			return newErr(ErrCodeInternal, "核销邀请: %v", err)
 		}

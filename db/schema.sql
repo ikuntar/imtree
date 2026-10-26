@@ -58,6 +58,9 @@ CREATE TABLE users (
   role         TEXT NOT NULL DEFAULT 'member'
                CHECK (role IN ('admin','member')),
   quota_bytes  INTEGER,                        -- 云盘配额(字节);NULL=用全局默认(Q14)
+  disabled     INTEGER NOT NULL DEFAULT 0
+               CHECK (disabled IN (0,1)),      -- 1=停用(拒绝登录/续期;凭证与设备同时撤销)
+  disabled_at  INTEGER,                        -- 停用时刻(unixepoch 秒);NULL=未停用
   created_at   INTEGER NOT NULL                -- unixepoch 秒
 );
 -- 用户名唯一(2026-10-21 拍板,G-17):登录按 name 查用户,重名即歧义登录。
@@ -401,6 +404,7 @@ CREATE TABLE invites (
   status      TEXT NOT NULL DEFAULT 'pending'
               CHECK (status IN ('pending','redeemed','expired','revoked')),
   redeemed_by TEXT REFERENCES users(id),        -- 核销产生的新用户
+  redeemed_at INTEGER,                          -- 核销时刻(unixepoch 秒);管理端邀请列表用
   created_at  INTEGER NOT NULL,
   note        TEXT,                             -- 签发备注(审计/追溯)
   UNIQUE (code_hash)
@@ -517,3 +521,40 @@ CREATE TABLE schema_version (
 --     变更(bump 一次);②会话名/成员变动是否也 bump rev(当前不 bump,只覆盖
 --     消息原地变更);③rev 无上界保护(INTEGER 溢出前需切代际,远景问题)。
 -- ============================================================================
+
+-- ------------------------------------------------------------------ 凭证簿记
+-- 历史上这两表由 auth.Init 运行期建(schema.sql 注释声明"尚未收编"),但 store 层的
+-- 管理端止损动作(停用/重置口令要吊销全部凭证)会直接改 issued_tokens——建表
+-- 责任分散会让 store 单测/新库初始化出现 no such table。2026-10-23 收编到 schema,
+-- auth.Init 保留 CREATE IF NOT EXISTS 兼容旧库。
+CREATE TABLE IF NOT EXISTS issued_tokens (
+  jti            TEXT PRIMARY KEY,
+  user_id        TEXT NOT NULL,
+  device_id      TEXT NOT NULL,
+  aud            TEXT NOT NULL CHECK (aud IN ('access','refresh')),
+  token_hash     TEXT NOT NULL,
+  status         TEXT NOT NULL DEFAULT 'active'
+                 CHECK (status IN ('active','rotated','superseded','revoked')),
+  family_jti     TEXT,
+  session_since  INTEGER NOT NULL,
+  issued_at      INTEGER NOT NULL,
+  expires_at     INTEGER NOT NULL,
+  last_used_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_issued_ud ON issued_tokens(user_id, device_id, status);
+CREATE INDEX IF NOT EXISTS idx_issued_hash ON issued_tokens(token_hash, status);
+
+CREATE TABLE IF NOT EXISTS l1_codes (
+  id          TEXT PRIMARY KEY,
+  code_hash   TEXT NOT NULL UNIQUE,
+  user_id     TEXT NOT NULL,
+  max_uses    INTEGER NOT NULL DEFAULT 1 CHECK (max_uses >= 1),
+  use_count   INTEGER NOT NULL DEFAULT 0 CHECK (use_count >= 0),
+  status      TEXT NOT NULL DEFAULT 'pending'
+              CHECK (status IN ('pending','bound','consumed','revoked')),
+  device_id   TEXT,
+  cnf_pubkey  TEXT,
+  created_at  INTEGER NOT NULL,
+  expires_at  INTEGER NOT NULL,
+  bound_at    INTEGER
+);

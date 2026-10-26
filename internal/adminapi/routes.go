@@ -28,7 +28,9 @@ func (h *Handler) Register(mux *http.ServeMux) { mux.Handle("/v1/", h) }
 //     DELETE /v1/devices/{id}、POST /v1/password(§3.1/§3.4)、grants/shares、
 //     控制面 GET|POST /v1/convs、GET /v1/me、GET /v1/users、POST /v1/logout、
 //     POST /v1/auth/l1(任意登录用户可自助签发,非 admin 只能给自己);
-//   - 管理面(requireAdmin):admin/users|convs|invites|audit。
+//   - 管理面(requireAdmin):admin/users(GET 列表/POST 建号,/{id} GET 详情,
+//     /{id}/disable|enable|password|role|kick POST)、admin/invites(GET/POST/DELETE {id})、
+//     admin/convs(GET 列表/POST 建会话)、admin/audit(GET)。见 docs/ADMIN-DESIGN.md。
 //
 // 路由解析手解路径(仿 internal/files)。
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -136,13 +138,57 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case rest == "admin/users":
-		h.createUser(w, r, uid)
-	case rest == "admin/convs":
-		h.createConv(w, r, uid)
+		// 同一资源两种方法:GET=列表(只读),POST=建号。
+		switch r.Method {
+		case http.MethodGet:
+			h.listAdminUsers(w, r)
+		case http.MethodPost:
+			h.createUser(w, r, uid)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, errEnvelope{
+				Error: newErr(ErrMethodNotAllowed, "method must be GET|POST, got %s", r.Method)})
+		}
+	case strings.HasPrefix(rest, "admin/users/"):
+		path := strings.TrimPrefix(rest, "admin/users/")
+		id, action, hasAction := strings.Cut(path, "/")
+		if !validID(id) {
+			writeErr(w, newErr(CodeBadRequest, "user id 非法"))
+			return
+		}
+		if !hasAction {
+			if r.Method != http.MethodGet {
+				writeJSON(w, http.StatusMethodNotAllowed, errEnvelope{
+					Error: newErr(ErrMethodNotAllowed, "method must be GET, got %s", r.Method)})
+				return
+			}
+			h.adminUserDetail(w, r, id)
+			return
+		}
+		switch action {
+		case "disable":
+			h.disableUser(w, r, uid, id)
+		case "enable":
+			h.enableUser(w, r, uid, id)
+		case "password":
+			h.resetUserPassword(w, r, uid, id)
+		case "role":
+			h.setUserRole(w, r, uid, id)
+		case "kick":
+			h.kickUser(w, r, uid, id)
+		default:
+			writeJSON(w, http.StatusNotFound, errEnvelope{
+				Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})
+		}
 	case rest == "admin/invites":
-		h.createInvite(w, r, uid)
-	case rest == "admin/audit":
-		h.listAudit(w, r) // Q9 审计可查:审计行 + 链完整性(见 audit.go)
+		switch r.Method {
+		case http.MethodGet:
+			h.listAdminInvites(w, r)
+		case http.MethodPost:
+			h.createInvite(w, r, uid)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, errEnvelope{
+				Error: newErr(ErrMethodNotAllowed, "method must be GET|POST, got %s", r.Method)})
+		}
 	case strings.HasPrefix(rest, "admin/invites/"):
 		id := strings.TrimPrefix(rest, "admin/invites/")
 		if !validID(id) || strings.Contains(id, "/") {
@@ -150,6 +196,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.revokeInvite(w, r, uid, id)
+	case rest == "admin/convs":
+		switch r.Method {
+		case http.MethodGet:
+			h.listAdminConvs(w, r)
+		case http.MethodPost:
+			h.createConv(w, r, uid)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, errEnvelope{
+				Error: newErr(ErrMethodNotAllowed, "method must be GET|POST, got %s", r.Method)})
+		}
+	case rest == "admin/audit":
+		h.listAudit(w, r) // Q9 审计可查:审计行 + 链完整性(见 audit.go)
 	default:
 		// §7 无路由未命中专码→404 + ERR_BAD_REQUEST(retryable=false,申报)。
 		writeJSON(w, http.StatusNotFound, errEnvelope{Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})

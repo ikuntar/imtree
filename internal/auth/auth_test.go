@@ -50,7 +50,8 @@ func newTestDB(t *testing.T) *sql.DB {
 	for _, ddl := range []string{
 		`CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL,
 			pass_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member',
-			quota_bytes INTEGER, created_at INTEGER NOT NULL)`,
+			quota_bytes INTEGER, disabled INTEGER NOT NULL DEFAULT 0,
+			disabled_at INTEGER, created_at INTEGER NOT NULL)`,
 		`CREATE TABLE devices (id TEXT PRIMARY KEY,
 			user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 			token_hash TEXT, bound_pubkey TEXT, bound_at INTEGER,
@@ -61,7 +62,8 @@ func newTestDB(t *testing.T) *sql.DB {
 			max_uses INTEGER NOT NULL DEFAULT 1 CHECK (max_uses >= 1),
 			use_count INTEGER NOT NULL DEFAULT 0 CHECK (use_count >= 0),
 			expires_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
-			redeemed_by TEXT, created_at INTEGER NOT NULL, note TEXT)`,
+			redeemed_by TEXT, redeemed_at INTEGER,
+			created_at INTEGER NOT NULL, note TEXT)`,
 	} {
 		if _, err := db.Exec(ddl); err != nil {
 			t.Fatalf("建表: %v", err)

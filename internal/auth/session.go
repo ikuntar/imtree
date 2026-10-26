@@ -90,6 +90,11 @@ func (s *Service) Rotate(ctx context.Context, refreshToken string) (*TokenPair, 
 	if err != nil {
 		return nil, err
 	}
+	// 停用账号不得续期(管理端停用会同时吊销凭证,这里是第二道闸:即便有人
+	// 拿着吊销前的 refresh,也不能把会话续回来)。
+	if err := s.EnsureActive(ctx, uid); err != nil {
+		return nil, err
+	}
 	var pair *TokenPair
 	var authErr error // 吊销类裁决:须**随事务提交**后再返回(回滚会撤销吊销写)
 	err = s.store.InTx(ctx, func(tx *sql.Tx) error {

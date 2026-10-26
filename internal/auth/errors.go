@@ -20,6 +20,9 @@ const (
 	ErrCodeInternal          Code = "ERR_INTERNAL"
 	// ErrCodeBadRequest 参数/状态不可执行(HTTP 面 400;如撤销已核销邀请)。
 	ErrCodeBadRequest Code = "ERR_BAD_REQUEST"
+	// ErrCodeAccountDisabled 账号已停用(管理端治理动作,HTTP 403)。
+	// 停用是"四处同时生效"的:标志位 + 全部凭证 revoked + 设备撤销 + 踢线。
+	ErrCodeAccountDisabled Code = "ERR_ACCOUNT_DISABLED"
 )
 
 // Error 携带 §7 码;retryable 一律 false(§7 鉴权类码无自动重试路径,
@@ -70,6 +73,7 @@ var (
 	ErrBadToken          = &Error{ErrCodeNotAuthenticated, "token 结构/算法非法(alg 非 EdDSA 一律拒,§3.1)"}
 	ErrBadProof          = &Error{ErrCodeDeviceMismatch, "DPoP 式 proof 验签失败"}
 	ErrUserNotFound      = &Error{ErrCodeNotAuthenticated, "用户不存在或口令不符"}
+	ErrAccountDisabled   = &Error{ErrCodeAccountDisabled, "账号已停用(管理端处置;请联系管理员恢复)"}
 	// ErrInviteNotFound 邀请行不存在(管理面撤销 → 404;与「已吊销」幂等语义
 	// 区分)。普通哨兵:调用方 errors.Is 判定即可。
 	ErrInviteNotFound = errors.New("invite: 邀请不存在")

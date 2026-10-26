@@ -228,6 +228,11 @@ func deviceUA(p *frame.AuthPayload) string {
 // issuePair 登录收尾:设备登记(同 device_id 顶号由 api 注册表踢线,§3.4)→
 // 签发 L2 双凭证(§3.1)。
 func (a *AuthAdapter) issuePair(ctx context.Context, uid, deviceID, ua string) (*api.AuthenticateResult, error) {
+	// 停用拦截必须在设备登记**之前**:UpsertDevice 会把 devices.revoked 复位成
+	// 0(重新登录=设备恢复可用),先登记再拒绝会留下一个"已解封"的设备行。
+	if err := a.Svc.EnsureActive(ctx, uid); err != nil {
+		return nil, err
+	}
 	if _, err := a.Svc.UpsertDevice(ctx, uid, deviceID, "", ua); err != nil {
 		return nil, err
 	}

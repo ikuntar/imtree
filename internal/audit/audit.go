@@ -39,6 +39,13 @@ const (
 	ActionStreamOpen   = "stream_open"
 	ActionRotate       = "rotate" // 轮转(本包自动记录)
 	ActionDelete       = "delete" // 删除(本包自动记录)
+	// 管理端治理动作(docs/ADMIN-DESIGN.md §4):全部 security=true,
+	// detail 只放计数/原因,绝不放明文口令或 token。
+	ActionUserDisable    = "user_disable"
+	ActionUserEnable     = "user_enable"
+	ActionUserPassword   = "user_password_reset"
+	ActionUserRoleChange = "user_role_change"
+	ActionUserKick       = "user_kick"
 )
 
 // ErrNotSecurity 拒绝删除安全事件(Q9:绝不静默删安全事件)。

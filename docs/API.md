@@ -857,3 +857,94 @@ Query:`since_rev`(默认 0,≥0)、`limit`(默认 200,上限 500)。
 - 会话本身 `rev` 也出现在 `GET /v1/convs` 列表项里,可先比对再决定是否请求本端点。
 
 错误:400(参数非法);401;404(会话不存在或非成员);429。
+
+---
+
+## 1.25–1.33 管理端能力(只读三表 + 生命周期)
+
+设计稿见 [ADMIN-DESIGN.md](ADMIN-DESIGN.md)。以下端点全部要求 `role=admin`:
+缺/无效 token → 401,非 admin → 403 `ERR_SCOPE_DENIED`。分页一律 keyset
+(`?limit=&cursor=`,默认 50、上限 200),时间字段出口一律**毫秒**。
+
+### 1.25 GET `/v1/admin/users` — 用户列表 [EXT]
+
+Query:`q`(名字**前缀**,LIKE 通配符已转义)、`role=admin|member`、`status=active|disabled`、`limit`、`cursor`。
+
+```json
+{ "items": [ { "id": "u1", "name": "alice", "role": "member", "disabled": false,
+               "created_at": 1760000000123, "last_seen": 1792664199455,
+               "device_count": 2 } ],
+  "next_cursor": "",
+  "meta": { "admin_count": 1 } }
+```
+
+`meta.admin_count` = **未停用**的管理员数:前端据此直接置灰「降级/停用最后一个管理员」按钮。
+
+### 1.26 GET `/v1/admin/users/{id}` — 用户详情 [EXT]
+
+```json
+{ "id": "u1", "name": "alice", "role": "member", "disabled": false, "disabled_at": 0,
+  "created_at": 1760000000123,
+  "devices": [ { "id": "eng-1a2b", "ua": "imtree-cli linux/amd64",
+                 "last_seen": 1792664199455, "revoked": false } ],
+  "conv_count": 3, "storage": { "used_bytes": 123456, "quota_bytes": 2147483648 } }
+```
+
+不存在 → 404 `ERR_NOT_FOUND`。
+
+### 1.27 GET `/v1/admin/invites` — 邀请列表 [EXT]
+
+Query:`status=pending|redeemed|expired|revoked`(可省=全部)。
+
+```json
+{ "items": [ { "id": "inv-1", "note": "给 alice", "status": "redeemed",
+               "issuer": "u-admin", "created_at": 1760000000123,
+               "expires_at": 1760604800123, "redeemed_by": "u1",
+               "redeemed_at": 1760100000123 } ], "next_cursor": "" }
+```
+
+`expired` 是**读时判定**(`expires_at < now` 且仍 pending),不依赖后台任务回写。
+
+### 1.28 GET `/v1/admin/convs` — 会话列表 [EXT]
+
+Query:`type=p2p|grp`(可省)、`limit`、`cursor`。
+
+```json
+{ "items": [ { "conv_id": "c-1", "type": "grp", "name": "研发群", "owner": "u1",
+               "member_count": 5, "max_seq": 105, "updated_ts": 1760000000123 } ],
+  "next_cursor": "" }
+```
+
+只读:群治理(改名/踢人)仍走群内角色,不经管理端。
+
+### 1.29 POST `/v1/admin/users/{id}/disable` — 停用 [EXT]
+
+请求:无体,或可选 `{"reason":"离职"}`(只进审计 detail,不存库)。
+
+语义(四处同时生效,**少一处就是假停用**):`users.disabled=1` + 该用户全部 access/refresh 置 `revoked` + 全部设备撤销并清 `token_hash` + 在线连接立即关闭(原因 `ERR_ACCOUNT_DISABLED`)。
+
+响应 `200`:`{"id":"u1","disabled":true,"revoked_devices":2,"revoked_tokens":5,"kicked":1}`。
+
+护栏:不能停用自己;不能停用最后一个未停用的管理员。已停用再停用 → 幂等 200(计数 0)。
+
+### 1.30 POST `/v1/admin/users/{id}/enable` — 恢复 [EXT]
+
+`users.disabled=0`。**不恢复任何凭证**:设备仍是撤销态,必须重新登录。幂等。
+
+### 1.31 POST `/v1/admin/users/{id}/password` — 重置口令 [EXT]
+
+请求:`{"password":"<新口令>"}`(≥8 字符)或 `{"password":null}`/省略(服务端生成 16 位临时口令)。
+
+响应 `200`:`{"id":"u1","password":"Xk7f...","generated":true}` —— 明文**只在此响应出现一次**,不落日志、不落审计。同时吊销该用户全部 refresh(强制重新登录)。
+
+### 1.32 POST `/v1/admin/users/{id}/role` — 改角色 [EXT]
+
+请求:`{"role":"admin"|"member"}`。
+
+护栏:不能改自己;目标已停用要先恢复;不能把最后一个未停用管理员降级。同角色幂等 200。
+
+### 1.33 POST `/v1/admin/users/{id}/kick` — 踢线(不吊销凭证)[EXT]
+
+只断在线连接,凭证仍有效(重连可用)。排障用;彻底止血请用 1.29 停用。
+
+响应 `200`:`{"id":"u1","kicked":2}`。

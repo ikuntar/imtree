@@ -29,7 +29,8 @@
 - [x] #3 `GET /v1/me` 增 storage(used/quota/max_file/hard_cap),used 含 uploading 不含已删——2026-10-23
 - [x] #4 `GET /files` 列表(本人/keyset 游标/uploading 不入列)+ `DELETE /files/{id}`(被引用也照删、立即释放磁盘、行留墓碑)+ 读取已删回 410 ERR_FILE_DELETED——2026-10-23
 - [x] #5 `GET /v1/convs` 增 my_role(owner|admin|member)——2026-10-23
-- [ ] #6 管理端能力:设计稿已出 → `docs/ADMIN-DESIGN.md`(A 只读 / B 生命周期 / C 口令踢线,共约 2 agent-日),**待拍板后开工**
+- [x] #6 管理端能力(按 docs/ADMIN-DESIGN.md 实现,2026-10-23):A 只读三表+用户详情、B 停用/恢复/改角色(四处同时生效+防自锁护栏)、C 重置口令/踢线;e2e `scripts/e2e/admin_plane.py`
+- [ ] 管理端后续(未做,非 v1 必须):批量动作、审计 actor/target 过滤、邀请 note 编辑、群/文件超级管理(设计上明确不做,除非需求变化)
 - [x] #7 `AUTH.client_caps.device_name` → devices.ua;引擎默认上报 imtree-cli GOOS/GOARCH——2026-10-23
 - [x] #8 `AUTH_OK.heartbeat_interval` 下发真实值(15,不再硬编码 25)——2026-10-23
 - [x] #9 PROTOCOL §2.3 成文 sender_id 双形态(线协议 principal / 库与 HTTP 裸 id)——2026-10-23

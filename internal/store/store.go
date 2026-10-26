@@ -102,6 +102,16 @@ func Open(ctx context.Context, cfg *config.Config) (*DB, error) {
 	// 会话级 rev 变更同步(第三批需求 #2 方案 A):conversations.rev /
 	// messages.rev / messages.updated_at + ix_messages_rev。存量库必须补,
 	// 否则按 rev 补拉的查询直接 no such column。
+	if err := migrateInviteRedeemedAt(w); err != nil {
+		_ = w.Close()
+		_ = r.Close()
+		return nil, err
+	}
+	if err := migrateUserDisabled(w); err != nil {
+		_ = w.Close()
+		_ = r.Close()
+		return nil, err
+	}
 	if err := migrateChangeRev(w); err != nil {
 		_ = w.Close()
 		_ = r.Close()
@@ -383,4 +393,41 @@ func tableHasColumn(w *sql.DB, table, column string) (bool, error) {
 		}
 	}
 	return false, rows.Err()
+}
+
+// migrateUserDisabled 存量库补 users.disabled/disabled_at(管理端停用能力,
+// docs/ADMIN-DESIGN.md §4)。幂等:先探测列是否存在。
+func migrateUserDisabled(w *sql.DB) error {
+	for _, col := range []struct{ name, ddl string }{
+		{"disabled", `ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0`},
+		{"disabled_at", `ALTER TABLE users ADD COLUMN disabled_at INTEGER`},
+	} {
+		has, err := tableHasColumn(w, "users", col.name)
+		if err != nil {
+			return fmt.Errorf("store: 探测 users.%s: %w", col.name, err)
+		}
+		if has {
+			continue
+		}
+		if _, err := w.Exec(col.ddl); err != nil {
+			return fmt.Errorf("store: 迁移 users.%s: %w", col.name, err)
+		}
+	}
+	return nil
+}
+
+// migrateInviteRedeemedAt 存量库补 invites.redeemed_at(管理端邀请列表要显示
+// "什么时候被谁核销";旧库该列不存在时读出来就是 0=未知)。
+func migrateInviteRedeemedAt(w *sql.DB) error {
+	has, err := tableHasColumn(w, "invites", "redeemed_at")
+	if err != nil {
+		return fmt.Errorf("store: 探测 invites.redeemed_at: %w", err)
+	}
+	if has {
+		return nil
+	}
+	if _, err := w.Exec(`ALTER TABLE invites ADD COLUMN redeemed_at INTEGER`); err != nil {
+		return fmt.Errorf("store: 迁移 invites.redeemed_at: %w", err)
+	}
+	return nil
 }

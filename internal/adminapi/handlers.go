@@ -68,6 +68,9 @@ type Handler struct {
 	svcList ServiceListFunc    // 服务注册表活表快照(nil=只有 DB 数据源;见 services_list.go)
 	storage *StorageLimits     // 云盘额度口径(nil=不下发 storage;见 options.go)
 	refresh TokenRefresher     // HTTP 续期面(nil=端点回 501;见 options.go)
+	admin   AdminStore         // 管理端数据面(nil=回退 h.users 类型断言)
+	acct    AccountAdmin       // 账号治理面(nil=回退 h.cred 类型断言)
+	ukicker UserKicker         // 按用户踢线面(nil=不即时断连)
 }
 
 // NewHandler 装配;cred 为 *auth.Service(或其方法子集实现),users 为 *store.DB;
@@ -76,6 +79,12 @@ func NewHandler(cred CredService, users Store, opts ...Option) *Handler {
 	h := &Handler{cred: cred, users: users}
 	if r, ok := cred.(TokenRefresher); ok {
 		h.refresh = r // *auth.Service 直接满足;测试桩不实现则端点回 501
+	}
+	if aa, ok := cred.(AccountAdmin); ok {
+		h.acct = aa // 生产=*auth.Service
+	}
+	if a, ok := users.(AdminStore); ok {
+		h.admin = a // 生产=*store.DB
 	}
 	for _, o := range opts {
 		o(h)

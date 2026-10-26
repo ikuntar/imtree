@@ -378,3 +378,26 @@ func (s *Session) wakeUp() {
 }
 
 // __APPEND_REGISTRY__
+
+// KickDevice 立即关闭某设备当前在线连接(管理端撤销设备;满足
+// adminapi.SessionKicker)。找不到=已离线,静默。
+func (r *Registry) KickDevice(deviceID string) {
+	r.mu.RLock()
+	s := r.devices[deviceID]
+	r.mu.RUnlock()
+	if s == nil {
+		return
+	}
+	s.closeAfterFlush(errFromCode(ErrSessionSuperseded, "该设备已被管理端撤销(§3.4)", 0))
+}
+
+// KickUser 关闭某用户的**全部**在线连接(管理端停用/踢线用)。返回关闭条数。
+// code 由调用方给:停用=ERR_ACCOUNT_DISABLED(凭证已吊销,不应重连),排障踢线=
+// ERR_SESSION_SUPERSEDED(凭证仍在,可重连)。
+func (r *Registry) KickUser(userID, code, message string) int {
+	sessions := r.SessionsOf(userID)
+	for _, s := range sessions {
+		s.closeAfterFlush(errFromCode(code, message, 0))
+	}
+	return len(sessions)
+}
