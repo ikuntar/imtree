@@ -324,7 +324,7 @@ Web 前端只做"发口令 / 授权 / 一键打开本地映射",`/proxy/*` 保�
 - **#3 云盘额度(已实现)**:`GET /v1/me` 增 `storage{used_bytes,quota_bytes,max_file_bytes,hard_cap_bytes}`;`used_bytes` 口径同 initiate 预检(含 uploading、不含已删)。
 - **#4 我的文件列表 + 删除(已实现,按用户改判)**:`GET /files`(仅本人,uploading 不入列,keyset 游标)、`DELETE /files/{id}` —— **即使被消息引用也照删**,磁盘立即释放;文件行留墓碑,历史消息仍可显示「文件名 · 已删除」;任何读取已删文件 → `410 ERR_FILE_DELETED`(带 name/size)。副作用:GC 回收与用户删除现在共用同一码(`status=deleted` 区分不出来源),`ERR_FILE_RECYCLED`/`ERR_UPLOAD_EXPIRED` 不再由数据面返回,已在 ERRORS.md 标注废弃。
 - **#5 我的群角色(已实现)**:`GET /v1/convs` 列表项增 `my_role`(owner|admin|member)。
-- **#6 管理端读接口(挂起)**:用户已定"最后再考虑"。`/v1/admin/*` 目前只有写(建号/建会话/签吊销邀请/审计查询),没有用户/邀请/会话列表与停用账号;停用涉及吊销设备+拒登录+refresh 全失效,属独立一块,不做半成品。
+- **#6 管理端能力(设计稿已出)**:设计见 `docs/ADMIN-DESIGN.md`(2026-10-23),待拍板;用户此前定"最后再考虑"。`/v1/admin/*` 目前只有写(建号/建会话/签吊销邀请/审计查询),没有用户/邀请/会话列表与停用账号;停用涉及吊销设备+拒登录+refresh 全失效,属独立一块,不做半成品。
 - **#7 设备 ua(已实现)**:`AUTH.client_caps.device_name`(兼容 `ua`)→ `devices.ua`;引擎默认上报 `imtree-cli <GOOS>/<GOARCH>`。未给则空(不回退 HTTP User-Agent —— 帧面 TCP 没有该头,两条路径口径会不一致)。
 - **#8 心跳下发值(已修)**:`AUTH_OK.heartbeat_interval` 改为下发**真实生效**间隔(默认 15),不再硬编码 25。
 - **#9 sender_id 形态(已成文)**:线协议恒为 principal(`user:<id>`),库内与 HTTP 控制面为裸 id;写入 PROTOCOL §2.3,标注为已知契约而非缺陷。

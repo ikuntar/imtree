@@ -29,7 +29,7 @@
 - [x] #3 `GET /v1/me` 增 storage(used/quota/max_file/hard_cap),used 含 uploading 不含已删——2026-10-23
 - [x] #4 `GET /files` 列表(本人/keyset 游标/uploading 不入列)+ `DELETE /files/{id}`(被引用也照删、立即释放磁盘、行留墓碑)+ 读取已删回 410 ERR_FILE_DELETED——2026-10-23
 - [x] #5 `GET /v1/convs` 增 my_role(owner|admin|member)——2026-10-23
-- [ ] #6 管理端读接口(用户/邀请/会话列表、停用账号):**挂起,用户定"最后再考虑"**
+- [ ] #6 管理端能力:设计稿已出 → `docs/ADMIN-DESIGN.md`(A 只读 / B 生命周期 / C 口令踢线,共约 2 agent-日),**待拍板后开工**
 - [x] #7 `AUTH.client_caps.device_name` → devices.ua;引擎默认上报 imtree-cli GOOS/GOARCH——2026-10-23
 - [x] #8 `AUTH_OK.heartbeat_interval` 下发真实值(15,不再硬编码 25)——2026-10-23
 - [x] #9 PROTOCOL §2.3 成文 sender_id 双形态(线协议 principal / 库与 HTTP 裸 id)——2026-10-23

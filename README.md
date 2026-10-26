@@ -397,6 +397,7 @@ journalctl -u imtreed -f
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | 应用协议 v1(冻结):帧布局、AUTH、消息语义、文件分片、服务转发、§7 错误码表 |
 | [docs/API.md](docs/API.md) | **HTTP API 参考**:`/v1/*`、`/files/*`、`/proxy/*`、`/ws` 逐端点契约(鉴权/请求/响应/错误码) |
 | [docs/MODULES.md](docs/MODULES.md) | 模块职责导读(每个目录/包做什么、依赖方向) |
+| [docs/ADMIN-DESIGN.md](docs/ADMIN-DESIGN.md) | 管理端能力设计稿:治理四原则、三条授权轴、只读三表与生命周期动作的契约草案 |
 | [docs/RUNBOOK.md](docs/RUNBOOK.md) | 运维手册:日常、水位、升级、故障、引擎守护模式 |
 | [docs/BACKEND-GAPS.md](docs/BACKEND-GAPS.md) | 前端契约请求 + 后端裁决与状态快照 |
 | [docs/ERRORS.md](docs/ERRORS.md) | **错误码对照表**:帧层 vs HTTP 信封、retryable 两层口径、客户端动作 |
