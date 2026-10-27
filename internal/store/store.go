@@ -102,6 +102,11 @@ func Open(ctx context.Context, cfg *config.Config) (*DB, error) {
 	// 会话级 rev 变更同步(第三批需求 #2 方案 A):conversations.rev /
 	// messages.rev / messages.updated_at + ix_messages_rev。存量库必须补,
 	// 否则按 rev 补拉的查询直接 no such column。
+	if err := migrateConvGovernance(w); err != nil {
+		_ = w.Close()
+		_ = r.Close()
+		return nil, err
+	}
 	if err := migrateInviteRedeemedAt(w); err != nil {
 		_ = w.Close()
 		_ = r.Close()
@@ -428,6 +433,29 @@ func migrateInviteRedeemedAt(w *sql.DB) error {
 	}
 	if _, err := w.Exec(`ALTER TABLE invites ADD COLUMN redeemed_at INTEGER`); err != nil {
 		return fmt.Errorf("store: 迁移 invites.redeemed_at: %w", err)
+	}
+	return nil
+}
+
+// migrateConvGovernance 存量库补会话治理列(冻结/解散,docs/ADMIN-DESIGN.md)。
+func migrateConvGovernance(w *sql.DB) error {
+	for _, col := range []struct{ name, ddl string }{
+		{"frozen", `ALTER TABLE conversations ADD COLUMN frozen INTEGER NOT NULL DEFAULT 0`},
+		{"frozen_at", `ALTER TABLE conversations ADD COLUMN frozen_at INTEGER`},
+		{"frozen_by", `ALTER TABLE conversations ADD COLUMN frozen_by TEXT`},
+		{"dissolved_at", `ALTER TABLE conversations ADD COLUMN dissolved_at INTEGER`},
+		{"dissolved_by", `ALTER TABLE conversations ADD COLUMN dissolved_by TEXT`},
+	} {
+		has, err := tableHasColumn(w, "conversations", col.name)
+		if err != nil {
+			return fmt.Errorf("store: 探测 conversations.%s: %w", col.name, err)
+		}
+		if has {
+			continue
+		}
+		if _, err := w.Exec(col.ddl); err != nil {
+			return fmt.Errorf("store: 迁移 conversations.%s: %w", col.name, err)
+		}
 	}
 	return nil
 }

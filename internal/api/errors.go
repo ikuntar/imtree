@@ -24,6 +24,7 @@ const (
 	ErrBadFrameCode        = "ERR_BAD_FRAME"
 	ErrMsgTooLarge         = "ERR_MSG_TOO_LARGE"
 	ErrConvNotFound        = "ERR_CONV_NOT_FOUND"
+	ErrConvFrozen          = "ERR_CONV_FROZEN" // 会话被管理员冻结(只读)
 	ErrNotMember           = "ERR_NOT_MEMBER"
 	ErrMsgNotFound         = "ERR_MSG_NOT_FOUND"
 	ErrSeqGap              = "ERR_SEQ_GAP"

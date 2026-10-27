@@ -35,6 +35,8 @@ func (stubStore) InsertMessage(_, _, _, _, _, _, _ string, _ int64) (uint64, boo
 	return 1, false, nil
 }
 func (stubStore) RevokeTarget(_ string, _ uint64, _ int64) (uint64, error) { return 1, nil }
+func (stubStore) ConvState(_ string) (bool, bool, bool, error)             { return false, false, true, nil }
+
 func (stubStore) MessageMeta(_ string, _ uint64) (string, int64, bool, error) {
 	return "", 0, true, nil
 }

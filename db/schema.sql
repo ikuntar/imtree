@@ -114,6 +114,12 @@ CREATE TABLE conversations (
   rev        INTEGER NOT NULL DEFAULT 0,               -- 会话级变更计数(见上)
   name       TEXT,                                     -- 群名(G-4):NULL/空=未命名;仅 grp 有意义
   created_by TEXT REFERENCES users(id),
+  frozen       INTEGER NOT NULL DEFAULT 0
+               CHECK (frozen IN (0,1)),          -- 1=管理员冻结(只读:不发新消息/不改成员/不改名)
+  frozen_at    INTEGER,                          -- 冻结时刻(unixepoch 秒)
+  frozen_by    TEXT,                             -- 执行冻结的管理员(裸 uid)
+  dissolved_at INTEGER,                          -- 解散时刻;非 NULL=群已解散(成员关系已清空)
+  dissolved_by TEXT,                             -- 执行解散的群主(裸 uid)
   created_at INTEGER NOT NULL
 );
 

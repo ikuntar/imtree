@@ -129,6 +129,7 @@ def main():
         check("旧口令登录失败", typ == 0x03, "%s" % (hex(typ),))
         typ, pl = frame_auth("bob", newpw, "adm-bob5")
         check("新口令登录成功", typ == 0x02 and bool(pl.get("access_token")), "%s" % (hex(typ),))
+        bob = pl.get("access_token", "")  # 后续"非群主解散"用这一枚(旧 token 已随重置口令吊销)
 
         st, out = rest(admin, "POST", "/v1/admin/users/%s/kick" % bob_id)
         check("踢线 → 200(kicked≥0)", st == 200 and "kicked" in out, "%s %s" % (st, out))
@@ -141,6 +142,47 @@ def main():
         check("审计含 user_disable/user_role_change", st == 200 and
               "user_disable" in acts and "user_role_change" in acts, "%s" % (acts,))
         check("审计链完整", st == 200 and au.get("chain_ok") is True, "%s" % (au.get("chain_ok"),))
+
+        # ---------- 会话治理:冻结(管理员) / 解散(群主) ----------
+        st, out = rest(admin, "POST", "/v1/admin/convs",
+                       {"conv_id": "c-gov", "type": "grp", "members": ["u-alice", "u-bob"]})
+        check("管理员代建群", st in (200, 201), "%s %s" % (st, out))
+
+        st, out = rest(admin, "POST", "/v1/admin/convs/c-gov/freeze")
+        check("冻结群 → 200", st == 200 and out.get("frozen") is True, "%s %s" % (st, out))
+
+        c = J.FrameClient("gov-alice")
+        c.auth("alice", "alicepw")
+        c.send(0x10, {"conv_id": "c-gov", "client_msg_id": "gov-1", "kind": "text", "body": "冻结期间发的"})
+        typ, pl = c.recv()
+        code = json.loads(pl).get("code") if typ == 0x03 else ""
+        check("冻结期间发消息 → ERR_CONV_FROZEN", typ == 0x03 and code == "ERR_CONV_FROZEN",
+              "%s %s" % (hex(typ), code))
+        c.close()
+
+        st, out = rest(admin, "POST", "/v1/admin/convs/c-gov/unfreeze")
+        check("解冻 → 200", st == 200 and out.get("frozen") is False, "%s %s" % (st, out))
+        c = J.FrameClient("gov-alice2")
+        c.auth("alice", "alicepw")
+        c.send(0x10, {"conv_id": "c-gov", "client_msg_id": "gov-2", "kind": "text", "body": "解冻后正常"})
+        typ, pl = c.recv()
+        check("解冻后可正常发送", typ == 0x11, "%s" % (hex(typ),))
+        c.close()
+
+        alice_tok = login_pair("alice", "alicepw", "gov-alice3")["access_token"]
+        st, out = rest(bob, "POST", "/v1/convs/c-gov/dissolve")
+        check("非群主解散 → 403", st == 403, "%s %s" % (st, out))
+        st, out = rest(alice_tok, "POST", "/v1/convs/c-gov/dissolve")
+        check("群主解散 → 200", st == 200 and out.get("dissolved") is True, "%s %s" % (st, out))
+        st, lst = rest(alice_tok, "GET", "/v1/convs")
+        gone = all(c.get("conv_id") != "c-gov" for c in lst.get("convs", [])) if st == 200 else False
+        check("解散后成员列表里消失", gone, "%s" % (st,))
+        st, adl = rest(admin, "GET", "/v1/admin/convs")
+        rec = next((x for x in adl.get("items", []) if x.get("conv_id") == "c-gov"), None)
+        check("管理端仍能看到已解散群(dissolved_at>0)", bool(rec) and int(rec.get("dissolved_at", 0)) > 0,
+              "%s" % (rec and rec.get("dissolved_at"),))
+        st, _ = rest(alice_tok, "GET", "/v1/convs/c-gov/changes?since_rev=0")
+        check("解散后变更同步 → 404", st == 404, "%s" % (st,))
 
     finally:
         for p in J.PROCS:

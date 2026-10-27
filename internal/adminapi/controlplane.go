@@ -39,6 +39,8 @@ type ConvStore interface {
 	ListChangesSince(ctx context.Context, convID string, sinceRev int64, limit int) ([]store.ChangeRow, int64, error)
 	// IsMember 成员判定(changes 端点的授权闸)。
 	IsMember(ctx context.Context, convID, userID string) (bool, error)
+	// DissolveConv 群主解散群(打墓碑 + 清成员;幂等语义见 store)。
+	DissolveConv(ctx context.Context, convID, by string, now int64) (found, already, notOwner bool, err error)
 }
 
 // LogoutService 单设备登出面(生产=*auth.Service.Logout)。
@@ -113,6 +115,7 @@ type convJSON struct {
 	UpdatedTs   int64            `json:"updated_ts"`
 	Rev         int64            `json:"rev"`     // 会话变更计数(第三批 #2)
 	MyRole      string           `json:"my_role"` // 我在该会话的角色(第三批 #5)
+	Frozen      bool             `json:"frozen"`  // 管理员冻结(只读)
 }
 
 // listConvs GET /v1/convs:只列我是成员的会话。limit 默认 100 夹 1..500,
@@ -165,7 +168,7 @@ func (h *Handler) listConvs(w http.ResponseWriter, r *http.Request, uid string) 
 		out = append(out, convJSON{
 			ConvID: c.ConvID, Type: c.Type, Name: c.Name, Members: m, MembersRead: reads,
 			MaxSeq: c.MaxSeq, LastReadSeq: c.LastReadSeq, UpdatedTs: c.UpdatedTs,
-			Rev: c.Rev, MyRole: c.MyRole,
+			Rev: c.Rev, MyRole: c.MyRole, Frozen: c.Frozen,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"convs": out, "has_more": hasMore})

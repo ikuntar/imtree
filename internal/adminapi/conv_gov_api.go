@@ -1,0 +1,108 @@
+// conv_gov_api.go:会话治理的两个面(docs/ADMIN-DESIGN.md「会话治理」节):
+//
+//	POST /v1/admin/convs/{id}/freeze   管理员冻结(只读,可解冻)
+//	POST /v1/admin/convs/{id}/unfreeze 管理员解冻
+//	POST /v1/convs/{id}/dissolve       群主解散(不可逆;成员关系清空)
+//
+// 授权轴刻意分开:冻结=平台治理(系统 admin),解散=群主权利(群内 owner)。
+// 管理员不解散别人的群(他可以冻结),群主也不能冻结自己的群(他可以解散或退群)。
+package adminapi
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/http"
+	"strings"
+
+	"imtree/internal/audit"
+)
+
+// convFreeze POST /v1/admin/convs/{id}/freeze
+func (h *Handler) convFreeze(w http.ResponseWriter, r *http.Request, actor, convID string) {
+	h.convSetFrozen(w, r, actor, convID, true)
+}
+
+// convUnfreeze POST /v1/admin/convs/{id}/unfreeze
+func (h *Handler) convUnfreeze(w http.ResponseWriter, r *http.Request, actor, convID string) {
+	h.convSetFrozen(w, r, actor, convID, false)
+}
+
+// convSetFrozen 冻结/解冻共用实现(freeze=true|false)。
+func (h *Handler) convSetFrozen(w http.ResponseWriter, r *http.Request, actor, convID string, freeze bool) {
+	if !checkPOST(w, r) {
+		return
+	}
+	if h.admin == nil {
+		writeErr(w, newErr(ErrInternal, "管理端数据面未装配"))
+		return
+	}
+	found, changed, err := h.admin.SetConvFrozen(r.Context(), convID, freeze, actor, h.now().Unix())
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "冻结/解冻会话: %v", err))
+		return
+	}
+	if !found {
+		writeErr(w, newErr(ErrNotFound, "会话 %q 不存在", convID))
+		return
+	}
+	action := audit.ActionConvFreeze
+	if !freeze {
+		action = audit.ActionConvUnfreeze
+	}
+	h.auditOp(actor, action, "conv:"+convID, true)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"conv_id": convID, "frozen": freeze, "changed": changed,
+	})
+}
+
+// dissolveConv POST /v1/convs/{id}/dissolve —— **群主**解散群。
+//
+// 语义:会话打墓碑(dissolved_at/by)+ 清空成员关系;消息与文件保留(审计追溯),
+// 但所有仅成员可见的路径(列表/补拉/发送)此后一律 404,客户端刷新列表后群就没了。
+// p2p 会话不可解散(它是两人对话,不是可以被"关掉"的组织单位)。
+func (h *Handler) dissolveConv(w http.ResponseWriter, r *http.Request, uid, convID string) {
+	if !checkPOST(w, r) {
+		return
+	}
+	cs, e := h.convStore()
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	// p2p 先挡:非群单位没有"解散"可言(且成员只有两人,退群即可)。
+	if typ, terr := h.convType(r.Context(), convID); terr == nil && typ != "" && typ != "grp" {
+		writeErr(w, newErr(CodeBadRequest, "p2p 会话不支持解散(退群即可)"))
+		return
+	}
+	found, already, notOwner, err := cs.DissolveConv(r.Context(), convID, uid, h.now().Unix())
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "解散会话: %v", err))
+		return
+	}
+	if !found {
+		writeErr(w, newErr(ErrNotFound, "会话 %q 不存在或你不是成员", convID))
+		return
+	}
+	if notOwner {
+		writeErr(w, newErr(ErrScopeDenied, "仅群主可以解散该群"))
+		return
+	}
+	if !already {
+		h.auditOp(uid, audit.ActionConvDissolve, "conv:"+convID, true)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"conv_id": convID, "dissolved": true, "already": already})
+}
+
+// convType 取会话类型(用于 p2p 判定;不存在/出错时返回空串,由后续逻辑兜底)。
+func (h *Handler) convType(ctx context.Context, convID string) (string, error) {
+	var typ string
+	e := h.users.QueryRow(ctx, `SELECT type FROM conversations WHERE id=?`, convID).Scan(&typ)
+	if e != nil {
+		if errors.Is(e, sql.ErrNoRows) {
+			return "", nil
+		}
+		return "", e
+	}
+	return strings.TrimSpace(typ), nil
+}

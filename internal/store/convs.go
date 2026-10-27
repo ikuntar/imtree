@@ -34,6 +34,8 @@ type ConvSummary struct {
 	// MyRole 调用者在该会话的角色(owner|admin|member;第三批 #5):前端据此决定
 	// 「改名/加人/踢人」按钮显隐,不必先点一次吃 403。
 	MyRole string
+	// Frozen 会话被管理员冻结(只读):前端据此显示「已冻结」并禁掉输入框。
+	Frozen bool
 }
 
 // memberOrderExpr 成员展示顺序:owner > admin > member,同级 user_id 升序。
@@ -61,11 +63,12 @@ func (d *DB) ListConvs(ctx context.Context, userID string, limit, offset int) ([
 	}
 	defer func() { _ = conn.Close() }()
 	const q = `
-SELECT c.id, c.type, COALESCE(c.name,''), c.seq, c.rev, m.last_read_seq, m.role,
+SELECT c.id, c.type, COALESCE(c.name,''), c.seq, c.rev, c.frozen, m.last_read_seq, m.role,
        COALESCE((SELECT MAX(ms.created_at) FROM messages ms
                   WHERE ms.conv_id=c.id AND ms.kind<>'revoke'), c.created_at) AS updated_s
   FROM conversations c
   JOIN conversation_members m ON m.conv_id=c.id AND m.user_id=?
+ WHERE c.dissolved_at IS NULL
  ORDER BY updated_s DESC, c.id ASC
  LIMIT ? OFFSET ?`
 	rows, err := conn.QueryContext(ctx, q, userID, limit+1, offset)
@@ -80,10 +83,13 @@ SELECT c.id, c.type, COALESCE(c.name,''), c.seq, c.rev, m.last_read_seq, m.role,
 	for rows.Next() {
 		var c ConvSummary
 		var updSec int64
-		if err := rows.Scan(&c.ConvID, &c.Type, &c.Name, &c.MaxSeq, &c.Rev, &c.LastReadSeq, &c.MyRole, &updSec); err != nil {
+		var frozen int
+		if err := rows.Scan(&c.ConvID, &c.Type, &c.Name, &c.MaxSeq, &c.Rev, &frozen,
+			&c.LastReadSeq, &c.MyRole, &updSec); err != nil {
 			rows.Close()
 			return nil, false, fmt.Errorf("store: 读会话行: %w", err)
 		}
+		c.Frozen = frozen == 1
 		out = append(out, c)
 		meta = append(meta, updSec)
 		order = append(order, c.ConvID)

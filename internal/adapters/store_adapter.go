@@ -106,6 +106,18 @@ func (a *StoreAdapter) MessageMeta(convID string, targetSeq uint64) (string, int
 	return sender, createdAt, found, nil
 }
 
+// ConvState 会话治理状态(api 帧面准入闸;见 store.ConvState)。
+func (a *StoreAdapter) ConvState(convID string) (frozen, dissolved, found bool, err error) {
+	st, ok, err := a.DB.ConvState(context.Background(), convID)
+	if err != nil {
+		return false, false, false, err
+	}
+	if !ok {
+		return false, false, false, nil
+	}
+	return st.Frozen, st.Dissolved, true, nil
+}
+
 // UserRole 用户角色(撤回的「管理员可撤他人消息」判定)。
 func (a *StoreAdapter) UserRole(userID string) (string, error) {
 	var role string

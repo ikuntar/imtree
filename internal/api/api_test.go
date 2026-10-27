@@ -188,6 +188,9 @@ type stubStore struct {
 	userRoles   map[string]string
 	files       map[string]*stubFile
 
+	// convState 会话治理桩(冻结/解散):convID → [frozen, dissolved];缺省=存在且正常。
+	convState map[string][2]bool
+
 	// nodes/shares 桩(挂载发现与 ACL=会话):nodes=节点 id→状态(up|down);
 	// shares=服务键(nodeID+"/"+服务名或短名)→ 共享行。
 	nodes      map[string]string
@@ -214,8 +217,9 @@ func newStubStore() *stubStore {
 		edits: map[uint64]*editRec{}, readSeq: map[string]uint64{},
 		grants: map[string]bool{}, grantCnf: map[string]string{}, convGrants: map[string]string{},
 		types: map[string]string{}, roles: map[string]string{},
-		files: map[string]*stubFile{},
-		nodes: map[string]string{}, shares: map[string]ShareInfo{},
+		convState: map[string][2]bool{},
+		files:     map[string]*stubFile{},
+		nodes:     map[string]string{}, shares: map[string]ShareInfo{},
 		nodeShares: map[string][]ShareDecl{}}
 }
 
@@ -302,6 +306,14 @@ func (s *stubStore) MessageMeta(convID string, targetSeq uint64) (string, int64,
 }
 
 // UserRole 角色桩(默认 member;用例可设 userRoles["user:u-admin"]="admin")。
+// ConvState 会话治理状态:默认会话存在且未冻结/未解散;个别用例可覆写。
+func (s *stubStore) ConvState(convID string) (frozen, dissolved, found bool, err error) {
+	if st, ok := s.convState[convID]; ok {
+		return st[0], st[1], true, nil
+	}
+	return false, false, true, nil
+}
+
 func (s *stubStore) UserRole(userID string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -417,7 +417,7 @@ Query:
     { "conv_id": "c-…", "type": "grp", "name": "研发群",
       "members": ["u1", "u2"], "members_read": { "u1": 105, "u2": 98 },
       "max_seq": 105, "last_read_seq": 98, "updated_ts": 1760000000123,
-      "rev": 3, "my_role": "member" }
+      "rev": 3, "my_role": "member", "frozen": false }
   ],
   "has_more": false
 }
@@ -435,6 +435,7 @@ Query:
 - `members_read` = 各成员已读水位(G-6):`user_id → last_read_seq`(与 `members` 同集合);用于「对端已读」显示。头像仍为二期。
 - `rev` = 会话**变更计数**(第三批 #2):编辑/撤回原地改写旧 seq 时 +1。客户端存本地游标,与 `since_rev` 对比即知有无变更,不用逐会话探测。
 - `my_role` = **我在该会话**的角色(`owner|admin|member`,第三批 #5);前端据此决定「改名/加人/踢人」按钮显隐,不必先点一次吃 403。
+- `frozen` = 会话被管理员**冻结**(只读):客户端据此显示「已冻结」并禁掉输入框;发送/加人/踢人/改名会回 `ERR_CONV_FROZEN`,编辑与撤回仍允许。
 - 新会话发现:重连或打开列表时重拉;**服务端不推会话事件**。
 
 错误:400(参数非法);401;429。
@@ -948,3 +949,20 @@ Query:`type=p2p|grp`(可省)、`limit`、`cursor`。
 只断在线连接,凭证仍有效(重连可用)。排障用;彻底止血请用 1.29 停用。
 
 响应 `200`:`{"id":"u1","kicked":2}`。
+
+### 1.34 POST `/v1/convs/{id}/dissolve` — 群主解散群 [EXT]
+
+鉴权:**该群群主**(群内 `role=owner`)。p2p 会话不可解散(400)。
+
+语义:会话打墓碑 + **清空全部成员关系**;消息与文件**保留**(审计/追溯用),但此后所有仅成员可见的路径(列表、PULL、发送、变更同步)一律 404,成员刷新列表后群就消失。不可逆。
+
+响应 `200`:`{"conv_id":"c-1","dissolved":true,"already":false}`(重复解散 `already=true`,幂等)。
+错误:400(p2p);403 非群主;404 会话不存在/非成员。
+
+### 1.35 POST `/v1/admin/convs/{id}/freeze` / `.../unfreeze` — 冻结/解冻 [EXT]
+
+鉴权:Admin。冻结=**只读**:拒绝新消息、加人、踢人、改名(回 `ERR_CONV_FROZEN`);PULL、已读、退群、**编辑/撤回**照常。解冻恢复写入。
+
+响应 `200`:`{"conv_id":"c-1","frozen":true,"changed":true}`(重复动作 `changed=false`,幂等)。不存在 → 404。
+
+授权轴刻意分开:**管理员冻结、群主解散**。管理员不解散别人的群,群主也不能冻结自己的群。

@@ -267,6 +267,9 @@ type AdminConvRow struct {
 	MemberCount int
 	MaxSeq      int64
 	UpdatedTs   int64 // 秒
+	// Frozen/DissolvedAt 会话治理状态(管理员要能看到"哪些群被冻结/已解散")。
+	Frozen      bool
+	DissolvedAt int64 // 秒;0=未解散
 }
 
 // ListAdminConvs 全会话列表(按 id 稳定排序;管理端只读场景,不需要 updated 排序)。
@@ -290,7 +293,7 @@ func (d *DB) ListAdminConvs(ctx context.Context, typ string, limit int, cursor s
 	             COALESCE((SELECT m.user_id FROM conversation_members m
 	                        WHERE m.conv_id=c.id AND m.role='owner' LIMIT 1),
 	                      COALESCE(c.created_by,'')),
-	             c.seq, c.created_at,
+	             c.seq, c.created_at, c.frozen, COALESCE(c.dissolved_at,0),
 	             (SELECT COUNT(*) FROM conversation_members m WHERE m.conv_id=c.id)
 	        FROM conversations c WHERE ` + strings.Join(where, " AND ") + `
 	       ORDER BY c.id ASC LIMIT ?`
@@ -302,9 +305,12 @@ func (d *DB) ListAdminConvs(ctx context.Context, typ string, limit int, cursor s
 	defer res.Close()
 	for res.Next() {
 		var r AdminConvRow
-		if err := res.Scan(&r.ConvID, &r.Type, &r.Name, &r.Owner, &r.MaxSeq, &r.UpdatedTs, &r.MemberCount); err != nil {
+		var frozen int
+		if err := res.Scan(&r.ConvID, &r.Type, &r.Name, &r.Owner, &r.MaxSeq, &r.UpdatedTs,
+			&frozen, &r.DissolvedAt, &r.MemberCount); err != nil {
 			return nil, "", err
 		}
+		r.Frozen = frozen == 1
 		rows = append(rows, r)
 	}
 	if err := res.Err(); err != nil {

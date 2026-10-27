@@ -86,13 +86,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// POST /v1/convs/{id}/name(G-4:群名)
 			path := strings.TrimPrefix(rest, "convs/")
 			id, action, ok := strings.Cut(path, "/")
-			if !ok || !validID(id) || (action != "name" && action != "changes") {
+			if !ok || !validID(id) || (action != "name" && action != "changes" && action != "dissolve") {
 				writeJSON(w, http.StatusNotFound,
 					errEnvelope{Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})
 				return
 			}
 			if action == "changes" {
 				h.convChanges(w, r, uid, id) // 第三批 #2:原地变更(编辑/撤回)同步
+				return
+			}
+			if action == "dissolve" {
+				h.dissolveConv(w, r, uid, id) // 群主解散群(会话治理)
 				return
 			}
 			h.renameConv(w, r, uid, id)
@@ -205,6 +209,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			writeJSON(w, http.StatusMethodNotAllowed, errEnvelope{
 				Error: newErr(ErrMethodNotAllowed, "method must be GET|POST, got %s", r.Method)})
+		}
+	case strings.HasPrefix(rest, "admin/convs/"):
+		// 会话治理(冻结/解冻):POST /v1/admin/convs/{id}/freeze|unfreeze
+		path := strings.TrimPrefix(rest, "admin/convs/")
+		id, action, hasAction := strings.Cut(path, "/")
+		if !validID(id) || !hasAction {
+			writeJSON(w, http.StatusNotFound, errEnvelope{
+				Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})
+			return
+		}
+		switch action {
+		case "freeze":
+			h.convFreeze(w, r, uid, id)
+		case "unfreeze":
+			h.convUnfreeze(w, r, uid, id)
+		default:
+			writeJSON(w, http.StatusNotFound, errEnvelope{
+				Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})
 		}
 	case rest == "admin/audit":
 		h.listAudit(w, r) // Q9 审计可查:审计行 + 链完整性(见 audit.go)

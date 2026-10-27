@@ -65,6 +65,19 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 	if !srv.requireMember(sess, f, conv, uid) {
 		return
 	}
+	// 冻结闸(会话治理):冻结=只读。编辑/撤回在上面已分流,不受冻结影响——
+	// 治理的目的是停止生产内容,不是阻止纠错。
+	if frozen, dissolved, found, cerr := srv.store.ConvState(conv); cerr != nil {
+		srv.enqueueInternalErr(sess, f, cerr)
+		return
+	} else if !found || dissolved {
+		sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
+		return
+	} else if frozen {
+		sess.Enqueue(errFromCode(ErrConvFrozen,
+			"会话已被管理员冻结,暂时不能发送新消息(§7)", f.RID))
+		return
+	}
 	// H-3:msg_ts 冻结 epoch 毫秒(§2.3);messages.created_at 仍用秒——
 	// store 的 30 天幂等窗以秒计(IdempotencyWindowSecs),不可混用毫秒。
 	t := time.Now()
@@ -505,6 +518,17 @@ func (srv *Server) grpPrecheck(sess *Session, f *frame.Frame, conv, uid string, 
 	if typ != "grp" {
 		sess.Enqueue(errFromCode(ErrScopeDenied, "p2p 会话不支持群成员管理(§7)", f.RID))
 		return false
+	}
+	// 冻结闸:加人/踢人属写操作,冻结期间一律拒;退群(needOwner=false)放行
+	// ——冻结不该把人关在群里。
+	if needOwner {
+		if frozen, _, found, cerr := srv.store.ConvState(conv); cerr != nil {
+			srv.enqueueInternalErr(sess, f, cerr)
+			return false
+		} else if found && frozen {
+			sess.Enqueue(errFromCode(ErrConvFrozen, "会话已被管理员冻结,暂不能变更成员(§7)", f.RID))
+			return false
+		}
 	}
 	role, err := srv.store.MemberRole(conv, uid)
 	if err != nil {

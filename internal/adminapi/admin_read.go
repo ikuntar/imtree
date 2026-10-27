@@ -255,6 +255,9 @@ type adminReadConvJSON struct {
 	MemberCount int    `json:"member_count"`
 	MaxSeq      int64  `json:"max_seq"`
 	UpdatedTs   int64  `json:"updated_ts"` // 毫秒
+	// 会话治理状态(冻结/解散):管理员要能一眼看出哪些群被冻结、哪些已解散。
+	Frozen      bool  `json:"frozen"`
+	DissolvedAt int64 `json:"dissolved_at"` // 毫秒;0=未解散
 }
 
 type adminReadConvsResp struct {
@@ -298,6 +301,8 @@ func (h *Handler) listAdminConvs(w http.ResponseWriter, r *http.Request) {
 			MemberCount: c.MemberCount,
 			MaxSeq:      c.MaxSeq,
 			UpdatedTs:   adminReadMillis(c.UpdatedTs),
+			Frozen:      c.Frozen,
+			DissolvedAt: adminReadMillis(c.DissolvedAt),
 		})
 	}
 	writeJSON(w, http.StatusOK, adminReadConvsResp{Items: items, NextCursor: next})

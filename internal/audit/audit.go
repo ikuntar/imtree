@@ -46,6 +46,9 @@ const (
 	ActionUserPassword   = "user_password_reset"
 	ActionUserRoleChange = "user_role_change"
 	ActionUserKick       = "user_kick"
+	ActionConvFreeze     = "conv_freeze"
+	ActionConvUnfreeze   = "conv_unfreeze"
+	ActionConvDissolve   = "conv_dissolve"
 )
 
 // ErrNotSecurity 拒绝删除安全事件(Q9:绝不静默删安全事件)。

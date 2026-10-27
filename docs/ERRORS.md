@@ -61,6 +61,7 @@ imtree 有两条独立的错误通道,各有一套 retryable 判定:
 | `ERR_FILE_NOT_READY` | 409 | **true(仅一次)** | 否 | 消息引用尚未 `ready` 的文件 | 等 complete 后重试一次;仍失败则放弃 |
 | `ERR_FILE_RECYCLED` | 410 | false | 否 | 补发/outbox 引用已被 GC 回收的文件 | **引导用户重传;禁止死循环自动重试**,outbox 标记失败待人工触发 |
 | `ERR_FILE_DELETED` | 410 | false | 否 | 文件被**属主删除**(`DELETE /files/{id}`)或已 GC;任何读取(下载/缩略图/分片/complete/hold/release)一律本码 | 历史消息里按 `name`/`size` 显示「文件已删除」;需重传时重新上传。⚠️ 2026-10-23 起 `ERR_FILE_RECYCLED`/`ERR_UPLOAD_EXPIRED` **不再由数据面返回**(三码语义合一,库里只有 `status=deleted` 一种墓碑,区分不出删除来源),旧码保留仅为兼容常量 |
+| `ERR_CONV_FROZEN` | 403 | false | 否 | 会话被管理员冻结(只读):发送新消息/加人/踢人/改名被拒 | 提示「该群已被冻结」;不要自动重试;**编辑与撤回仍可用** |
 | `ERR_ACCOUNT_DISABLED` | 403 | false | 否 | 账号被管理员停用(登录/续期/旧 access 一律拒;在线连接被踢时也用它) | **不要重试、不要自动重登**:提示「账号已停用,请联系管理员」。停用会同时吊销全部凭证,重试只会一直失败 |
 | `ERR_UPLOAD_EXPIRED` | 410 | false | 否 | **[已废弃 2026-10-23]** 原:`uploading` 超 24h 被 GC;现统一回 `ERR_FILE_DELETED` | 重新 initiate;旧 `upload_url` 作废 |
 | `ERR_FILE_TOO_LARGE` | 413 | false | 否 | 单文件超 100MB 或 4GB 硬顶(帧层不发此码,仅 `/files`) | 改走共享目录流式/压缩;不重试 |

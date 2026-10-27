@@ -91,6 +91,10 @@ type Store interface {
 	EditMessage(convID, senderID string, targetSeq uint64, body, head string,
 		editedAt int64) (found, author bool, editCount int64, err error)
 
+	// ConvState 会话治理状态(冻结/解散):发送与群成员变更前的准入闸。
+	// found=false = 会话不存在。
+	ConvState(convID string) (frozen, dissolved, found bool, err error)
+
 	// AdvanceReadSeq 推进用户已读水位(§2.3):仅当 seq > 当前值才更新(单调
 	// 不回退);非成员/回退值一律静默 no-op。
 	AdvanceReadSeq(convID, userID string, seq uint64) error

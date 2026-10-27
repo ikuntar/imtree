@@ -151,6 +151,8 @@ type AdminStore interface {
 	SetUserRole(ctx context.Context, id, role string) (bool, error)
 	UserAdminMeta(ctx context.Context, id string) (role string, disabled, found bool, err error)
 	RevokeAllUserCredentials(ctx context.Context, id string) (devices int, tokens int, err error)
+	// SetConvFrozen 会话冻结/解冻(管理员治理动作;幂等)。
+	SetConvFrozen(ctx context.Context, convID string, frozen bool, by string, now int64) (found, changed bool, err error)
 }
 
 // AccountAdmin 账号治理面(生产=*auth.Service):停用/重置口令时的凭证吊销。
