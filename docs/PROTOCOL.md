@@ -101,7 +101,7 @@ offset  size  field     说明
 |---|---|---|
 | session_id* | string | 会话标识,后续帧日志/审计关联用 |
 | user_id* | string | 用户/agent 主体(`user:<id>`/`agent:<id>`) |
-| access_token | string | method=password 时下发(2h,§3.1) |
+| access_token | string | method=password 时下发(2h,§3.1)。**续期走 HTTP `POST /v1/token/refresh`**(API §1.21):既不要在已鉴权连接上重发 AUTH(回 `ERR_PROTOCOL_STATE`),也不要新开连接(同 device_id 会顶号) |
 | refresh_token | string | 同上(7d 滑动,§3.1) |
 | expires_at* | string | 本会话凭证到期时刻 |
 | server_time* | int | unix ms,客户端时钟校准 |

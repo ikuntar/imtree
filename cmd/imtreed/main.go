@@ -8,9 +8,12 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -155,6 +158,14 @@ func run() error {
 		return err
 	}
 	defer db.Close()
+
+	// ---- 3. 首个管理员 bootstrap(一次性) ----
+	// 冷启动死锁:注册只经邀请码,邀请只由管理员签发 —— 空库里没有任何管理员,
+	// 系统无法进入。这里提供一次性引导:仅当 users 为空且配置了两个环境变量时
+	// 建出首个 admin;库非空则完全忽略(不会覆盖/重置任何账号)。
+	if err := bootstrapFirstAdmin(ctx, db, logger); err != nil {
+		return err
+	}
 
 	// ---- 3. 初始化 PKI(根 CA 离线加载,叶证书 397 天,见 PARAMS PKI 节) ----
 	ca, err := pki.LoadOrInit(cfg)
@@ -539,4 +550,53 @@ func resolveSchemaDir(cfg *config.Config) {
 	if _, err := os.Stat(filepath.Join(alt, "schema.sql")); err == nil {
 		cfg.SchemaDir = alt
 	}
+}
+
+// bootstrapFirstAdmin 空库首次启动建首个管理员。
+//
+//	IMTREE_BOOTSTRAP_ADMIN=admin  IMTREE_BOOTSTRAP_PASSWORD=<≥8 位>
+//
+// 只认环境变量(不写进 config.json:口令不该落在可提交的文件里);建成功后
+// 每次启动都会因"已有用户"而跳过,等价于自动失效。
+func bootstrapFirstAdmin(ctx context.Context, db *store.DB, logger *slog.Logger) error {
+	user := strings.TrimSpace(os.Getenv("IMTREE_BOOTSTRAP_ADMIN"))
+	pass := os.Getenv("IMTREE_BOOTSTRAP_PASSWORD")
+	var n int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM users`).Scan(&n); err != nil {
+		return fmt.Errorf("bootstrap: 数用户: %w", err)
+	}
+	if n > 0 {
+		if user != "" {
+			logger.Info("已存在账号,bootstrap 环境变量被忽略(不会覆盖)")
+		}
+		return nil
+	}
+	if user == "" || pass == "" {
+		logger.Warn("空库且未设置 IMTREE_BOOTSTRAP_ADMIN/PASSWORD:没有管理员将无法签发邀请码",
+			"hint", "首次部署请设置这两个环境变量后启动一次")
+		return nil
+	}
+	if len([]rune(pass)) < 8 {
+		return fmt.Errorf("bootstrap: IMTREE_BOOTSTRAP_PASSWORD 至少 8 个字符")
+	}
+	hash, err := auth.HashPassword(pass)
+	if err != nil {
+		return fmt.Errorf("bootstrap: 口令哈希: %w", err)
+	}
+	// 用户 id 用 16 字节随机 hex(与 adminapi 的 newID 同风格;auth 包的 newID 未导出)。
+	rb := make([]byte, 16)
+	if _, err := rand.Read(rb); err != nil {
+		return fmt.Errorf("bootstrap: 生成 id: %w", err)
+	}
+	id := hex.EncodeToString(rb)
+	if err := db.InTx(ctx, func(tx *sql.Tx) error {
+		_, e := tx.ExecContext(ctx,
+			`INSERT INTO users(id,name,pass_hash,role,created_at) VALUES(?,?,?,'admin',?)`,
+			id, user, hash, time.Now().Unix())
+		return e
+	}); err != nil {
+		return fmt.Errorf("bootstrap: 建首个管理员: %w", err)
+	}
+	logger.Info("已创建首个管理员(bootstrap)", "user", user, "user_id", id)
+	return nil
 }
