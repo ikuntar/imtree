@@ -144,6 +144,10 @@ func (h *Handler) redeemInvite(w http.ResponseWriter, r *http.Request) {
 		// 核销是唯一放行闸(单事务防双花);失败即回补删掉本次新建账号。
 		// 非原子(建号/核销各自事务,见流程注),但竞态窗口只涉及本请求新建的 uid。
 		h.deleteUser(r.Context(), newUID)
+		// 失败留痕(黑盒红队 H4):邀请码尝试本身是账号创建入口,错码/过期/重放
+		// 都该能在审计里看到来源 IP —— 否则穷举行为在事后取证里完全不可见。
+		h.auditOp(audit.IPActor(peerHost(r.RemoteAddr)), audit.ActionInviteDenied,
+			"invite:unknown", true)
 		writeErr(w, codeRedeemErr())
 		return
 	}

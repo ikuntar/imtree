@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"imtree/internal/ratelimit"
 	"net/http"
 	"strings"
 )
@@ -36,11 +37,16 @@ func (h *Handler) Register(mux *http.ServeMux) { mux.Handle("/v1/", h) }
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1/"), "/")
 
-	// ① 邀请核销入口:无需登录(邀请码即一次性凭证)。按固定键防刷(无操作者)。
+	// ① 邀请核销入口:无需登录(邀请码即一次性凭证)。按**来源 IP** 用独立严格档
+	// (KindInvite 10/分钟)防穷举 —— 原来寄在 KindHTTP(240/min)下,12 次错码
+	// 一次都没触发限速(黑盒红队 D6)。
 	if rest == "invites/redeem" {
-		if ok, afterMs := h.allowIn("invite:redeem"); !ok {
-			writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
-			return
+		key := "invite:" + peerHost(r.RemoteAddr)
+		if h.limiter != nil {
+			if ok, afterMs := h.limiter.Allow(ratelimit.KindInvite, key); !ok {
+				writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
+				return
+			}
 		}
 		h.redeemInvite(w, r)
 		return

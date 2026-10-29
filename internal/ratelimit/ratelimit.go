@@ -21,6 +21,10 @@ const (
 	// 页面/客户端轮询(一次网页加载就是几十个请求),故 HTTP 面(adminapi /v1/*、
 	// files、/proxy/)统一用本档按操作者防刷;帧面 MSG 仍用 KindMsg。
 	KindHTTP = "http"
+	// KindInvite 邀请码核销档:按来源 IP 计,预算小(注册不是日常操作)。
+	// 黑盒红队发现:原来寄在 KindHTTP(240/min)下,12 次错码一次都没触发限速,
+	// 邀请码可被高速穷举。
+	KindInvite = "invite"
 )
 
 // ErrUnknownKind 供上层做严格校验(保留;本包 Allow 对未知 kind 默认放行)。
@@ -68,6 +72,7 @@ func DefaultRules() map[string]Rule {
 		// HTTP 端点防刷档(操作者维度):240/分钟,突发=240。量级按「正常网页
 		// 加载数十请求 + 相册/目录批量缩略图 + 短时重试」留余量,异常刷取仍被
 		// 令牌桶+退避挡住;运维可用 IMTREE_LIMIT_HTTP 覆盖。
-		KindHTTP: {Cap: 240, Per: 240, Period: time.Minute},
+		KindHTTP:   {Cap: 240, Per: 240, Period: time.Minute},
+		KindInvite: {Cap: 10, Per: 10, Period: time.Minute},
 	}
 }

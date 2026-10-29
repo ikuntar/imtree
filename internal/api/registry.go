@@ -419,7 +419,24 @@ func (r *Registry) KickDevice(deviceID string) {
 // code 由调用方给:停用=ERR_ACCOUNT_DISABLED(凭证已吊销,不应重连),排障踢线=
 // ERR_SESSION_SUPERSEDED(凭证仍在,可重连)。
 func (r *Registry) KickUser(userID, code, message string) int {
-	sessions := r.SessionsOf(userID)
+	// 注册表的 user 轴键是 principal("user:<id>",见 markAuthed),而管理端传的是
+	// 裸 uid。两种写法都要认,否则踢线静默变成 0(2026-10-29 定点复现发现)。
+	keys := []string{userID}
+	if strings.HasPrefix(userID, "user:") {
+		keys = append(keys, strings.TrimPrefix(userID, "user:"))
+	} else {
+		keys = append(keys, "user:"+userID)
+	}
+	seen := map[*Session]bool{}
+	var sessions []*Session
+	for _, k := range keys {
+		for _, s := range r.SessionsOf(k) {
+			if !seen[s] {
+				seen[s] = true
+				sessions = append(sessions, s)
+			}
+		}
+	}
 	for _, s := range sessions {
 		s.closeAfterFlush(errFromCode(code, message, 0))
 	}

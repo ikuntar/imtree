@@ -26,6 +26,7 @@ const (
 	ActionGrantIssue   = "grant_issue"
 	ActionGrantRevoke  = "grant_revoke"
 	ActionInviteRedeem = "invite_redeem"
+	ActionInviteDenied = "invite_denied" // 邀请码核销失败(错码/过期/重放;审计来源 IP)
 	ActionAdminOp      = "admin_op"
 	// 控制面动作(2026-10-21 前端契约批新增):会话自助创建、登出、L1 签发。
 	// L1 签发不再复用 admin_op —— 非 admin 也能自助签发,按 admin_op 记会让审计
