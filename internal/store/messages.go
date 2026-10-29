@@ -232,8 +232,9 @@ func (d *DB) EditMessage(ctx context.Context, convID, senderID string, targetSeq
 		var curSender sql.NullString
 		var curCount int64
 		var curHead sql.NullString
-		e := tx.QueryRow(`SELECT sender_id, edit_count, head FROM messages WHERE conv_id=? AND seq=?`,
-			convID, targetSeq).Scan(&curSender, &curCount, &curHead)
+		var curKind string
+		e := tx.QueryRow(`SELECT sender_id, edit_count, head, kind FROM messages WHERE conv_id=? AND seq=?`,
+			convID, targetSeq).Scan(&curSender, &curCount, &curHead, &curKind)
 		if errors.Is(e, sql.ErrNoRows) {
 			return nil // found=false:目标行不存在 → 上层回 ERR_MSG_NOT_FOUND
 		}
@@ -241,6 +242,11 @@ func (d *DB) EditMessage(ctx context.Context, convID, senderID string, targetSeq
 			return fmt.Errorf("store: 编辑探测(seq=%d): %w", targetSeq, e)
 		}
 		found = true
+		// 墓碑是终态(W1):撤回后 author 仍保留 sender_id,若不挡,作者可以 edit
+		// 把 body 写回来 —— 撤回就成了"假撤回"(管理员审核场景尤其致命)。
+		if curKind == "revoke" {
+			return nil // author=false → 上层回 ERR_SCOPE_DENIED
+		}
 		if !curSender.Valid || curSender.String != senderID {
 			return nil // author=false:非作者(含系统消息 sender_id IS NULL)→ ERR_SCOPE_DENIED
 		}
@@ -308,6 +314,18 @@ func mergeHeadEditMeta(base string, editedAt, editCount int64) string {
 // last_read_seq < ?)时生效,单调不回退;非成员/回退值 → affected=0 → 静默 no-op。
 func (d *DB) AdvanceReadSeq(ctx context.Context, convID, userID string, seq int64) error {
 	return d.InTx(ctx, func(tx *sql.Tx) error {
+		// W5:水位夹到会话当前 seq。客户端自报 1e9 若照收,未读计数会永久归零,
+		// 且该假水位会经 members_read 广播成"对端已读"。
+		var maxSeq int64
+		if e := tx.QueryRow(`SELECT seq FROM conversations WHERE id=?`, convID).Scan(&maxSeq); e != nil {
+			if errors.Is(e, sql.ErrNoRows) {
+				return nil // 会话不存在:静默 no-op(与"非成员"同口径)
+			}
+			return fmt.Errorf("store: 读会话水位: %w", e)
+		}
+		if seq > maxSeq {
+			seq = maxSeq
+		}
 		if _, e := tx.Exec(
 			`UPDATE conversation_members SET last_read_seq=?
 			 WHERE conv_id=? AND user_id=? AND last_read_seq < ?`,

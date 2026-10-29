@@ -14,6 +14,7 @@ import (
 	"errors"
 	"log"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,8 +24,10 @@ import (
 
 // Registry 并发安全的在线会话表。
 type Registry struct {
-	mu      sync.RWMutex
-	users   map[string]map[*Session]bool
+	mu    sync.RWMutex
+	users map[string]map[*Session]bool
+	// devices 键 = userID + "\x00" + deviceID(W7):device_id 是客户端自报值,
+	// 若只按 device_id 建索引,任何人把 device_id 填成别人的值就能踢掉对方连接。
 	devices map[string]*Session
 }
 
@@ -55,8 +58,10 @@ func (r *Registry) Remove(s *Session) {
 			delete(r.users, s.UserID())
 		}
 	}
-	if cur, ok := r.devices[s.DeviceID()]; ok && cur == s {
-		delete(r.devices, s.DeviceID())
+	if k := deviceKey(s.UserID(), s.DeviceID()); k != "" {
+		if cur, ok := r.devices[k]; ok && cur == s {
+			delete(r.devices, k)
+		}
 	}
 }
 
@@ -77,14 +82,26 @@ func (r *Registry) SessionsOf(userID string) []*Session {
 
 // attachDevice device 轴登记,返回被顶号的原会话(§3.4;无则 nil)。
 func (r *Registry) attachDevice(deviceID string, s *Session) *Session {
+	k := deviceKey(s.UserID(), deviceID)
+	if k == "" {
+		return nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	old := r.devices[deviceID]
+	old := r.devices[k]
 	if old != nil && old != s {
 		delete(r.users[old.UserID()], old)
 	}
-	r.devices[deviceID] = s
+	r.devices[k] = s
 	return old
+}
+
+// deviceKey 设备轴索引键(空 device 不建索引,避免所有空值互相顶号)。
+func deviceKey(userID, deviceID string) string {
+	if userID == "" || deviceID == "" {
+		return ""
+	}
+	return userID + "\x00" + deviceID
 }
 
 // PARAMS 拍板:发送队列上限——每个 Session 最多 256 帧或 8MiB(先到者),
@@ -382,8 +399,15 @@ func (s *Session) wakeUp() {
 // KickDevice 立即关闭某设备当前在线连接(管理端撤销设备;满足
 // adminapi.SessionKicker)。找不到=已离线,静默。
 func (r *Registry) KickDevice(deviceID string) {
+	// 管理端只给 device_id(不知道 user),按后缀扫一遍;设备数很小。
 	r.mu.RLock()
-	s := r.devices[deviceID]
+	var s *Session
+	for k, sess := range r.devices {
+		if strings.HasSuffix(k, "\x00"+deviceID) {
+			s = sess
+			break
+		}
+	}
 	r.mu.RUnlock()
 	if s == nil {
 		return

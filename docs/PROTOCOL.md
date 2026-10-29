@@ -122,6 +122,8 @@ offset  size  field     说明
 | seq | u64 | 仅 S→C 投递时携带;客户端发送时必须省略——**唯一例外:`kind=edit` 时必须带目标 `seq`** |
 | sender_id | string | 仅 S→C 投递时携带。**形态=principal(`user:<id>`)**,见下方统一口径 |
 
+**编辑/撤回的状态约束(2026-10-29 白盒红队修复)**:① 墓碑(`kind=revoke`)是**终态**,对它再发 `kind=edit` 一律 `ERR_SCOPE_DENIED`(否则作者可把正文写回,撤回等于没撤);② 编辑帧**不得**携带 `head.attachments` → `ERR_BAD_REQUEST`(附件只能随新消息挂接并过属主/ready 校验);③ `kind=revoke` 目标已撤回时幂等成功。
+
 **`kind=edit` 例外(勘误 G-10)**:编辑帧的 `seq` 指向**被编辑的那条消息**(原地 update,不产生新 seq);此形态下 `seq` 与 `client_msg_id` 互斥——必须给 `seq`,`client_msg_id` 可省。编辑帧的 `body` 是**替换文本**(整体覆盖,不是 diff),`head` 承载 replace 位;仅**原作者**可改(他人 → `ERR_SCOPE_DENIED`),可编辑时限(如 24h)为**二期定义**,v1 不限制。
 
 **`sender_id` 形态统一口径(第三批 #9,2026-10-23 成文)**:线协议一律用 principal —— **MSG 投递与 PULL_RESP 里的 `sender_id` 是 `user:<id>`**;数据库内部(`messages.sender_id`)、`POST /v1/convs` 的 `members`、`GET /v1/users?ids=` 与 `GET /v1/convs` 的成员数组是**裸 id**(`u-alice`,不带前缀)。客户端在两者之间做一次归一(前端已实现 `bareUserId()`)。之所以不在 v1 统一:principal 前缀是鉴权主体的通用形态(`sub`),改线协议要动全部帧与旧客户端;裸 id 是存储主键。此差异属**已知契约**,不是缺陷。
@@ -136,6 +138,8 @@ offset  size  field     说明
 **GRP_ADD**(C→S,2026-10-16 增):`{conv_id*: string, members*: [user_id](非空,总数≤50)}`;仅 conv owner;成功回 ACK 并向其他在线成员投递 NOTE(type=kp)。
 **GRP_KICK**(C→S):`{conv_id*: string, user_id*: string}`;仅 owner;同上。
 **GRP_LEAVE**(C→S):`{conv_id*: string}`;任何成员;p2p 会话回 ERR_SCOPE_DENIED。
+**群主不能直接退群**(2026-10-29):owner 退群会让群进入无主态(没人能加人/改名/解散),故回
+`ERR_SCOPE_DENIED`,出路是解散群(HTTP `POST /v1/convs/{id}/dissolve`)或未来实现转让群主。
 
 **STREAM_OPEN**(C→S):`{stream_id*: string, service_id*: string, proto_hint: "tcp"|"udp", window_bytes: int(示意 65536)}`。应答为 ACK;随后字节走该流对应 yamux 数据流上的 DATA。
 
@@ -310,6 +314,7 @@ initiate ──▶ uploading ──(complete+sha256 校验通过)──▶ ready
 | ERR_TOKEN_REVOKED | 401 | jti 黑名单命中,或**旧 refresh 重用**(§3.1 泄露信号) | 清除本地凭证,强制引导重新登录;**禁止任何自动重试** |
 | ERR_DEVICE_MISMATCH | 403 | 绑定凭证在第二台设备提交(cnf 公钥不符) | 提示"凭证已绑定其他设备",回网页重签;**禁止重试** |
 | ERR_SCOPE_DENIED | 403 | 请求动作不在 scope 白名单/词表未知 | 提示权限不足;不重试 |
+| ERR_BAD_REQUEST | 400 | 编辑帧携带 attachments;GRP_ADD 成员不存在/id 非法 | 修正请求;不重试 |
 | ERR_CONV_FROZEN | 403 | 会话被管理员冻结(只读);新消息/群成员变更/改名被拒 | 提示「已冻结」;编辑与撤回仍允许 |
 | ERR_ACCOUNT_DISABLED | 403 | 账号被管理员停用(登录/续期拒;在线连接被踢时也用它) | 提示「账号已停用」;**不重连、不重试**(凭证已吊销) |
 | ERR_SESSION_SUPERSEDED | 409 | 同 device_id 顶号 | 关闭旧会话;新会话接管,不自动回抢 |

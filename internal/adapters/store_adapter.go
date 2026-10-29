@@ -308,6 +308,9 @@ func (a *StoreAdapter) AddMembers(convID string, userIDs []string, now int64) (i
 	if errors.Is(err, store.ErrGroupFull) {
 		return 0, api.ErrGroupFull
 	}
+	if errors.Is(err, store.ErrUnknownMember) {
+		return 0, api.ErrUnknownMember
+	}
 	if err != nil {
 		return 0, unwrapConv(err)
 	}

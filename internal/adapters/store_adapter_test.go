@@ -115,14 +115,28 @@ func TestAdapterReadSeqMonotonic(t *testing.T) {
 	db := newAdapterDB(t)
 	a := NewStoreAdapter(db)
 
-	if err := a.AdvanceReadSeq("c-rt", "u-b", 5); err != nil {
-		t.Fatalf("推进已读: %v", err)
+	// 先造 3 条消息(会话 seq=3):已读水位受会话 max_seq 夹取(W5),
+	// 空会话直接推到 5 会被夹成 0。
+	for i := 1; i <= 3; i++ {
+		if _, _, err := a.InsertMessage("c-rt", "u-a", "cm-rs-"+string(rune('0'+i)), "text", "x", "", "", 1); err != nil {
+			t.Fatalf("插消息: %v", err)
+		}
 	}
 	if err := a.AdvanceReadSeq("c-rt", "u-b", 3); err != nil {
+		t.Fatalf("推进已读: %v", err)
+	}
+	if err := a.AdvanceReadSeq("c-rt", "u-b", 1); err != nil {
 		t.Fatalf("回退已读不应报错(静默 no-op): %v", err)
 	}
-	if got, err := a.LastReadSeq("c-rt", "u-b"); err != nil || got != 5 {
-		t.Fatalf("已读水位应保持 5,实际 %d err=%v", got, err)
+	if got, err := a.LastReadSeq("c-rt", "u-b"); err != nil || got != 3 {
+		t.Fatalf("已读水位应保持 3,实际 %d err=%v", got, err)
+	}
+	// 越界自报:夹到 max_seq(3),不是 100
+	if err := a.AdvanceReadSeq("c-rt", "u-b", 100); err != nil {
+		t.Fatalf("越界推进不应报错: %v", err)
+	}
+	if got, _ := a.LastReadSeq("c-rt", "u-b"); got != 3 {
+		t.Fatalf("越界水位应夹到 3,实际 %d", got)
 	}
 }
 

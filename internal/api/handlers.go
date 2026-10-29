@@ -150,6 +150,14 @@ func (srv *Server) handleEdit(sess *Session, f *frame.Frame, p *frame.MsgPayload
 	if !srv.requireMember(sess, f, conv, uid) {
 		return
 	}
+	// W2:编辑路径没有附件校验(AttachFilesToMessage 只走新消息路径)。若允许
+	// 编辑携带 head.attachments,就能在自己消息上挂一个别人的/未 ready 的 file_id。
+	// 编辑语义只改正文,附件变更请走新消息 —— 直接拒,而不是悄悄丢弃。
+	if _, attachJSON := splitHead(p.Head); attachJSON != "" {
+		sess.Enqueue(errFromCode(ErrBadRequestCode,
+			"编辑不能修改 attachments(附件只能随新消息发送,§4.3)", f.RID))
+		return
+	}
 	now := time.Now().UnixMilli() // edited_at/msg_ts = epoch 毫秒(§4.3)
 	headJSON, _ := splitHead(p.Head)
 	found, author, editCount, err := srv.store.EditMessage(conv, uid, *p.Seq, p.Body, headJSON, now)
@@ -365,6 +373,8 @@ func (srv *Server) handleNote(sess *Session, f *frame.Frame) {
 	isRead := p.Type != nil && *p.Type == "read"
 	// 已读水位写路径:READ 推进 last_read_seq(§2.3/§4.4);单调不回退由 store 保证
 	if isRead {
+		// W5 的夹取在 store.AdvanceReadSeq 内完成(单事务读会话 seq 再比较),
+		// 这里只做透传 —— 帧层不需要知道会话水位。
 		if err := srv.store.AdvanceReadSeq(conv, uid, p.Seq); err != nil {
 			srv.enqueueInternalErr(sess, f, err)
 			return
@@ -427,6 +437,9 @@ func (srv *Server) handleGrpAdd(sess *Session, f *frame.Frame) {
 		switch {
 		case errors.Is(err, ErrGroupFull):
 			sess.Enqueue(errFromCode(ErrQuotaExceeded, "群成员数已达上限 50(§7)", f.RID))
+		case errors.Is(err, ErrUnknownMember):
+			sess.Enqueue(errFromCode(ErrBadRequestCode,
+				"待加入成员不存在或 id 非法(§7)", f.RID))
 		case errors.Is(err, errConvMissing):
 			sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
 		default:
@@ -486,6 +499,13 @@ func (srv *Server) handleGrpLeave(sess *Session, f *frame.Frame) {
 	}
 	conv, uid := *p.ConvID, sess.UserID()
 	if !srv.grpPrecheck(sess, f, conv, uid, false) {
+		return
+	}
+	// W6:群主退群会让群变成"无主"(没有 owner 就没人能加人/解散/改名,只能被
+	// 平台冻结)—— 直接拒,给明确出路:解散群,或(未来)转让群主。
+	if role, err := srv.store.MemberRole(conv, uid); err == nil && role == "owner" {
+		sess.Enqueue(errFromCode(ErrScopeDenied,
+			"群主不能直接退群:请解散该群(或先转让群主)", f.RID))
 		return
 	}
 	if err := srv.store.LeaveConv(conv, uid); err != nil {

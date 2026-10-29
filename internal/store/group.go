@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // MaxGroupMembers 群成员数上限(DESIGN §8「群 ≤50 人」)。与 frame.MaxGroupMembers
@@ -55,6 +56,10 @@ func (d *DB) MemberCount(ctx context.Context, convID string) (int, error) {
 	return n, nil
 }
 
+// ErrUnknownMember 待加入的 user_id 不存在或长度非法(客户端输入错误 → 4xx,
+// 不是 500)。W4:此前靠 FK 报错兜底,非法输入被当成服务端内部错误。
+var ErrUnknownMember = errors.New("store: 待加入成员不存在或 id 非法")
+
 // AddMembers 加人(单事务):逐个 INSERT OR 已在群中跳过;累计超过 MaxGroupMembers
 // → ErrGroupFull 回滚。会话不存在 → ErrNotFound。newCount 为实际新增数。
 func (d *DB) AddMembers(ctx context.Context, convID string, userIDs []string, now int64) (newCount int, err error) {
@@ -73,6 +78,17 @@ func (d *DB) AddMembers(ctx context.Context, convID string, userIDs []string, no
 		for _, uid := range userIDs {
 			if uid == "" {
 				continue
+			}
+			// W4:先校验 id 形态与存在性,别让 FK 报错变成 ERR_INTERNAL。
+			if len(uid) > 64 || strings.ContainsAny(uid, " \t\r\n") {
+				return ErrUnknownMember
+			}
+			var exists int
+			if e := tx.QueryRow(`SELECT 1 FROM users WHERE id=?`, uid).Scan(&exists); e != nil {
+				if errors.Is(e, sql.ErrNoRows) {
+					return ErrUnknownMember
+				}
+				return fmt.Errorf("store: 加人探测用户: %w", e)
 			}
 			var one int
 			e := tx.QueryRow(`SELECT 1 FROM conversation_members WHERE conv_id=? AND user_id=?`,

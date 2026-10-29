@@ -5,6 +5,7 @@ package auth
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 )
 
@@ -34,11 +35,27 @@ func (s *Service) UpsertDevice(ctx context.Context, userID, deviceID, tokenHash,
 				return newErr(ErrCodeInternal, "置 superseded: %v", e)
 			}
 		}
+		// W7(跨用户 device_id):设备归属转移。device_id 是客户端自报值,不同账号
+		// 用同一个 id(共享终端换账号)时,必须把**原属主**在该设备上的活凭证吊销,
+		// 并把行归属改成新用户;否则会留下"设备行属 A、凭证属 B"的串号状态,
+		// A 的设备列表/吊销都会作用错对象。
+		var prevOwner string
+		if e := tx.QueryRowContext(ctx, `SELECT user_id FROM devices WHERE id=?`, deviceID).
+			Scan(&prevOwner); e == nil && prevOwner != "" && prevOwner != userID {
+			if _, e := tx.ExecContext(ctx, `UPDATE issued_tokens SET status='revoked'
+				WHERE user_id=? AND device_id=? AND status='active'`, prevOwner, deviceID); e != nil {
+				return newErr(ErrCodeInternal, "转移设备前吊销旧凭证: %v", e)
+			}
+		} else if e != nil && !errors.Is(e, sql.ErrNoRows) {
+			return newErr(ErrCodeInternal, "查设备归属: %v", e)
+		}
+
 		// 设备行 upsert(devices.id=device_id,schema.sql;created_at 仅插入时定,NOT NULL)。
 		// revoked 复位 0:重新登录/重新登记=该设备恢复可用,否则吊销位会永久粘住。
 		if _, e := tx.ExecContext(ctx, `INSERT INTO devices(id,user_id,token_hash,last_seen,ua,created_at)
 			VALUES (?,?,?,?,?,?)
-			ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash,
+			ON CONFLICT(id) DO UPDATE SET user_id=excluded.user_id,
+				token_hash=excluded.token_hash,
 				last_seen=excluded.last_seen, ua=excluded.ua, revoked=0`,
 			deviceID, userID, tokenHash, now, ua, now); e != nil {
 			return newErr(ErrCodeInternal, "登记设备: %v", e)

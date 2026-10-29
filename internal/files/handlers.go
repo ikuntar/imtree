@@ -427,6 +427,20 @@ func (h *Handler) loadOwnFile(ctx context.Context, id, uid string) (fileRow, *AP
 	return r, nil
 }
 
+// loadOwnedFile 写操作(complete/hold/release)的鉴权:必须属主。
+// 下载/缩略图的"属主或会话成员"是**读**权限;W3 发现这三个写端点复用了同一
+// 判定,导致群成员能改他人文件的 hold/续命/完成状态 —— 读权限不得等于写权限。
+func (h *Handler) loadOwnedFile(ctx context.Context, id, uid string) (fileRow, *APIError) {
+	r, e := h.loadOwnFile(ctx, id, uid)
+	if e != nil {
+		return fileRow{}, e
+	}
+	if r.OwnerID != uid {
+		return fileRow{}, newErr(ErrFileNotFound, "file_id 不存在或无权限(§7)")
+	}
+	return r, nil
+}
+
 // chunkPlan 返回上传会话的片长与片数(审计 H-2)。
 // 片长优先取 files.chunk_size(initiate 时把请求值落库),0=该会话未指定 → 回配置
 // Files.ChunkSizeBytes;chunk_total=ceil(size/chunkSize),与 initiate 响应同一算式。
@@ -472,7 +486,7 @@ func (h *Handler) putChunk(w http.ResponseWriter, r *http.Request, id, idxStr st
 		writeErr(w, newErr(ErrBadRequest, "chunk idx 须为非负整数"))
 		return
 	}
-	row, e := h.loadOwnFile(r.Context(), id, uid)
+	row, e := h.loadOwnedFile(r.Context(), id, uid)
 	if e != nil {
 		writeErr(w, e)
 		return
@@ -560,7 +574,7 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	var req CompleteRequest
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req) // 允许空体(只验 initiate 声明)
-	row, e := h.loadOwnFile(r.Context(), id, uid)
+	row, e := h.loadOwnedFile(r.Context(), id, uid)
 	if e != nil {
 		writeErr(w, e)
 		return
@@ -697,7 +711,7 @@ func (h *Handler) hold(w http.ResponseWriter, r *http.Request, id string) {
 		writeErr(w, newErr(ErrFileNotFound, "file_id 非法"))
 		return
 	}
-	row, e := h.loadOwnFile(r.Context(), id, uid)
+	row, e := h.loadOwnedFile(r.Context(), id, uid)
 	if e != nil {
 		writeErr(w, e)
 		return
@@ -735,7 +749,7 @@ func (h *Handler) release(w http.ResponseWriter, r *http.Request, id string) {
 		writeErr(w, newErr(ErrFileNotFound, "file_id 非法"))
 		return
 	}
-	if _, e := h.loadOwnFile(r.Context(), id, uid); e != nil {
+	if _, e := h.loadOwnedFile(r.Context(), id, uid); e != nil {
 		writeErr(w, e)
 		return
 	}

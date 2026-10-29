@@ -83,6 +83,10 @@ func retryableFor(code string) bool {
 // api 层映射 ERR_QUOTA_EXCEEDED)。
 var ErrGroupFull = errSentinel("api: 群成员数超上限")
 
+// ErrUnknownMember 待加入成员不存在/id 非法(W4):客户端输入错误,API 层映射
+// ERR_BAD_REQUEST,不得落成 500(此前靠 FK 报错兜底)。
+var ErrUnknownMember = errSentinel("api: 待加入成员不存在或 id 非法")
+
 // errFromCode 统一构造 ERR 帧:rid 回填请求帧 rid;retryable 查码表。
 func errFromCode(code, message string, rid uint32) *frame.Frame {
 	return frame.NewErrFrame(code, message, rid, retryableFor(code), afterMsFor(code))
