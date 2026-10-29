@@ -122,6 +122,31 @@ func (d *DB) ListAdminUsers(ctx context.Context, q, role, status string,
 	return rows, nextCursor, adminCount, nil
 }
 
+// CountAdminUsers 与 ListAdminUsers 同过滤条件的总人数(meta.total)。
+func (d *DB) CountAdminUsers(ctx context.Context, q, role, status string) (int, error) {
+	where := []string{"1=1"}
+	args := []any{}
+	if q = strings.TrimSpace(q); q != "" {
+		where = append(where, `name LIKE ? ESCAPE '\'`)
+		args = append(args, escapeLike(q)+"%")
+	}
+	if role == "admin" || role == "member" {
+		where = append(where, "role = ?")
+		args = append(args, role)
+	}
+	switch status {
+	case "active":
+		where = append(where, "disabled = 0")
+	case "disabled":
+		where = append(where, "disabled = 1")
+	}
+	var n int
+	if err := d.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE `+strings.Join(where, " AND "), args...).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: 数用户: %w", err)
+	}
+	return n, nil
+}
+
 // CountActiveAdmins 未停用的管理员数(防自锁护栏、meta.admin_count 共用)。
 func (d *DB) CountActiveAdmins(ctx context.Context) (int, error) {
 	var n int
@@ -293,7 +318,10 @@ func (d *DB) ListAdminConvs(ctx context.Context, typ string, limit int, cursor s
 	             COALESCE((SELECT m.user_id FROM conversation_members m
 	                        WHERE m.conv_id=c.id AND m.role='owner' LIMIT 1),
 	                      COALESCE(c.created_by,'')),
-	             c.seq, c.created_at, c.frozen, COALESCE(c.dissolved_at,0),
+	             c.seq,
+	             COALESCE((SELECT MAX(ms.created_at) FROM messages ms
+	                        WHERE ms.conv_id=c.id AND ms.kind<>'revoke'), c.created_at),
+	             c.frozen, COALESCE(c.dissolved_at,0),
 	             (SELECT COUNT(*) FROM conversation_members m WHERE m.conv_id=c.id)
 	        FROM conversations c WHERE ` + strings.Join(where, " AND ") + `
 	       ORDER BY c.id ASC LIMIT ?`

@@ -56,7 +56,7 @@ imtree 有两条独立的错误通道,各有一套 retryable 判定:
 | `ERR_MSG_NOT_FOUND` | 404 | false | 否 | 编辑目标 `seq` 不存在 | 刷新消息;不重试 |
 | `ERR_STREAM_TIMEOUT` | 408 | false | 是(随 CLOSE 后拆连接) | 心跳失联(3×15s 无入站/无 PONG) | 重连补拉;流级重开 |
 | `ERR_BAD_REQUEST` | 400 | false | **否** | 业务参数/前置条件不满足;帧边界完好 | 修请求;不要断连重试 |
-| `ERR_SEQ_GAP` | 500 | false | 否 | 补拉两次仍检测到 seq 空洞 | 保留游标不跳过,上报;整会话重同步 |
+| `ERR_SEQ_GAP` | 500 | false | 否 | **服务端不发出**(2026-10-29 明确):seq 空洞只能由客户端从 PULL 结果本地发现;此码保留给客户端上报/上层代理使用 | 客户端保留游标不跳过;整会话重同步 |
 | `ERR_RATE_LIMITED` | 429 | **true** | 否 | 分项限速命中(登录/消息/上传/连接) | 按 `after_ms` 退避重试 |
 | `ERR_QUEUE_FULL` | 429 | **true** | 发送队列超限时是 | 每用户 in-flight bulk >3 且队列满(≥20),或排队 >10min | 展示 `queue_pos`;按 `after_ms` 退避,或改走云盘 |
 | `ERR_FILE_NOT_FOUND` | 404 | false | 否 | 消息引用的 file_id 不存在或非本人可见 | 刷新附件;不重试 |

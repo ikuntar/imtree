@@ -23,6 +23,18 @@
 - [x] G-14 撤回授权落地(2026-10-22):修**安全缺口**——此前撤回不做任何授权判定(任何成员可撤他人消息)。现作者本人 120s 内(可配 `tokens.retract_window`)/管理员不限时,其余 403;目标不存在 404;编辑仍仅作者
 - [ ] schema 评审:`services.bind_conv` 是 `ON DELETE CASCADE` —— 删会话会**连带删服务行**(而非只清绑定),需评估改 SET NULL 或应用层先解绑
 
+## 验证批次(2026-10-26~29,见 docs/VERIFY-PLAN.md / VERIFY-REPORT.md / TRACEABILITY.md)
+- [x] 判据与停止条件落档(VERIFY-PLAN):7 条可判定目标 + 12 类判据 + 覆盖基线
+- [x] 白盒红队 8 假设 → 7 类缺陷修复(v0.3.2)
+- [x] 黑盒红队 77 例 → 3 类缺陷修复(v0.3.3)
+- [x] 第三方客户端 207 断言 → 4 类契约修复 + 9 处口径澄清(v0.3.4)
+- [x] 时序/边界 33 项 → 2 类修复(管理员撤回优先级、TTL 配置接线)(v0.3.5)
+- [x] 运维/灾难 35 项 → 34 PASS + 1 MANUAL(真磁盘满);kill -9 零丢失、备份对账、证书热加载均过
+- [x] 取证 23 项 → 全 PASS(审计链可验/可定位篡改、删除残留、配额守恒)
+- [x] 需求追溯矩阵 250 行(docs/TRACEABILITY.md),缺口清单与修订记录在内
+- [ ] 长稳 48h soak(需占用机器,单独安排)
+- [ ] 真机验证:Windows 命名管道、Android 产物、浏览器端联调
+
 ## 第三批前端来件(BACKEND-REQUESTS-batch3,2026-10-23)
 - [x] #1 P0 编辑授权:`EditMessage` 作者比对后补 `author=true`(此前 UPDATE 落库却回 ERR_SCOPE_DENIED 且不重投);store 层三条正反例钉住——2026-10-23
 - [x] #2 会话级 rev 变更同步:conversations.rev / messages.rev+updated_at(撤回时刻首次落库)、编辑撤回同事务 bump、`GET /v1/convs/{id}/changes?since_rev`、列表项带 rev——2026-10-23

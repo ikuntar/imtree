@@ -78,7 +78,7 @@ type AuthOKPayload struct {
 	ExpiresAt         *string `json:"expires_at"` // * RFC3339 UTC
 	ServerTime        *int64  `json:"server_time"`
 	MaxFrameBytes     *int64  `json:"max_frame_bytes"`    // * 示意 16777216
-	HeartbeatInterval *int    `json:"heartbeat_interval"` // * PING 间隔秒(示意 25)
+	HeartbeatInterval *int    `json:"heartbeat_interval"` // * PING 间隔秒(实际值由服务端按配置下发,默认 15)
 }
 
 // Validate S→C 必填校验(§2.3 标 * 字段:session_id/user_id/expires_at/

@@ -115,11 +115,11 @@
 
 ## 1. `/v1/*` 管理面与自助面
 
-路由是手写前缀解析:`/v1/` 后按固定段匹配;未命中 → `404` + `ERR_BAD_REQUEST`。方法不符 → `405` + 码仍为 `ERR_BAD_REQUEST`(复用,非标准语义,见 ERRORS.md §5)。
+路由是手写前缀解析:`/v1/` 后按固定段匹配;未命中 → `404` + `ERR_BAD_REQUEST`。方法不符 → `405` + `ERR_METHOD_NOT_ALLOWED`(2026-10-29 起;此前复用了 `ERR_BAD_REQUEST`)。
 
 ### 1.1 POST `/v1/invites/redeem` — 核销邀请码建号 [P§3.5]
 
-无需登录(邀请码即一次性凭证)。固定键 `invite:redeem` 参与 `KindHTTP` 限速(240/分钟,全实例共享该桶)。
+无需登录(邀请码即一次性凭证)。按**来源 IP** 走独立严格档 `KindInvite`(**10/分钟/IP**)——核销是账号创建入口,曾经挂在 `KindHTTP` 240/分钟下,等于允许穷举(黑盒红队 D6)。失败尝试同样落审计 `invite_denied`。
 
 请求:
 
@@ -160,7 +160,7 @@
 
 空列表为 `[]`(不是 `null`)。`last_seen` 为 unix 秒,未知为 0;`ua` 未知为空串。`current` 标记本次请求所用凭证的设备(G-8),前端据此禁用「吊销自己」。
 
-错误:401;405(`ERR_BAD_REQUEST`);429。
+错误:401;405(`ERR_METHOD_NOT_ALLOWED`);429。
 
 ### 1.3 DELETE `/v1/devices/{id}` — 吊销单设备 [P§3.5]
 

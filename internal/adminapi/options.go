@@ -144,6 +144,7 @@ type TokenRefresher interface {
 type AdminStore interface {
 	ListAdminUsers(ctx context.Context, q, role, status string, limit int, cursor string) ([]store.AdminUserRow, string, int, error)
 	CountActiveAdmins(ctx context.Context) (int, error)
+	CountAdminUsers(ctx context.Context, q, role, status string) (int, error)
 	AdminUserDetail(ctx context.Context, id string) (store.AdminUserDetail, bool, error)
 	ListAdminInvites(ctx context.Context, status string, limit int, cursor string) ([]store.AdminInviteRow, string, error)
 	ListAdminConvs(ctx context.Context, typ string, limit int, cursor string) ([]store.AdminConvRow, string, error)

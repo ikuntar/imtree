@@ -57,6 +57,8 @@ type adminReadUserJSON struct {
 // 禁用「降级/停用最后一个管理员」按钮,不必先点一次吃 403。
 type adminReadUsersMeta struct {
 	AdminCount int `json:"admin_count"`
+	// Total 与当前过滤条件一致的总人数(管理页"共 N 人"/总页数用)。
+	Total int `json:"total"`
 }
 
 type adminReadUsersResp struct {
@@ -90,10 +92,16 @@ func (h *Handler) listAdminUsers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, e)
 		return
 	}
+	q := strings.TrimSpace(qv.Get("q"))
 	rows, next, adminCount, err := h.admin.ListAdminUsers(r.Context(),
-		strings.TrimSpace(qv.Get("q")), role, status, limit, qv.Get("cursor"))
+		q, role, status, limit, qv.Get("cursor"))
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "列用户: %v", err))
+		return
+	}
+	total, terr := h.admin.CountAdminUsers(r.Context(), q, role, status)
+	if terr != nil {
+		writeErr(w, newErr(ErrInternal, "数用户: %v", terr))
 		return
 	}
 	// 预分配 0 长度:空列表要序列化成 [] 而不是 null(前端少一处判空)。
@@ -112,7 +120,7 @@ func (h *Handler) listAdminUsers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, adminReadUsersResp{
 		Items:      items,
 		NextCursor: next,
-		Meta:       adminReadUsersMeta{AdminCount: adminCount},
+		Meta:       adminReadUsersMeta{AdminCount: adminCount, Total: total},
 	})
 }
 
