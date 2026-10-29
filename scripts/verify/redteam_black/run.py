@@ -1108,13 +1108,16 @@ def t_rate_limit():
 # ---------------------------------------------------------------- 主流程
 
 ORDER = [
+    # 帧层放最前:它需要一次正常登录,而登录限速是按 IP 计 10/小时 ——
+    # 放在枚举/爆破之后会拿到 ERR_NOT_AUTHENTICATED,把 9 条用例误判成漏洞
+    # (首轮就是这么误报的)。
+    t_frame_layer,
     t_auth_forgery,
     t_idor,
     t_disabled_account,
     t_enumeration,
     t_http_layer,
     t_cors_ws,
-    t_frame_layer,
     t_rate_limit,
     t_audit,        # 放最后:审计要覆盖本轮全部攻击尝试(含爆破失败)
 ]

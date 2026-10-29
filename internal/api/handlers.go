@@ -233,7 +233,11 @@ func (srv *Server) handleRevoke(sess *Session, f *frame.Frame, p *frame.MsgPaylo
 	}
 	me := strings.TrimPrefix(uid, "user:")
 	isAuthor := author != "" && author == me
-	if isAuthor {
+	// 管理员判定**优先**:管理员给自己发的旧消息做撤回也是治理动作,
+	// 不应被作者 120s 窗口拦住(时序验证 A4 抓到:管理员超窗撤自己的消息被拒)。
+	if role, rerr := srv.store.UserRole(uid); rerr == nil && role == "admin" {
+		// 直接放行,跳过下面的作者窗口分支
+	} else if isAuthor {
 		if window := srv.retractWindowSecs(); window > 0 {
 			if elapsed := time.Now().Unix() - createdAt; elapsed > window {
 				sess.Enqueue(errFromCode(ErrScopeDenied,

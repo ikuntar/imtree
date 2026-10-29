@@ -9,12 +9,13 @@ import (
 	"time"
 )
 
-// TTL 参数(PARAMS「凭证与 PKI」拍板值)。
-// TODO(config): 改由 cfg.Auth.* 下发(config 结构暂未含,申报主会话)。
+// TTL 参数(PARAMS「凭证与 PKI」拍板值);默认值与 config.Default() 一致,
+// 运行期由 Service 从配置覆盖(cfg.Tokens.*)——2026-10-29 接线:此前是硬编码
+// 常量,config.tokens.access_ttl 改了不生效(时序验证脚本抓到)。
 const (
-	accessTTL     = 2 * time.Hour       // access 2h(§3.1)
-	refreshTTL    = 7 * 24 * time.Hour  // refresh 7d 滑动(§3.1)
-	sessionMaxAge = 30 * 24 * time.Hour // 累计 30 天强制重登(§3.1)
+	defaultAccessTTL     = 2 * time.Hour       // access 2h(§3.1)
+	defaultRefreshTTL    = 7 * 24 * time.Hour  // refresh 7d 滑动(§3.1)
+	defaultSessionMaxAge = 30 * 24 * time.Hour // 累计 30 天强制重登(§3.1)
 )
 
 // TokenPair L2 双凭证(§3.1)。
@@ -59,11 +60,11 @@ func (s *Service) IssuePair(ctx context.Context, userID, deviceID string) (*Toke
 	now := s.Now().Unix()
 	var pair *TokenPair
 	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
-		refresh, rjti, _, err := s.issueOneTx(ctx, tx, userID, deviceID, "refresh", "", now, refreshTTL)
+		refresh, rjti, _, err := s.issueOneTx(ctx, tx, userID, deviceID, "refresh", "", now, s.refreshTTL())
 		if err != nil {
 			return err
 		}
-		access, _, aexp, err := s.issueOneTx(ctx, tx, userID, deviceID, "access", rjti, now, accessTTL)
+		access, _, aexp, err := s.issueOneTx(ctx, tx, userID, deviceID, "access", rjti, now, s.accessTTL())
 		if err != nil {
 			return err
 		}
@@ -121,7 +122,7 @@ func (s *Service) Rotate(ctx context.Context, refreshToken string) (*TokenPair, 
 			return newErr(ErrCodeTokenRevoked, "凭证已吊销")
 		}
 		// active:累计 30 天强制重登(§3.1;吊销同样随事务提交)
-		if s.Now().Unix()-sessionSince > int64(sessionMaxAge/time.Second) {
+		if s.Now().Unix()-sessionSince > int64(s.sessionMaxAge()/time.Second) {
 			if err := s.revokeAllTx(ctx, tx, uid); err != nil {
 				return err
 			}
@@ -137,11 +138,11 @@ func (s *Service) Rotate(ctx context.Context, refreshToken string) (*TokenPair, 
 		if family == "" {
 			family = claims.Jti // 链根自指(容旧数据)
 		}
-		refresh, _, _, err := s.issueOneTx(ctx, tx, uid, claims.DeviceID, "refresh", family, sessionSince, refreshTTL)
+		refresh, _, _, err := s.issueOneTx(ctx, tx, uid, claims.DeviceID, "refresh", family, sessionSince, s.refreshTTL())
 		if err != nil {
 			return err
 		}
-		access, _, aexp, err := s.issueOneTx(ctx, tx, uid, claims.DeviceID, "access", family, sessionSince, accessTTL)
+		access, _, aexp, err := s.issueOneTx(ctx, tx, uid, claims.DeviceID, "access", family, sessionSince, s.accessTTL())
 		if err != nil {
 			return err
 		}
@@ -211,4 +212,26 @@ func (s *Service) VerifyAccess(ctx context.Context, token string) (*Claims, erro
 		return nil, newErr(ErrCodeTokenRevoked, "凭证状态 %s", status)
 	}
 	return claims, nil
+}
+
+// accessTTL/refreshTTL/sessionMaxAge 生效值(配置缺失或 ≤0 回落到协议默认)。
+func (s *Service) accessTTL() time.Duration {
+	if s.cfg != nil && s.cfg.Tokens.AccessTTL.Duration > 0 {
+		return s.cfg.Tokens.AccessTTL.Duration
+	}
+	return defaultAccessTTL
+}
+
+func (s *Service) refreshTTL() time.Duration {
+	if s.cfg != nil && s.cfg.Tokens.RefreshTTL.Duration > 0 {
+		return s.cfg.Tokens.RefreshTTL.Duration
+	}
+	return defaultRefreshTTL
+}
+
+func (s *Service) sessionMaxAge() time.Duration {
+	if s.cfg != nil && s.cfg.Tokens.RefreshForceRelogin.Duration > 0 {
+		return s.cfg.Tokens.RefreshForceRelogin.Duration
+	}
+	return defaultSessionMaxAge
 }

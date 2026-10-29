@@ -287,7 +287,7 @@ func TestVerifyAccessExpired(t *testing.T) {
 	if _, err := s.VerifyAccess(ctx, pair.AccessToken); err != nil {
 		t.Fatalf("新鲜 access 应可验: %v", err)
 	}
-	clock.Advance(accessTTL + time.Minute) // access 2h 过窗
+	clock.Advance(defaultAccessTTL + time.Minute) // access 2h 过窗
 	if _, err := s.VerifyAccess(ctx, pair.AccessToken); !IsExpired(err) {
 		t.Fatalf("过期 access 应 ERR_TOKEN_EXPIRED(TV-06),实际 %v", err)
 	}
