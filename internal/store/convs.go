@@ -169,7 +169,10 @@ func membersByConv(ctx context.Context, qr rowQueryer, convIDs []string) (map[st
 func (d *DB) SetConvName(ctx context.Context, convID, name string) error {
 	var n int64
 	err := d.InTx(ctx, func(tx *sql.Tx) error {
-		res, e := tx.ExecContext(ctx, `UPDATE conversations SET name=? WHERE id=?`, name, convID)
+		// 改名也是"会话可见变更":同一事务 bump rev,否则客户端以 rev 为游标
+		// 判断有无变更时会漏掉改名(A§1.13 ↔ A§1.24 的口径统一)。
+		res, e := tx.ExecContext(ctx,
+			`UPDATE conversations SET name=?, rev=rev+1 WHERE id=?`, name, convID)
 		if e != nil {
 			return e
 		}

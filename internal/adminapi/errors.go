@@ -22,6 +22,7 @@ const (
 	ErrDeviceMismatch    = "ERR_DEVICE_MISMATCH"    // 403
 	ErrScopeDenied       = "ERR_SCOPE_DENIED"       // 403
 	ErrAccountDisabled   = "ERR_ACCOUNT_DISABLED"   // 403(管理端停用)
+	ErrConvFrozen        = "ERR_CONV_FROZEN"        // 403(会话冻结)
 	ErrSessionSuperseded = "ERR_SESSION_SUPERSEDED" // 409
 	ErrRateLimited       = "ERR_RATE_LIMITED"       // 429(retryable,§7)
 	ErrInternal          = "ERR_INTERNAL"           // 500
@@ -62,7 +63,7 @@ func statusOf(code string) int {
 	switch code {
 	case ErrNotAuthenticated, ErrTokenExpired, ErrTokenRevoked:
 		return http.StatusUnauthorized
-	case ErrScopeDenied, ErrDeviceMismatch, ErrAccountDisabled:
+	case ErrScopeDenied, ErrDeviceMismatch, ErrAccountDisabled, ErrConvFrozen:
 		return http.StatusForbidden
 	case ErrSessionSuperseded:
 		return http.StatusConflict

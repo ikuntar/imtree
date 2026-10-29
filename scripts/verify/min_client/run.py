@@ -173,10 +173,10 @@ def phase_http_contract():
         require(r.code == "ERR_BAD_REQUEST", "未知路由错误码", "A§1",
                 "实际 code=%r body=%r" % (r.code, r.body[:160]))
 
-    with step("方法不符 → 405 且码仍为 ERR_BAD_REQUEST", "A§1 + E§6.4"):
+    with step("方法不符 → 405 + ERR_METHOD_NOT_ALLOWED", "A§1 + E§6.4(2026-10-29 起)"):
         r = S["http"].request("DELETE", "/v1/me", token=tok)
         require(r.status == 405, "405 状态码", "A§1", "实际 %s" % r.status)
-        require(r.code == "ERR_BAD_REQUEST", "405 复用码", "E§6.4",
+        require(r.code == "ERR_METHOD_NOT_ALLOWED", "405 专码", "E§6.4",
                 "实际 code=%r" % (r.code,))
 
     with step("/v1/* 未知 JSON 字段被拒(400)", "A§0.4 DisallowUnknownFields"):

@@ -884,7 +884,10 @@ func sortInts(a []int) { sort.Ints(a) }
 
 // fileListItem GET /files 单项(前端云盘页契约;字段顺序与文档一致)。
 type fileListItem struct {
-	ID          string `json:"id"`
+	ID string `json:"id"`
+	// FileID 与 initiate/complete 等端点的主键名对齐(A§2.1):字段只增,
+	// 客户端读哪个都行,不必再写 id↔file_id 归一(第三方客户端视角发现的三处不一致)。
+	FileID      string `json:"file_id"`
 	Name        string `json:"name"`
 	Size        int64  `json:"size"`
 	MIME        string `json:"mime"`
@@ -949,6 +952,7 @@ func (h *Handler) listItem(r store.FileRow) fileListItem {
 	}
 	return fileListItem{
 		ID:          r.ID,
+		FileID:      r.ID,
 		Name:        r.Name,
 		Size:        r.Size,
 		MIME:        r.Mime,

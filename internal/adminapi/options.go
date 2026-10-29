@@ -151,6 +151,8 @@ type AdminStore interface {
 	SetUserRole(ctx context.Context, id, role string) (bool, error)
 	UserAdminMeta(ctx context.Context, id string) (role string, disabled, found bool, err error)
 	RevokeAllUserCredentials(ctx context.Context, id string) (devices int, tokens int, err error)
+	// ConvState 会话治理状态(冻结/解散);改名等写操作前判定。
+	ConvState(ctx context.Context, convID string) (store.ConvState, bool, error)
 	// SetConvFrozen 会话冻结/解冻(管理员治理动作;幂等)。
 	SetConvFrozen(ctx context.Context, convID string, frozen bool, by string, now int64) (found, changed bool, err error)
 }

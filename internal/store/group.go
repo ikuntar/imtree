@@ -109,6 +109,11 @@ func (d *DB) AddMembers(ctx context.Context, convID string, userIDs []string, no
 			}
 			newCount++
 		}
+		if newCount > 0 {
+			if _, e := tx.Exec(`UPDATE conversations SET rev=rev+1 WHERE id=?`, convID); e != nil {
+				return fmt.Errorf("store: 加人后 bump rev: %w", e)
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -137,6 +142,10 @@ func (d *DB) deleteMember(ctx context.Context, convID, userID, action string) er
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotFound
+		}
+		// 成员变动也是会话可见变更(成员数组/members_read 都变了)→ bump rev。
+		if _, e := tx.Exec(`UPDATE conversations SET rev=rev+1 WHERE id=?`, convID); e != nil {
+			return fmt.Errorf("store: %s后 bump rev: %w", action, e)
 		}
 		return nil
 	})

@@ -136,8 +136,11 @@ type MsgPayload struct {
 	Body        string         `json:"body,omitempty"`
 	Head        map[string]any `json:"head,omitempty"` // attachments/reply/mentions 预留键
 	TsClient    int64          `json:"ts_client,omitempty"`
-	Seq         *uint64        `json:"seq,omitempty"`       // 仅 S→C;客户端发送必须省略(kind=edit 例外=编辑目标 seq)
-	SenderID    string         `json:"sender_id,omitempty"` // 仅 S→C 投递
+	// MsgTs 服务端消息时间(epoch 毫秒;仅 S→C)。PULL 补拉时客户端靠它渲染
+	// 时间线 —— 没有它,重连后补到的消息全部没有时间(契约缺口,2026-10-29 补)。
+	MsgTs    *int64  `json:"msg_ts,omitempty"`
+	Seq      *uint64 `json:"seq,omitempty"`       // 仅 S→C;客户端发送必须省略(kind=edit 例外=编辑目标 seq)
+	SenderID string  `json:"sender_id,omitempty"` // 仅 S→C 投递
 	// PULL_RESP 墓碑形态专用(§4.3):{"kind":"revoke","seq":N,"tombstone":true}
 	Tombstone bool `json:"tombstone,omitempty"`
 }

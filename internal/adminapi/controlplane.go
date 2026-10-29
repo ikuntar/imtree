@@ -406,6 +406,13 @@ func (h *Handler) renameConv(w http.ResponseWriter, r *http.Request, uid, convID
 		writeErr(w, newErr(ErrScopeDenied, "仅群主或群管理员可改群名"))
 		return
 	}
+	// 冻结闸:冻结=只读,改名也属写操作(与帧面加人/踢人同口径)。
+	if h.admin != nil {
+		if st, found, e := h.admin.ConvState(r.Context(), convID); e == nil && found && st.Frozen {
+			writeErr(w, newErr(ErrConvFrozen, "会话已被管理员冻结,暂不能改名"))
+			return
+		}
+	}
 	if err := cs.SetConvName(r.Context(), convID, name); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeErr(w, newErr(ErrNotFound, "会话不存在"))

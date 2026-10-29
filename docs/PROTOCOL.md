@@ -121,6 +121,7 @@ offset  size  field     说明
 | ts_client | int | 客户端时间,仅参考,排序以服务端 seq 为准 |
 | seq | u64 | 仅 S→C 投递时携带;客户端发送时必须省略——**唯一例外:`kind=edit` 时必须带目标 `seq`** |
 | sender_id | string | 仅 S→C 投递时携带。**形态=principal(`user:<id>`)**,见下方统一口径 |
+| msg_ts | int | **仅 S→C**:服务端消息时间(epoch **毫秒**)。实时投递与 PULL_RESP 都带;客户端渲染时间线只能靠它(2026-10-29 补齐) |
 
 **编辑/撤回的状态约束(2026-10-29 白盒红队修复)**:① 墓碑(`kind=revoke`)是**终态**,对它再发 `kind=edit` 一律 `ERR_SCOPE_DENIED`(否则作者可把正文写回,撤回等于没撤);② 编辑帧**不得**携带 `head.attachments` → `ERR_BAD_REQUEST`(附件只能随新消息挂接并过属主/ready 校验);③ `kind=revoke` 目标已撤回时幂等成功。
 
@@ -130,13 +131,15 @@ offset  size  field     说明
 
 **MSG_ACK**(S→C):`{client_msg_id*: string, seq*: u64, conv_id*: string, status*: "ok"|"duplicate", msg_ts*: int}`(重复投递返回原 seq,status=duplicate;`msg_ts` = u64 UTC epoch **毫秒**,拍板 2026-10-16 统一毫秒)。
 
-**PULL**(C→S):`{conv_id*: string, since_seq*: u64, limit: int(默认 200,上限 500)}`。
+**PULL**(C→S):`{conv_id*: string, since_seq*: u64, limit: int(默认 200,上限 500)}`。PULL **不另回 ACK**,只回 PULL_RESP。
 **PULL_RESP**(S→C):`{conv_id*: string, since_seq*: u64, messages*: [MSG 载荷数组,按 seq 升序], max_seq*: u64, has_more*: bool, last_read_seq: u64(当前用户在该会话的已读水位,§4.4;字段只增,旧客户端可忽略), members: [user_id](会话成员列表,字段只增;群组管理(0x21-0x23)后客户端以此刷新)}`。
 
 **NOTE**(C→S;S→C 为转发):`{conv_id*: string, type*: "read"|"kp"|"typing"(后两二期), seq: u64, user_id: string(S→C 转发时必填)}`。
 
 **GRP_ADD**(C→S,2026-10-16 增):`{conv_id*: string, members*: [user_id](非空,总数≤50)}`;仅 conv owner;成功回 ACK 并向其他在线成员投递 NOTE(type=kp)。
 **GRP_KICK**(C→S):`{conv_id*: string, user_id*: string}`;仅 owner;同上。
+**GRP_ADD 成功后的 NOTE**:服务端向会话其他在线成员投递 `NOTE(type=kp)` 触发成员刷新(该型已实现,不是二期预留;客户端遇未知 type 仍应"忽略并 ACK")。
+
 **GRP_LEAVE**(C→S):`{conv_id*: string}`;任何成员;p2p 会话回 ERR_SCOPE_DENIED。
 **群主不能直接退群**(2026-10-29):owner 退群会让群进入无主态(没人能加人/改名/解散),故回
 `ERR_SCOPE_DENIED`,出路是解散群(HTTP `POST /v1/convs/{id}/dissolve`)或未来实现转让群主。
@@ -222,7 +225,7 @@ offset  size  field     说明
 - **恰好性**:断线期间产生 N 条(seq s+1..s+N),以 since_seq=s 补拉必须恰得 N 条(分批时合计 N 条)、顺序一致、无增无漏。
 - 空洞检测:客户端拉回序列中发现 `seq[i+1] > seq[i]+1` → 再次 PULL(since_seq=seq[i]);二次仍空洞 → 报 `ERR_SEQ_GAP` 并保留游标不跳过(禁止吞洞前进)。
 - 多设备:读游标 `last_read_seq` **按用户存**(conversation_members);设备级增量同步各自维护 since_seq,互不干扰;NOTE(read) 推进用户级游标。
-- **未读口径(勘误 G-13)**:未读 = `max_seq − last_read_seq`,**客户端本地计算**(不另设未读接口);墓碑(`kind=revoke`)不占 seq、不计入未读。
+- **未读口径(勘误 G-13;2026-10-29 补注)**:未读 = `max_seq − last_read_seq`(墓碑仍占用原 seq,所以公式会把墓碑计入;客户端已持有墓碑行时可自行扣除,服务端不另设口径),**客户端本地计算**(不另设未读接口);墓碑(`kind=revoke`)不占 seq、不计入未读。
 - 同步两档(参数见 PARAMS Q16):快速档=last_read_seq 前 200 条;后台全量档分批 500 条、sync_state 断点续拉;协议层对两档透明(都是 PULL)。
 
 ### 4.5 投递
@@ -315,7 +318,7 @@ initiate ──▶ uploading ──(complete+sha256 校验通过)──▶ ready
 | ERR_DEVICE_MISMATCH | 403 | 绑定凭证在第二台设备提交(cnf 公钥不符) | 提示"凭证已绑定其他设备",回网页重签;**禁止重试** |
 | ERR_SCOPE_DENIED | 403 | 请求动作不在 scope 白名单/词表未知 | 提示权限不足;不重试 |
 | ERR_BAD_REQUEST | 400 | 编辑帧携带 attachments;GRP_ADD 成员不存在/id 非法 | 修正请求;不重试 |
-| ERR_CONV_FROZEN | 403 | 会话被管理员冻结(只读);新消息/群成员变更/改名被拒 | 提示「已冻结」;编辑与撤回仍允许 |
+| ERR_CONV_FROZEN | 403 | 会话被管理员冻结(只读);新消息/群成员变更/**改名**(HTTP 同名端点)被拒 | 提示「已冻结」;编辑与撤回仍允许 |
 | ERR_ACCOUNT_DISABLED | 403 | 账号被管理员停用(登录/续期拒;在线连接被踢时也用它) | 提示「账号已停用」;**不重连、不重试**(凭证已吊销) |
 | ERR_SESSION_SUPERSEDED | 409 | 同 device_id 顶号 | 关闭旧会话;新会话接管,不自动回抢 |
 | **ERR_PROTOCOL_STATE** | 409 | 状态机冲突(如已认证连接重复 AUTH) | 状态错误,不可重试;调用方纠正协议用法(与 ERR_INTERNAL 区分,勘误 2026-10-16 拆码) |

@@ -133,7 +133,7 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 	sender := uid
 	msg := frame.MustJSONFrame(frame.TypeMsg, f.RID, frame.MsgPayload{
 		ConvID: &convID, ClientMsgID: &cmid, Kind: &kind, Body: body,
-		Head: p.Head, Seq: &seq, SenderID: sender,
+		Head: p.Head, Seq: &seq, SenderID: sender, MsgTs: &nowMs,
 	})
 	srv.deliver(conv, msg, sess)
 }
@@ -313,9 +313,11 @@ func (srv *Server) handlePull(sess *Session, f *frame.Frame) {
 			_ = json.Unmarshal([]byte(r.Head), &head) // 残缺 head 容错,只搬运
 		}
 		kind, body, sender := r.Kind, r.Body, r.SenderID
+		ts := r.CreatedAt * 1000 // 库内秒 → 出口毫秒(与 ACK.msg_ts 同口径)
 		msgs = append(msgs, frame.MsgPayload{
 			ConvID: &conv, ClientMsgID: &r.ClientMsgID, Kind: &kind, Body: body,
 			Head: head, Seq: &r.Seq, SenderID: sender, Tombstone: r.Tombstone,
+			MsgTs: &ts,
 		})
 	}
 	hasMore := len(rows) >= limit && len(rows) > 0 && rows[len(rows)-1].Seq < maxSeq
@@ -590,6 +592,12 @@ func (srv *Server) requireMember(sess *Session, f *frame.Frame, conv, uid string
 		// 存在性查询失败时保守回 NOT_MEMBER(不泄露内部错误)。
 		exists, e := srv.store.ConvExists(conv)
 		if e == nil && !exists {
+			sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
+			return false
+		}
+		// 已解散:成员关系已清空,但会话行还在(审计保留)。对客户端必须等价于
+		// "不存在" —— 回 ERR_NOT_MEMBER 会让它认为还能重试/刷新后无限重试。
+		if _, dissolved, _, ce := srv.store.ConvState(conv); ce == nil && dissolved {
 			sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
 			return false
 		}
