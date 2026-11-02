@@ -135,3 +135,5 @@
 - [x] 中危六项:M-2 登录限速双键(IP+device)、M-3 错误码映射+SQL 串不外泄、M-4 帧协议三违例+DecodeJSON 白名单、M-5 附件≤8、M-6 缩略图治理、M-7 上传限速档、M-9 审计 actor 格式——d666301
 - [x] 文档三件套:README 重写(quickstart/部署布局)、docs/API.md、docs/ERRORS.md、deploy schema 必装注释、PARAMS 对齐——df9eef5
 - [x] 余项:L-3 REST 语义统一(grant DELETE 404/405 独立码 ERR_METHOD_NOT_ALLOWED/穿越路径 404)+docs/MODULES.md+docs/RUNBOOK.md——2026-10-19;[ ] 审计「未验证」清单(水位 507 真机/故障注入类)留上线前
+
+- [ ] 静态托管 `web_root`(可选,**待前端 S1 结论**):若 S1 选"同源"则做 —— 单端口同发静态+`/v1`,GET/HEAD、禁目录列表、防路径穿越/符号链接逃逸、Cache-Control、SPA fallback;若选"独立部署"则不做(现有 CORS 已满足)。约 0.3 agent-日。
