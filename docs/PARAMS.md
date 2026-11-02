@@ -83,3 +83,8 @@
 - `tls.cert_file` / `tls.key_file`(`IMTREE_TLS_CERT_FILE` / `IMTREE_TLS_KEY_FILE`):
   只作用于浏览器 HTTPS 口;成对配置,缺一启动失败。热加载靠 `size+mtime` 指纹。
 - 帧口/节点口不受影响,永远用自产 CA 叶证书。
+
+## argon2 并发闸(2026-11-02,压测发现)
+- argon2id 固定 64 MiB/次(`m=65536`);**同时进行**的哈希/校验限制为 **4 路**(峰值 ~256 MiB),
+  其余排队。原因:50 并发登录需要 ~3.2 GiB 瞬时内存,2 vCPU/1.6 GB 的目标机会直接 OOM。
+- 部署建议:`GOMEMLIMIT=1.1GiB`(留出系统与页缓存);不要在 2C1.6G 上与反代/隧道抢内存。

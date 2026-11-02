@@ -32,6 +32,7 @@
 - [x] 运维/灾难 35 项 → 34 PASS + 1 MANUAL(真磁盘满);kill -9 零丢失、备份对账、证书热加载均过
 - [x] 取证 23 项 → 全 PASS(审计链可验/可定位篡改、删除残留、配额守恒)
 - [x] 需求追溯矩阵 250 行(docs/TRACEABILITY.md),缺口清单与修订记录在内
+- [x] 压测(2C1.6G 画像):100 连接/20 msg/s p95≈26ms;发现并修复 argon2 并发内存爆炸 —— docs/VERIFY-LOAD.md
 - [ ] 长稳 48h soak(需占用机器,单独安排)
 - [ ] 真机验证:Windows 命名管道、Android 产物、浏览器端联调
 

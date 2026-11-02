@@ -39,6 +39,18 @@ const (
 	argonPrefix   = "argon2id"
 )
 
+// argon2 并发闸:每次派生要 64 MiB 内存(p=2 还会再乘并行度)。并发 50 次登录
+// 最坏瞬时 3.2 GiB —— 2026-11-02 压测实测把 1.6 GiB 的目标规格直接打爆。
+// 这里限制**同时进行**的派生数量:4 路 = 峰值 ~256 MiB,其余排队(登录本身是
+// 低频操作,排队几十毫秒无感)。超时/取消由上层 HTTP 超时兜底。
+var argonSlots = make(chan struct{}, 4)
+
+func withArgonSlot(fn func()) {
+	argonSlots <- struct{}{}
+	defer func() { <-argonSlots }()
+	fn()
+}
+
 // HashPassword 对明文口令做 argon2id 派生,返回编码串。
 // 盐每次随机(同口令两次哈希结果不同,防彩虹表/跨用户比对)。
 func HashPassword(password string) (string, error) {
@@ -46,8 +58,11 @@ func HashPassword(password string) (string, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("auth: 生成 argon2 盐: %w", err)
 	}
-	hash := argon2.IDKey([]byte(password), salt, argonIters,
-		argonMemoryKB*1024, argonParall, argonKeyLen)
+	var hash []byte
+	withArgonSlot(func() {
+		hash = argon2.IDKey([]byte(password), salt, argonIters,
+			argonMemoryKB*1024, argonParall, argonKeyLen)
+	})
 	return fmt.Sprintf("%s$v=%d$m=%d,t=%d,p=%d$%s$%s",
 		argonPrefix, argonVersion, argonMemoryKB*1024, argonIters, argonParall,
 		base64.StdEncoding.EncodeToString(salt),
@@ -93,7 +108,10 @@ func VerifyPasswordHash(encoded, password string) bool {
 	if err1 != nil || err2 != nil || len(salt) == 0 || len(want) == 0 {
 		return false
 	}
-	got := argon2.IDKey([]byte(password), salt, t, m, uint8(p), uint32(len(want)))
+	var got []byte
+	withArgonSlot(func() {
+		got = argon2.IDKey([]byte(password), salt, t, m, uint8(p), uint32(len(want)))
+	})
 	return subtle.ConstantTimeCompare(want, got) == 1
 }
 
