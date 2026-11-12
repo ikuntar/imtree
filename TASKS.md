@@ -21,7 +21,7 @@
 - [x] G-16 纯核销移除(2026-10-21 拍板):注册只经邀请码——`/v1/invites/redeem` 的 username/password 必填,缺 → 400;`auth.RedeemInvite` 前置拦截空主体;API §1.1/§5-11、DESIGN §8 同步
 - [x] 前端契约余项:G-4 群名(`conversations.name` + `POST /v1/convs/{id}/name`,owner/群 admin 可改,审计 conv_rename)、G-6 对端已读(`members_read`)、G-8 设备 `current` 标记——2026-10-21;API §1.13/§1.19/§1.2 同步,契约 e2e 扩到 27 项
 - [x] G-14 撤回授权落地(2026-10-22):修**安全缺口**——此前撤回不做任何授权判定(任何成员可撤他人消息)。现作者本人 120s 内(可配 `tokens.retract_window`)/管理员不限时,其余 403;目标不存在 404;编辑仍仅作者
-- [ ] schema 评审:`services.bind_conv` 是 `ON DELETE CASCADE` —— 删会话会**连带删服务行**(而非只清绑定),需评估改 SET NULL 或应用层先解绑
+- [x] `services/shares.bind_conv` 外键 `CASCADE → SET NULL`(2026-11-12):删会话只清绑定;存量库整表重建迁移 `migrateBindConvSetNull` + 单测
 
 ## 验证批次(2026-10-26~29,见 docs/VERIFY-PLAN.md / VERIFY-REPORT.md / TRACEABILITY.md)
 - [x] 判据与停止条件落档(VERIFY-PLAN):7 条可判定目标 + 12 类判据 + 覆盖基线
@@ -34,6 +34,8 @@
 - [x] 需求追溯矩阵 250 行(docs/TRACEABILITY.md),缺口清单与修订记录在内
 - [x] 压测(2C1.6G 画像):100 连接/20 msg/s p95≈26ms;发现并修复 argon2 并发内存爆炸 —— docs/VERIFY-LOAD.md
 - [ ] 长稳 48h soak(需占用机器,单独安排)
+- [x] 心跳 PING→PONG 回归测试:节点 `internal/noded/heartbeat_test.go`、引擎 `pkg/imtreeclient/heartbeat_test.go`(2026-11-12;此前两端都漏,会话每 45 秒被拆)
+- [x] `imtree-node` 读 JSON 配置文件(`-config` / `IMTREE_NODE_CONFIG` / `$XDG_CONFIG_HOME/imtree/node.json`),优先级 flag > env > 文件
 - [ ] 真机验证:Windows 命名管道、Android 产物、浏览器端联调
 
 ## 第三批前端来件(BACKEND-REQUESTS-batch3,2026-10-23)

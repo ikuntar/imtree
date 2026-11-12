@@ -107,6 +107,13 @@ func Open(ctx context.Context, cfg *config.Config) (*DB, error) {
 		_ = r.Close()
 		return nil, err
 	}
+	// services/shares.bind_conv 外键动作 CASCADE→SET NULL(2026-11-12):删会话
+	// 只清 ACL 绑定,不再连带删服务/共享行。
+	if err := migrateBindConvSetNull(w); err != nil {
+		_ = w.Close()
+		_ = r.Close()
+		return nil, err
+	}
 	if err := migrateInviteRedeemedAt(w); err != nil {
 		_ = w.Close()
 		_ = r.Close()

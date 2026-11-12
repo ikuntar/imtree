@@ -308,7 +308,7 @@ CREATE TABLE shares (
   name       TEXT NOT NULL,                                  -- 挂载发现展示名
   path       TEXT,                                           -- 节点上宿主路径(云盘共享=NULL)
   mode       TEXT NOT NULL CHECK (mode IN ('dir','cloud')),
-  bind_conv  TEXT REFERENCES conversations(id) ON DELETE CASCADE,  -- NULL=未挂载;ACL=此会话
+  bind_conv  TEXT REFERENCES conversations(id) ON DELETE SET NULL,  -- NULL=未挂载;ACL=此会话(删除会话只清绑定)
   owner_id   TEXT REFERENCES users(id),                      -- 共享创建者(审计/回收)
   created_at INTEGER NOT NULL,
   CHECK ((node_id IS NULL) <> (file_id IS NULL)),            -- 恰居其一:node_id 与 file_id
@@ -331,7 +331,7 @@ CREATE TABLE services (
   name            TEXT,                         -- 可弃展示名(SVC_LIST.name)
   proto           TEXT NOT NULL CHECK (proto IN ('tcp','udp','http','ws')),
   local_addr      TEXT NOT NULL,                -- 节点局域网监听地址:port
-  bind_conv       TEXT REFERENCES conversations(id) ON DELETE CASCADE,  -- ACL 随会话
+  bind_conv       TEXT REFERENCES conversations(id) ON DELETE SET NULL,  -- 会话删除只清绑定,不删服务(2026-11-12)
   required_scope  TEXT NOT NULL DEFAULT 'svc:connect'
                   CHECK (required_scope IN ('svc:connect')),  -- 白名单校验拒未知(Q11);禁 admin:*
   access          TEXT NOT NULL DEFAULT 'auth'

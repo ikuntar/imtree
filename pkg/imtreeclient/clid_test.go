@@ -45,11 +45,14 @@ func (l *lockedBuf) String() string {
 type fakeCloud struct {
 	ln net.Listener
 
-	mu     sync.Mutex
-	authOK int
-	opened []string
-	closed []string
-	svc    []frame.SvcEntry // SVC_LIST 下发条目;nil=缺省 relay 回显(node:echo)
+	mu      sync.Mutex
+	authOK  int
+	opened  []string
+	closed  []string
+	svc     []frame.SvcEntry    // SVC_LIST 下发条目;nil=缺省 relay 回显(node:echo)
+	pongs   []frame.PongPayload // 客户端回的 PONG(心跳回归用)
+	pongRID []uint32
+	conn    net.Conn // 当前连接(心跳测试用它主动发 PING)
 }
 
 func newFakeCloud(t *testing.T) *fakeCloud {
@@ -83,6 +86,9 @@ func (f *fakeCloud) setSvc(e []frame.SvcEntry) {
 
 func (f *fakeCloud) serve(conn net.Conn) {
 	defer conn.Close()
+	f.mu.Lock()
+	f.conn = conn
+	f.mu.Unlock()
 	var b [1]byte
 	if _, err := io.ReadFull(conn, b[:]); err != nil {
 		return
@@ -131,6 +137,19 @@ func (f *fakeCloud) serve(conn net.Conn) {
 				Payload: fm.Payload,
 			}
 			_ = frame.WriteFrame(conn, echo)
+		case frame.TypePing:
+			// 客户端主动 PING:回 PONG(协议要求双向)
+			var p frame.PingPayload
+			_ = json.Unmarshal(fm.Payload, &p)
+			_ = frame.WriteFrame(conn, frame.MustJSONFrame(frame.TypePong, fm.RID,
+				frame.PongPayload{Nonce: p.Nonce}))
+		case frame.TypePong:
+			var p frame.PongPayload
+			_ = json.Unmarshal(fm.Payload, &p)
+			f.mu.Lock()
+			f.pongs = append(f.pongs, p)
+			f.pongRID = append(f.pongRID, fm.RID)
+			f.mu.Unlock()
 		case frame.TypeClose:
 			var p frame.ClosePayload
 			_ = json.Unmarshal(fm.Payload, &p)

@@ -4,12 +4,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -36,8 +38,83 @@ func envOr(flagVal, envKey, def string) string {
 	return def
 }
 
+// fileConfig 节点配置文件(JSON)。优先级:命令行 flag > 环境变量 > 文件 > 内置默认。
+// 存在意义:节点比 imtreed 更常被当服务部署,靠一长串环境变量易错(2026-11-12 补齐)。
+// 口令也可写在这里,但文件权限需自行收紧(建议 0600);不写则仍用 IMTREE_NODE_PASS。
+type fileConfig struct {
+	CloudAddr string            `json:"cloud_addr"`
+	CA        string            `json:"ca"`
+	NodeID    string            `json:"node_id"`
+	User      string            `json:"user"`
+	Pass      string            `json:"pass"`
+	SvcMap    string            `json:"svc_map"`
+	SvcLanMap string            `json:"svc_lan_map"`
+	Cert      string            `json:"cert"`
+	Key       string            `json:"key"`
+	SvcBinds  map[string]string `json:"svc_binds"`
+	WebDAV    *webdavConfig     `json:"webdav"`
+}
+
+type webdavConfig struct {
+	Root             string `json:"root"`
+	Addr             string `json:"addr"`
+	ReadOnly         bool   `json:"read_only"`
+	AllowNonLoopback bool   `json:"allow_nonloopback"`
+}
+
+// loadFileConfig 读 -config 指定文件;未指定时看 IMTREE_NODE_CONFIG,再看
+// $XDG_CONFIG_HOME/imtree/node.json(默认位置,不存在即跳过)。
+// 指定了却读不到/解析失败 → 报错(半残配置不得静默降级)。
+func loadFileConfig(explicit string) (fileConfig, string, error) {
+	var out fileConfig
+	path := strings.TrimSpace(explicit)
+	if path == "" {
+		path = strings.TrimSpace(os.Getenv("IMTREE_NODE_CONFIG"))
+	}
+	if path == "" {
+		base := os.Getenv("XDG_CONFIG_HOME")
+		if base == "" {
+			if home, err := os.UserHomeDir(); err == nil {
+				base = filepath.Join(home, ".config")
+			}
+		}
+		if base != "" {
+			cand := filepath.Join(base, "imtree", "node.json")
+			if _, err := os.Stat(cand); err == nil {
+				path = cand
+			}
+		}
+	}
+	if path == "" {
+		return out, "", nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return out, path, fmt.Errorf("读配置文件 %s: %w", path, err)
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return out, path, fmt.Errorf("解析配置文件 %s: %w", path, err)
+	}
+	return out, path, nil
+}
+
+// pick 取值优先级:flag > env > 文件 > 默认。
+func pick(flagVal, envKey, fileVal, def string) string {
+	if flagVal != "" {
+		return flagVal
+	}
+	if v := os.Getenv(envKey); v != "" {
+		return v
+	}
+	if fileVal != "" {
+		return fileVal
+	}
+	return def
+}
+
 func run() error {
 	fs := flag.NewFlagSet("imtree-node", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "配置文件路径 JSON(或 IMTREE_NODE_CONFIG;默认 $XDG_CONFIG_HOME/imtree/node.json)")
 	cloudAddr := fs.String("cloud", "", "云端隧道地址 host:port(或 IMTREE_CLOUD_ADDR)")
 	caPath := fs.String("ca", "", "根 CA PEM 路径(或 IMTREE_CA)")
 	nodeID := fs.String("node-id", "", "节点 ID(或 IMTREE_NODE_ID)")
@@ -48,17 +125,27 @@ func run() error {
 	keyPath := fs.String("key", "", "mTLS 客户端私钥 PKCS8 PEM 路径(安全红线三;或 IMTREE_NODE_KEY)")
 	_ = fs.Parse(os.Args[1:])
 
+	fc, usedPath, err := loadFileConfig(*cfgPath)
+	if err != nil {
+		return err
+	}
+	if usedPath != "" {
+		slog.Info("已加载节点配置文件", "path", usedPath)
+	}
 	n := &noded.NodeCore{
-		CloudAddr:      envOr(*cloudAddr, "IMTREE_CLOUD_ADDR", ""),
-		CAPath:         envOr(*caPath, "IMTREE_CA", ""),
-		NodeID:         envOr(*nodeID, "IMTREE_NODE_ID", ""),
-		Username:       envOr(*user, "IMTREE_NODE_USER", ""),
-		Password:       envOr(*pass, "IMTREE_NODE_PASS", ""),
-		ClientCertPath: envOr(*certPath, "IMTREE_NODE_CERT", ""),
-		ClientKeyPath:  envOr(*keyPath, "IMTREE_NODE_KEY", ""),
+		CloudAddr:      pick(*cloudAddr, "IMTREE_CLOUD_ADDR", fc.CloudAddr, ""),
+		CAPath:         pick(*caPath, "IMTREE_CA", fc.CA, ""),
+		NodeID:         pick(*nodeID, "IMTREE_NODE_ID", fc.NodeID, ""),
+		Username:       pick(*user, "IMTREE_NODE_USER", fc.User, ""),
+		Password:       pick(*pass, "IMTREE_NODE_PASS", fc.Pass, ""),
+		ClientCertPath: pick(*certPath, "IMTREE_NODE_CERT", fc.Cert, ""),
+		ClientKeyPath:  pick(*keyPath, "IMTREE_NODE_KEY", fc.Key, ""),
 		Logger:         slog.Default(),
 	}
-	raw := envOr(*svcMap, "IMTREE_SVC_MAP", "")
+	if len(fc.SvcBinds) > 0 {
+		n.SvcBinds = fc.SvcBinds // 服务绑群:文件优先于 IMTREE_SVC_BINDS(后者在 svcBinds() 里兜底)
+	}
+	raw := pick(*svcMap, "IMTREE_SVC_MAP", fc.SvcMap, "")
 	svcs, err := parseSvcMap(raw)
 	if err != nil {
 		return fmt.Errorf("解析服务映射失败: %w", err)
@@ -67,7 +154,7 @@ func run() error {
 	// 直传短路 opt-in(按服务,§6.2):IMTREE_SVC_LAN_MAP=node:webdav=192.168.1.50:8081,
 	// 逗号分隔;仅列明的服务通告 DirectHint=lan(其余恒 relay)。
 	// 安全边界:直传=LAN 信任取舍,见 docs/SECURITY-REVIEW.md。
-	lanMap, err := parseSvcMap(envOr("", "IMTREE_SVC_LAN_MAP", ""))
+	lanMap, err := parseSvcMap(pick("", "IMTREE_SVC_LAN_MAP", fc.SvcLanMap, ""))
 	if err != nil {
 		return fmt.Errorf("解析 IMTREE_SVC_LAN_MAP 失败: %w", err)
 	}
@@ -87,13 +174,18 @@ func run() error {
 
 	// 共享目录(内置 WebDAV,DESIGN「共享目录=内置功能」):root 设置即
 	// 本地起 WebDAV 并自动注册 node:webdav;安全边界在流平面,本地绑回环。
-	if root := os.Getenv("IMTREE_WEBDAV_ROOT"); root != "" {
-		davAddr := envOr("", "IMTREE_WEBDAV_ADDR", "127.0.0.1:0")
+	davRoot, davAddrFile, davRO, davAllowNonLoop := "", "", false, false
+	if fc.WebDAV != nil {
+		davRoot, davAddrFile = fc.WebDAV.Root, fc.WebDAV.Addr
+		davRO, davAllowNonLoop = fc.WebDAV.ReadOnly, fc.WebDAV.AllowNonLoopback
+	}
+	if root := pick("", "IMTREE_WEBDAV_ROOT", davRoot, ""); root != "" {
+		davAddr := pick("", "IMTREE_WEBDAV_ADDR", davAddrFile, "127.0.0.1:0")
 		dav := sharewebdav.New(root, davAddr)
-		ro := os.Getenv("IMTREE_WEBDAV_READONLY") == "1"
+		ro := os.Getenv("IMTREE_WEBDAV_READONLY") == "1" || davRO
 		dav.SetReadOnly(ro)
 		// 非回环绑定默认拒绝(服务零鉴权=C3-08);须显式 opt-in 才放行。
-		if os.Getenv("IMTREE_WEBDAV_ALLOW_NONLOOPBACK") == "1" {
+		if os.Getenv("IMTREE_WEBDAV_ALLOW_NONLOOPBACK") == "1" || (davAllowNonLoop && os.Getenv("IMTREE_WEBDAV_ALLOW_NONLOOPBACK") != "0") {
 			dav.SetAllowNonLoopback(true)
 			slog.Warn("WebDAV 允许非回环绑定(IMTREE_WEBDAV_ALLOW_NONLOOPBACK=1),安全边界依赖上层",
 				"addr", davAddr)

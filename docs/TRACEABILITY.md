@@ -442,3 +442,8 @@
 | E-3-api(引擎签名) | 未实现 | **有意不做** | 定档为 `Client` + `Run(ctx)` 形态,BACKEND-GAPS 决定 2 已同步 |
 
 **修订后统计**:250 行中 `已覆盖` 增加 5 行(→208),`有意不做` 增加 4 行(→21),`未实现` 减少 9 行(→2:仅剩 (`GET /v1/ca`、静态托管) 与 Windows 真机验证)。
+
+| B-01 | PROTOCOL §2.3 | 心跳 PING/PONG 双向强制:节点与引擎都必须应答,否则 3×interval 被判失联 | internal/noded/core_bridge.go(TypePing→PONG)、pkg/imtreeclient/runtime.go(同) | TestNodeAnswersPingWithPong / TestClientAnswersPingWithPong |
+| B-02 | PROTOCOL §2.3 / PARAMS | 会话拆除的服务清理按**提供方句柄**而非 nodeID 全删;离线位只在无存活提供方时置 down | internal/services/registry.go(UnregisterProvider/HasAlive)、internal/api/stream.go、internal/api/shares.go | TestUnregisterProviderKeepsNewSessionEntries |
+| B-03 | TASKS schema 评审 | services/shares.bind_conv 外键 CASCADE→SET NULL(删会话不删服务行) | db/schema.sql、internal/store/bindconv_migrate.go | TestMigrateBindConvSetNull |
+| B-04 | RUNBOOK 节点部署 | imtree-node 支持 JSON 配置文件(flag > env > 文件) | cmd/imtree-node/main.go | 手工:`-config` 起节点并连上云端 |
