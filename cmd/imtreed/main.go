@@ -489,7 +489,11 @@ func run() error {
 					_ = ts.Close()
 					return
 				}
-				_ = apiSrv.ServeConn(ctrl) // 节点帧会话(注册/STREAM 全走这里)
+				if err := apiSrv.ServeConn(ctrl); err != nil {
+					// 原实现吞掉返回值:节点侧只看到 ERR/EOF,排障时无从判断
+					// 是半帧、心跳失联还是对端关闭。
+					logger.Warn("节点隧道会话结束", "nodeConn", c.RemoteAddr().String(), "err", err)
+				}
 				_ = ts.Close()
 			}(conn)
 		}

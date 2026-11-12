@@ -103,6 +103,52 @@ func (r *Registry) Register(nodeID, owner string, svcs []frame.SvcEntry, prov Pr
 	return nil
 }
 
+// UnregisterProvider 只摘除「由 ref 这个提供方登记」的条目(会话级清理)。
+// 与 Unregister 的区别:节点重连时新会话可能已经用同一 nodeID 重新登记,
+// 旧会话迟到的清理不能连带删掉新条目(否则 node_online 变 false、STREAM_OPEN
+// 直接 ERR_SVC_NOT_FOUND,表现为「隧道已恢复但映射一直不可用,重启引擎才好」)。
+func (r *Registry) UnregisterProvider(nodeID string, ref any) {
+	if nodeID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	list := r.byNode[nodeID]
+	if len(list) == 0 {
+		return
+	}
+	kept := list[:0]
+	for _, e := range list {
+		if e.Provider.Ref == ref {
+			if r.byKey[e.ID] == e {
+				delete(r.byKey, e.ID)
+			}
+			if e.Name != "" && r.byKey[e.Name] == e {
+				delete(r.byKey, e.Name)
+			}
+			continue
+		}
+		kept = append(kept, e)
+	}
+	if len(kept) == 0 {
+		delete(r.byNode, nodeID)
+		return
+	}
+	r.byNode[nodeID] = kept
+}
+
+// HasAlive 报告该节点当前是否有存活提供方(重连换代判定;O(节点服务数))。
+func (r *Registry) HasAlive(nodeID string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, e := range r.byNode[nodeID] {
+		if e.Provider.Alive != nil && e.Provider.Alive() {
+			return true
+		}
+	}
+	return false
+}
+
 // Unregister 摘除某节点全部服务(节点会话拆除路径;幂等)。
 func (r *Registry) Unregister(nodeID string) {
 	r.mu.Lock()

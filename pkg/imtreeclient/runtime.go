@@ -131,6 +131,19 @@ func (u *upstream) readLoop(done chan struct{}) {
 					_ = cn.Close()
 				}
 			}
+		case frame.TypePing:
+			// 服务端心跳(§2.3):必须回 PONG(rid/nonce 回填)。此前落到
+			// default 分支被忽略 —— 云端 3×15s 收不到入站帧即按失联拆会话,
+			// 表现为「引擎约 45s 无流量就 state 掉线重连」,期间在飞请求全失败。
+			var p frame.PingPayload
+			if err := f.DecodeJSON(&p); err != nil {
+				p.Nonce = ""
+			}
+			if err := u.s.send(frame.MustJSONFrame(frame.TypePong, f.RID, frame.PongPayload{Nonce: p.Nonce})); err != nil {
+				return
+			}
+		case frame.TypePong:
+			// 对端对本地心跳的应答:读循环本身已是活动证据,无需额外处理。
 		case frame.TypeAck, frame.TypeErr:
 			// 先按帧头 RID 精确匹配;头 RID 未回填时再用载荷 rid_ref 兜底,
 			// 保证多流并发下各连接只等到自己的 ACK,不互相串。

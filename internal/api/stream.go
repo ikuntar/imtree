@@ -781,7 +781,9 @@ func (srv *Server) cleanupSession(sess *Session) {
 	nodes := srv.streams.takeRegistered(sess)
 	for _, nodeID := range nodes {
 		if srv.services != nil {
-			srv.services.Unregister(nodeID)
+			// 只摘本会话登记的条目:节点重连后新会话可能已用同一 nodeID 重新登记,
+			// 迟到的旧会话清理不得连带删新条目(见 Registry.UnregisterProvider)。
+			srv.services.UnregisterProvider(nodeID, sess)
 		}
 	}
 	// nodes 表消费:节点会话结束 → 置离线(挂载发现据此显示 online=false)。

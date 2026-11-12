@@ -227,6 +227,19 @@ func (n *NodeCore) frameLoop(ctx context.Context, ctrl net.Conn, rid *ridRef) er
 			n.handleClose(s, f)
 		case frame.TypeData:
 			n.handleData(s, f)
+		case frame.TypePing:
+			// 服务端心跳(§2.3):必须回 PONG(rid/nonce 回填)。此前这里落到
+			// default 分支被静默忽略 —— 云端连续 3 个周期(45s)收不到入站帧
+			// 就按失联拆会话,表现正是「隧道约 45s 被 ERR_BAD_FRAME 断开」。
+			var p frame.PingPayload
+			if err := f.DecodeJSON(&p); err != nil {
+				n.logger().Warn("noded: PING 载荷非法,仍回空 nonce", "err", err)
+			}
+			if err := s.sendFrame(frame.MustJSONFrame(frame.TypePong, f.RID, frame.PongPayload{Nonce: p.Nonce})); err != nil {
+				return fmt.Errorf("noded: 回 PONG: %w", err)
+			}
+		case frame.TypePong:
+			// 对端对节点心跳的应答:入站活动本身已由读循环记入,无需处理。
 		case frame.TypeErr:
 			// 云端错误通告:记日志,不断连(§7:是否重连由码表 retryable 决定,
 			// v1 节点侧先全部容忍;致命错最终体现为云端关流 → 帧循环 EOF)

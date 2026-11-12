@@ -80,6 +80,12 @@ func (srv *Server) markNodesOffline(nodeIDs []string) {
 		return
 	}
 	for _, id := range nodeIDs {
+		// 节点可能已被新会话重新登记(重连换代):此时活表有存活提供方,
+		// 不能把 nodes.tunnel_status 打成 down,否则 /v1/services 与真实
+		// 隧道状态长期不一致。
+		if srv.services != nil && srv.services.HasAlive(id) {
+			continue
+		}
 		if err := st.SetNodeOffline(context.Background(), id); err != nil {
 			log.Printf("api: 节点置离线失败(%s): %v", id, err)
 		}

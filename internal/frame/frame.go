@@ -150,7 +150,7 @@ func ReadFrame(r io.Reader) (*Frame, error) {
 		if errors.Is(err, io.EOF) {
 			return nil, io.EOF // 帧边界处正常 EOF
 		}
-		return nil, fmt.Errorf("%w: 长度前缀截断", ErrBadFrame)
+		return nil, fmt.Errorf("%w: 长度前缀截断(%v)", ErrBadFrame, err)
 	}
 	total := binary.BigEndian.Uint32(lenBuf[:])
 	if total < uint32(HeaderSize) {
