@@ -91,7 +91,7 @@ func TestAdapterConvStateAndMembership(t *testing.T) {
 	if ok, err := a.IsMember("c-rt", "u-b"); err != nil || !ok {
 		t.Fatalf("u-b 应是成员,实际 ok=%v err=%v", ok, err)
 	}
-	if _, _, _, err := db.DissolveConv(context.Background(), "c-rt", "u-a", 200); err != nil {
+	if _, _, _, _, err := db.DissolveConv(context.Background(), "c-rt", "u-a", 200); err != nil {
 		t.Fatalf("解散: %v", err)
 	}
 	if _, dissolved, found, _ := a.ConvState("c-rt"); !dissolved || !found {

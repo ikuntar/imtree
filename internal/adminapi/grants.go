@@ -31,6 +31,11 @@ const grantMaxExpSeconds = 7200
 // 产品语义「直到我撤销」;显式给正数按正数,0/负数回落到本默认值,不设上限。
 const grantConvDefaultExpSeconds = 3650 * 24 * 60 * 60
 
+// shareOwnerLookup 共享目录属主判定面(生产=*store.DB;未装配则拒绝目录类授权)。
+type shareOwnerLookup interface {
+	ShareOwner(ctx context.Context, shareID string) (string, bool, error)
+}
+
 // convMemberStore 会话成员判定面(生产=*store.DB.IsMember;测试桩实现同签名)。
 // 用于签发 conv 型授权时校验「签发者是该会话成员」。
 type convMemberStore interface {
@@ -106,20 +111,53 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 		// DevicePubkey 可选 cnf 设备绑定(§6):客户端临时公钥 base64url 裸 32B
 		// (亦接受 64 位 hex kid 指纹)。省略/空=不绑定,任何设备可用。
 		DevicePubkey string `json:"device_pubkey"`
+		// Kind 可选:token(默认,短时凭证)| acl(长期策略行,exp=0 不自动过期)。
+		// 目录/文件类授权默认 acl(2026-11-15 三层模型)。
+		Kind string `json:"kind"`
 	}
 	if e := decode(r, &req); e != nil {
 		writeErr(w, e)
 		return
 	}
-	if !strings.HasPrefix(req.Resource, "svc:") || req.Principal == "" {
-		writeErr(w, newErr(CodeBadRequest, "resource 须为 svc:<id> 且 principal 非空"))
+	if req.Principal == "" {
+		writeErr(w, newErr(CodeBadRequest, "principal 非空"))
 		return
 	}
-	if req.Perm == "" {
-		req.Perm = "svc:connect" // 拍板:服务共享当前只开 connect
+	// 资源类型(2026-11-15):svc:<id> 服务;share:<id> 共享目录。file: 暂不开放
+	// (云盘授权走文件自身的 ACL 面,不在本轮范围)。
+	isShare := strings.HasPrefix(req.Resource, "share:")
+	switch {
+	case strings.HasPrefix(req.Resource, "svc:"):
+		if req.Perm == "" {
+			req.Perm = "svc:connect"
+		}
+		if req.Perm != "svc:connect" {
+			writeErr(w, newErr(CodeBadRequest, "服务授权 perm 仅支持 svc:connect"))
+			return
+		}
+	case isShare:
+		if req.Perm == "" {
+			req.Perm = "dav:mount"
+		}
+		if req.Perm != "dav:mount" && req.Perm != "file:read" {
+			writeErr(w, newErr(CodeBadRequest, "目录授权 perm 仅支持 dav:mount / file:read"))
+			return
+		}
+	default:
+		writeErr(w, newErr(CodeBadRequest, "resource 须为 svc:<id> 或 share:<id>"))
+		return
 	}
-	if req.Perm != "svc:connect" {
-		writeErr(w, newErr(CodeBadRequest, "perm 仅支持 svc:connect"))
+	// kind:目录类默认 acl(长期策略行),服务类保持 token(短时凭证)。
+	kind := strings.TrimSpace(req.Kind)
+	if kind == "" {
+		if isShare {
+			kind = "acl"
+		} else {
+			kind = "token"
+		}
+	}
+	if kind != "token" && kind != "acl" {
+		writeErr(w, newErr(CodeBadRequest, "kind 仅支持 token / acl"))
 		return
 	}
 	// principal 形态与时效:conv: 型=服务分享到会话(不套 2h 上限),user/agent 型
@@ -134,14 +172,34 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 		if req.ExpSeconds <= 0 {
 			req.ExpSeconds = grantConvDefaultExpSeconds // 「直到我撤销」默认 3650 天
 		}
+	} else if kind == "acl" {
+		req.ExpSeconds = 0 // 策略行不自动过期(exp=0;读路径按 kind='acl' 判)
 	} else if req.ExpSeconds <= 0 || req.ExpSeconds > grantMaxExpSeconds {
 		req.ExpSeconds = grantMaxExpSeconds // 越界夹取(≤2h)
 	}
-	// 资源属主校验:只有服务属主能授权他人。
-	owner, ok := h.ownerOf(req.Resource)
-	if !ok || !sameIdentity(owner, uid) {
-		writeErr(w, newErr(CodeBadRequest, "仅资源属主可签发授权"))
-		return
+	// 资源属主校验:只有资源属主能授权他人。
+	if isShare {
+		lookup, ok := h.sharesStore().(shareOwnerLookup)
+		if !ok {
+			writeErr(w, newErr(ErrInternal, "共享目录属主判定面未装配"))
+			return
+		}
+		// 注意:shares.id 本身带 "share:" 前缀(ShareID 语义),这里用完整 resource 查。
+		owner, found, err := lookup.ShareOwner(r.Context(), req.Resource)
+		if err != nil {
+			writeErr(w, newErr(ErrInternal, "查共享属主: %v", err))
+			return
+		}
+		if !found || !sameIdentity(owner, uid) {
+			writeErr(w, newErr(CodeBadRequest, "仅资源属主可签发授权"))
+			return
+		}
+	} else {
+		owner, ok := h.ownerOf(req.Resource)
+		if !ok || !sameIdentity(owner, uid) {
+			writeErr(w, newErr(CodeBadRequest, "仅资源属主可签发授权"))
+			return
+		}
 	}
 	// conv 型额外校验:签发者必须是该会话成员(不能把服务分享进自己不在的群;
 	// 成员资格实时查库,授权行写入后成员变动不影响该行本身)。
@@ -177,12 +235,15 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 		return
 	}
 	exp := h.now().Unix() + req.ExpSeconds
-	if err := gs.InsertGrantBound(r.Context(), id, principal, req.Resource, req.Perm, id, uid, cnf, exp); err != nil {
+	if kind == "acl" {
+		exp = 0
+	}
+	if err := gs.InsertGrantKind(r.Context(), id, principal, req.Resource, req.Perm, id, uid, cnf, kind, exp); err != nil {
 		writeErr(w, newErr(ErrInternal, "写授权: %v", err))
 		return
 	}
 	h.auditOp(uid, audit.ActionAdminOp, "grant:"+req.Resource+":"+principal, true)
-	resp := map[string]any{"id": id, "exp": exp, "principal": principal}
+	resp := map[string]any{"id": id, "exp": exp, "principal": principal, "kind": kind}
 	if cnf != "" {
 		resp["cnf_pubkey"] = cnf // 回显绑定值(观测:确认按设备绑定生效)
 	}

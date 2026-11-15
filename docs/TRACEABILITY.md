@@ -447,3 +447,9 @@
 | B-02 | PROTOCOL §2.3 / PARAMS | 会话拆除的服务清理按**提供方句柄**而非 nodeID 全删;离线位只在无存活提供方时置 down | internal/services/registry.go(UnregisterProvider/HasAlive)、internal/api/stream.go、internal/api/shares.go | TestUnregisterProviderKeepsNewSessionEntries |
 | B-03 | TASKS schema 评审 | services/shares.bind_conv 外键 CASCADE→SET NULL(删会话不删服务行) | db/schema.sql、internal/store/bindconv_migrate.go | TestMigrateBindConvSetNull |
 | B-04 | RUNBOOK 节点部署 | imtree-node 支持 JSON 配置文件(flag > env > 文件) | cmd/imtree-node/main.go | 手工:`-config` 起节点并连上云端 |
+
+| R-01 | 三层模型 P0-1 | 目录可见性认 grants(user:/conv:),回填 visible_reason/via;public 仅限从未挂载 | internal/store/shares.go | TestSharesVisibleViaGrant / TestSharesVisibleViaConvGrantAndLeave / e2e resource_lifecycle |
+| R-02 | 三层模型 P0-2 | 解散同事务撤销 conv: 授权(留原因)+ 解绑目录 + 审计汇总 | internal/store/conv_gov.go、internal/adminapi/conv_gov_api.go | TestDissolveRevokesConvGrantsAndUnbinds |
+| R-03 | 三层模型 P1-3 | GET /v1/convs/{id}/resources(bind ∪ conv: 授权) | internal/store/conv_resources.go、internal/adminapi/shares_bind.go | e2e resource_lifecycle |
+| R-04 | 三层模型 P1-4 | POST/DELETE /v1/shares/{id}/bind(属主/admin、成员、未解散、幂等、审计) | internal/store/conv_resources.go、internal/adminapi/shares_bind.go | e2e resource_lifecycle |
+| R-05 | 三层模型 §5 | grants.kind(token|acl)+ revoked_reason;acl 行 exp=0 不过期 | internal/store/grants.go、internal/store/grants_migrate.go | TestCheckGrantACLNeverExpires |

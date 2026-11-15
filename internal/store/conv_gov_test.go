@@ -63,7 +63,7 @@ func TestDissolveConvOwnerOnlyAndRemovesMembership(t *testing.T) {
 	ctx := context.Background()
 
 	// 非群主:notOwner=true,不改任何数据
-	found, already, notOwner, err := db.DissolveConv(ctx, "g-gov", "u-member", 3000)
+	found, already, notOwner, _, err := db.DissolveConv(ctx, "g-gov", "u-member", 3000)
 	if err != nil || !found || already || !notOwner {
 		t.Fatalf("非群主应 found&&notOwner,实际 %v/%v/%v err=%v", found, already, notOwner, err)
 	}
@@ -75,7 +75,7 @@ func TestDissolveConvOwnerOnlyAndRemovesMembership(t *testing.T) {
 	}
 
 	// 群主:解散成功 + 成员全清 + 列表消失
-	found, already, notOwner, err = db.DissolveConv(ctx, "g-gov", "u-owner", 4000)
+	found, already, notOwner, _, err = db.DissolveConv(ctx, "g-gov", "u-owner", 4000)
 	if err != nil || !found || already || notOwner {
 		t.Fatalf("群主解散应成功,实际 %v/%v/%v err=%v", found, already, notOwner, err)
 	}
@@ -96,11 +96,11 @@ func TestDissolveConvOwnerOnlyAndRemovesMembership(t *testing.T) {
 	}
 
 	// 幂等:再解散 → already=true
-	if _, already, _, err := db.DissolveConv(ctx, "g-gov", "u-owner", 5000); err != nil || !already {
+	if _, already, _, _, err := db.DissolveConv(ctx, "g-gov", "u-owner", 5000); err != nil || !already {
 		t.Fatalf("重复解散应 already=true,实际 %v err=%v", already, err)
 	}
 	// 不存在 → found=false
-	if found, _, _, err := db.DissolveConv(ctx, "nope", "u-owner", 1); err != nil || found {
+	if found, _, _, _, err := db.DissolveConv(ctx, "nope", "u-owner", 1); err != nil || found {
 		t.Fatalf("不存在会话应 found=false,实际 %v err=%v", found, err)
 	}
 }
@@ -112,7 +112,7 @@ func TestDissolveKeepsMessagesForAudit(t *testing.T) {
 	if _, _, err := db.InsertMessage(ctx, "g-gov", "u-owner", "cm-gov", "text", "留档", "", "", 1500); err != nil {
 		t.Fatalf("插消息: %v", err)
 	}
-	if _, _, _, err := db.DissolveConv(ctx, "g-gov", "u-owner", 2000); err != nil {
+	if _, _, _, _, err := db.DissolveConv(ctx, "g-gov", "u-owner", 2000); err != nil {
 		t.Fatalf("解散: %v", err)
 	}
 	var n int

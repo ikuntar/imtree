@@ -139,3 +139,13 @@
 - [x] 余项:L-3 REST 语义统一(grant DELETE 404/405 独立码 ERR_METHOD_NOT_ALLOWED/穿越路径 404)+docs/MODULES.md+docs/RUNBOOK.md——2026-10-19;[ ] 审计「未验证」清单(水位 507 真机/故障注入类)留上线前
 
 - [ ] 静态托管 `web_root`(可选,**待前端 S1 结论**):若 S1 选"同源"则做 —— 单端口同发静态+`/v1`,GET/HEAD、禁目录列表、防路径穿越/符号链接逃逸、Cache-Control、SPA fallback;若选"独立部署"则不做(现有 CORS 已满足)。约 0.3 agent-日。
+
+## 三层资源/授权模型(2026-11-15 交接)
+- [x] P0-2 解散显式撤销 conv: 授权(`revoked_reason='conv_dissolved'`)+ 解绑目录,同事务;审计 `grant_revoke_bulk`(detail 含条数);响应带 `revoked_grants`
+- [x] P0-1 `GET /v1/shares` 认 grants(user:/agent:/conv:,acl 不过期),回填 `visible_reason`/`via`;新增 `shares.public` 防「解绑变公开」
+- [x] grants 增列 `kind`(token|acl)+`revoked_reason`;签发支持 `share:<id>` 资源与 `kind:acl`(exp=0)
+- [x] P1-3 `GET /v1/convs/{id}/resources`(bind ∪ conv: 授权)
+- [x] P1-4 `POST/DELETE /v1/shares/{id}/bind`(属主或 admin、须是成员、未解散、幂等、审计)
+- [ ] P2-5 conv_pins(纯 UI 引用表 + 三端点)—— 本轮未做,等前端确认字段
+- [ ] P2-6 `/v1/services` 的 `source`/`via` 结构化(破坏性,暂缓)
+- [x] e2e `scripts/e2e/resource_lifecycle.py` 15 项

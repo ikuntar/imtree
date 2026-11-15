@@ -22,9 +22,14 @@ import (
 
 // Action 词表(schema 注释约定,应用层枚举;轮转/删除动作本身入审计)。
 const (
-	ActionLoginFail    = "login_fail"
-	ActionGrantIssue   = "grant_issue"
-	ActionGrantRevoke  = "grant_revoke"
+	ActionLoginFail   = "login_fail"
+	ActionGrantIssue  = "grant_issue"
+	ActionGrantRevoke = "grant_revoke"
+	// ActionGrantRevokeBulk:因会话解散等系统动作批量撤销(一条汇总,detail 带条数)。
+	ActionGrantRevokeBulk = "grant_revoke_bulk"
+	// ActionShareBind/Unbind:共享目录挂到会话/解除挂载(2026-11-15 P1-4)。
+	ActionShareBind    = "share_bind"
+	ActionShareUnbind  = "share_unbind"
 	ActionInviteRedeem = "invite_redeem"
 	ActionInviteDenied = "invite_denied" // 邀请码核销失败(错码/过期/重放;审计来源 IP)
 	ActionAdminOp      = "admin_op"

@@ -40,7 +40,7 @@ type ConvStore interface {
 	// IsMember 成员判定(changes 端点的授权闸)。
 	IsMember(ctx context.Context, convID, userID string) (bool, error)
 	// DissolveConv 群主解散群(打墓碑 + 清成员;幂等语义见 store)。
-	DissolveConv(ctx context.Context, convID, by string, now int64) (found, already, notOwner bool, err error)
+	DissolveConv(ctx context.Context, convID, by string, now int64) (found, already, notOwner bool, revoked int, err error)
 }
 
 // LogoutService 单设备登出面(生产=*auth.Service.Logout)。

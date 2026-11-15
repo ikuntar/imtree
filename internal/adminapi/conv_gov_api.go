@@ -75,7 +75,7 @@ func (h *Handler) dissolveConv(w http.ResponseWriter, r *http.Request, uid, conv
 		writeErr(w, newErr(CodeBadRequest, "p2p 会话不支持解散(退群即可)"))
 		return
 	}
-	found, already, notOwner, err := cs.DissolveConv(r.Context(), convID, uid, h.now().Unix())
+	found, already, notOwner, revoked, err := cs.DissolveConv(r.Context(), convID, uid, h.now().Unix())
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "解散会话: %v", err))
 		return
@@ -90,8 +90,15 @@ func (h *Handler) dissolveConv(w http.ResponseWriter, r *http.Request, uid, conv
 	}
 	if !already {
 		h.auditOp(uid, audit.ActionConvDissolve, "conv:"+convID, true)
+		// 批量撤销单独留痕(一条汇总 + 条数):解散一个大群可能撤销几十条,
+		// 不逐条写审计(文档 §8 审计爆炸)。
+		if revoked > 0 {
+			h.auditOpDetail(uid, audit.ActionGrantRevokeBulk, "conv:"+convID,
+				map[string]any{"revoked": revoked, "reason": "conv_dissolved"}, true)
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"conv_id": convID, "dissolved": true, "already": already})
+	writeJSON(w, http.StatusOK, map[string]any{"conv_id": convID, "dissolved": true,
+		"already": already, "revoked_grants": revoked})
 }
 
 // convType 取会话类型(用于 p2p 判定;不存在/出错时返回空串,由后续逻辑兜底)。

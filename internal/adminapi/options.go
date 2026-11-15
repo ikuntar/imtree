@@ -4,6 +4,7 @@ package adminapi
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 
 	"imtree/internal/audit"
@@ -60,6 +61,8 @@ type GrantsStore interface {
 	InsertGrant(ctx context.Context, id, principal, resource, perm, jti, issuedBy string, exp int64) error
 	// InsertGrantBound 同 InsertGrant,额外写可选 cnf 设备绑定(空=任何设备可用)。
 	InsertGrantBound(ctx context.Context, id, principal, resource, perm, jti, issuedBy, cnfPubkey string, exp int64) error
+	// InsertGrantKind 指定 kind('token'|'acl');acl 行 exp=0 不自动过期。
+	InsertGrantKind(ctx context.Context, id, principal, resource, perm, jti, issuedBy, cnfPubkey, kind string, exp int64) error
 	RevokeGrant(ctx context.Context, id, issuedBy string) (revoked, found bool, err error)
 	ListGrantsByPrincipal(ctx context.Context, principal string) ([]store.GrantRow, error)
 	ListGrantsByResource(ctx context.Context, resource string) ([]store.GrantRow, error)
@@ -89,10 +92,25 @@ func WithShares(s SharesStore) Option {
 // actor 归一为 Q9 schema:user:<uid> / ip:<addr> / system(见 audit.NormalizeActor);
 // 调用点传裸 uid 或已带前缀的 principal 都可,输出不会出现混合格式。
 func (h *Handler) auditOp(actor, action, target string, security bool) {
+	h.auditOpDetail(actor, action, target, nil, security)
+}
+
+// auditOpDetail 带精简 detail 的审计(detail 序列化为 JSON;禁 DATA 内容)。
+// detail=nil 时等价于 auditOp。
+func (h *Handler) auditOpDetail(actor, action, target string, detail map[string]any, security bool) {
 	if h.auditor == nil {
 		return
 	}
-	_ = h.auditor.Log(audit.NormalizeActor(actor), action, target, security)
+	if detail == nil {
+		_ = h.auditor.Log(audit.NormalizeActor(actor), action, target, security)
+		return
+	}
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		_ = h.auditor.Log(audit.NormalizeActor(actor), action, target, security)
+		return
+	}
+	_ = h.auditor.LogDetail(audit.NormalizeActor(actor), action, target, string(raw), security)
 }
 
 // peerHost 取 HTTP 请求远端地址的 IP 部分(未认证端点审计 actor=ip:<addr>)。

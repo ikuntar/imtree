@@ -62,6 +62,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// ② 用户自助面:自己的 L2 token 即可,不要求 admin 角色。
 	if rest == "devices" || strings.HasPrefix(rest, "devices/") || rest == "password" ||
 		rest == "grants" || strings.HasPrefix(rest, "grants/") || rest == "shares" ||
+		strings.HasPrefix(rest, "shares/") ||
 		rest == "convs" || strings.HasPrefix(rest, "convs/") ||
 		rest == "me" || rest == "users" || rest == "logout" || rest == "auth/l1" ||
 		rest == "services" {
@@ -88,17 +89,31 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.handleGrants(w, r, uid, strings.TrimPrefix(rest, "grants"))
 		case rest == "shares":
 			h.listShares(w, r, uid)
+		case strings.HasPrefix(rest, "shares/"):
+			// POST/DELETE /v1/shares/{id}/bind
+			path := strings.TrimPrefix(rest, "shares/")
+			id, action, ok := strings.Cut(path, "/")
+			if !ok || !validResourceID(id) || action != "bind" {
+				writeJSON(w, http.StatusNotFound,
+					errEnvelope{Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})
+				return
+			}
+			h.handleShareBind(w, r, uid, id)
 		case strings.HasPrefix(rest, "convs/"):
 			// POST /v1/convs/{id}/name(G-4:群名)
 			path := strings.TrimPrefix(rest, "convs/")
 			id, action, ok := strings.Cut(path, "/")
-			if !ok || !validID(id) || (action != "name" && action != "changes" && action != "dissolve") {
+			if !ok || !validID(id) || (action != "name" && action != "changes" && action != "dissolve" && action != "resources") {
 				writeJSON(w, http.StatusNotFound,
 					errEnvelope{Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})
 				return
 			}
 			if action == "changes" {
 				h.convChanges(w, r, uid, id) // 第三批 #2:原地变更(编辑/撤回)同步
+				return
+			}
+			if action == "resources" {
+				h.convResources(w, r, uid, id) // 会话资源聚合(P1-3)
 				return
 			}
 			if action == "dissolve" {

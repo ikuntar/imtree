@@ -309,6 +309,7 @@ CREATE TABLE shares (
   path       TEXT,                                           -- 节点上宿主路径(云盘共享=NULL)
   mode       TEXT NOT NULL CHECK (mode IN ('dir','cloud')),
   bind_conv  TEXT REFERENCES conversations(id) ON DELETE SET NULL,  -- NULL=未挂载;ACL=此会话(删除会话只清绑定)
+  public     INTEGER NOT NULL DEFAULT 1 CHECK (public IN (0,1)),    -- 1=未挂载时对全体可见(旧语义);一旦显式绑定/解绑/解散→0(只认授权)
   owner_id   TEXT REFERENCES users(id),                      -- 共享创建者(审计/回收)
   created_at INTEGER NOT NULL,
   CHECK ((node_id IS NULL) <> (file_id IS NULL)),            -- 恰居其一:node_id 与 file_id
@@ -381,8 +382,11 @@ CREATE TABLE grants (
   jti        TEXT NOT NULL,                     -- 凭证唯一 id(撤销黑名单键)
   issued_by  TEXT REFERENCES users(id),         -- 签发者(网页控制面发口令)
   cnf_pubkey TEXT,                              -- 首用绑定的客户端临时公钥(§6/DPoP 式)
+  kind       TEXT NOT NULL DEFAULT 'token'
+             CHECK (kind IN ('token','acl')),  -- token=短时凭证;jti 唯一;acl=长期策略行(exp=0 不过期)
   revoked    INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1)),  -- jti 黑名单落列(短时效自愈)
   revoked_at INTEGER,
+  revoked_reason TEXT,                          -- grant_revoke 原因:'conv_dissolved'/'owner_revoke'/NULL
   issued_at  INTEGER NOT NULL,
   UNIQUE (jti)
 );

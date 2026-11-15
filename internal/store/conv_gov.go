@@ -75,7 +75,13 @@ func (d *DB) SetConvFrozen(ctx context.Context, convID string, frozen bool, by s
 //   - notOwner=true:调用者不是群主(上层回 403)
 //
 // p2p 会话不允许解散(上层先判 type)。
-func (d *DB) DissolveConv(ctx context.Context, convID, by string, now int64) (found, already, notOwner bool, err error) {
+// DissolveConv 解散会话。除墓碑与清成员外,同一事务内还要:
+//   - 显式撤销该会话的 conv: 授权(revoked=1 + reason='conv_dissolved'),
+//     不允许"行还在、没人匹配"的隐式失效成为终态(审计必须看得见);
+//   - 把绑定到该会话的共享目录置 NULL(目录属于属主,不因会话消失而消失)。
+//
+// revoked 返回本次撤销的授权条数(审计 detail 用)。
+func (d *DB) DissolveConv(ctx context.Context, convID, by string, now int64) (found, already, notOwner bool, revoked int, err error) {
 	err = d.InTx(ctx, func(tx *sql.Tx) error {
 		var disAt sql.NullInt64
 		var typ string
@@ -110,10 +116,24 @@ func (d *DB) DissolveConv(ctx context.Context, convID, by string, now int64) (fo
 		if _, e := tx.ExecContext(ctx, `DELETE FROM conversation_members WHERE conv_id=?`, convID); e != nil {
 			return e
 		}
+		// 撤销 conv: 授权(显式、留痕)
+		res, e := tx.ExecContext(ctx, `UPDATE grants
+			SET revoked=1, revoked_at=?, revoked_reason='conv_dissolved'
+			WHERE principal=? AND revoked=0`, now, "conv:"+convID)
+		if e != nil {
+			return e
+		}
+		if n, e2 := res.RowsAffected(); e2 == nil {
+			revoked = int(n)
+		}
+		// 解绑目录(只清绑定,不删行)
+		if _, e := tx.ExecContext(ctx, `UPDATE shares SET bind_conv=NULL, public=0 WHERE bind_conv=?`, convID); e != nil {
+			return e
+		}
 		return nil
 	})
 	if err != nil {
-		return false, false, false, fmt.Errorf("store: 解散会话: %w", err)
+		return false, false, false, 0, fmt.Errorf("store: 解散会话: %w", err)
 	}
-	return found, already, notOwner, nil
+	return found, already, notOwner, revoked, nil
 }

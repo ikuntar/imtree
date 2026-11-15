@@ -77,7 +77,7 @@ func (d *DB) ListActiveServices(ctx context.Context, userID string) ([]ServiceAC
 const userServiceGrantSelect = `SELECT g.id, g.principal, g.resource, g.perm, g.exp,
 		g.jti, g.revoked, COALESCE(g.cnf_pubkey,'')
 	FROM grants g
-	WHERE g.perm='svc:connect' AND g.revoked=0 AND g.exp>?
+	WHERE g.perm='svc:connect' AND g.revoked=0 AND (g.kind='acl' OR g.exp>?)
 	  AND (g.principal IN (?,?) OR (g.principal LIKE 'conv:%' AND EXISTS (
 			SELECT 1 FROM conversation_members m
 			 WHERE m.user_id=? AND g.principal='conv:'||m.conv_id)))
@@ -121,7 +121,7 @@ func (d *DB) ListShareACLForUser(ctx context.Context, userID string, now int64) 
 		    OR EXISTS (SELECT 1 FROM conversation_members m
 				WHERE m.conv_id=s.bind_conv AND m.user_id=?)
 		    OR EXISTS (SELECT 1 FROM grants g
-				WHERE g.perm IN ('file:read','dav:mount') AND g.revoked=0 AND g.exp>?
+				WHERE g.perm IN ('file:read','dav:mount') AND g.revoked=0 AND (g.kind='acl' OR g.exp>?)
 				  AND (g.resource='share:'||s.id OR g.resource=s.id)
 				  AND (g.principal IN (?,?) OR (g.principal LIKE 'conv:%' AND EXISTS (
 						SELECT 1 FROM conversation_members m2

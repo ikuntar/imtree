@@ -35,6 +35,10 @@ type GrantRow struct {
 	Revoked   bool   `json:"revoked"`
 	// CnfPubkey 设备绑定公钥(空=未绑定任何设备,任何设备可用)。
 	CnfPubkey string `json:"cnf_pubkey,omitempty"`
+	// Kind token(短时凭证)| acl(长期策略行,exp=0 不自动过期)。
+	Kind string `json:"kind"`
+	// RevokedReason 撤销原因(conv_dissolved / owner_revoke / 空)。
+	RevokedReason string `json:"revoked_reason,omitempty"`
 }
 
 // grantPerms grants.perm 白名单(与 DDL CHECK 一致)。
@@ -120,6 +124,15 @@ func (d *DB) InsertGrant(ctx context.Context, id, principal, resource, perm, jti
 // InsertGrantBound 写授权并可选绑定设备公钥(cnfPubkey 空=不绑定,任何设备可用)。
 // 非空时先归一/校验(见 NormalizeCnfPubkey),不可比对的值不入库。
 func (d *DB) InsertGrantBound(ctx context.Context, id, principal, resource, perm, jti, issuedBy, cnfPubkey string, exp int64) error {
+	return d.InsertGrantKind(ctx, id, principal, resource, perm, jti, issuedBy, cnfPubkey, "token", exp)
+}
+
+// InsertGrantKind 同 InsertGrantBound,额外指定 kind('token'|'acl')。
+// acl = 长期策略行(目录挂载/服务分享),exp 允许 0(不自动过期),并不参与 JWT 验签。
+func (d *DB) InsertGrantKind(ctx context.Context, id, principal, resource, perm, jti, issuedBy, cnfPubkey, kind string, exp int64) error {
+	if kind != "acl" {
+		kind = "token"
+	}
 	if !grantPerms[perm] {
 		return errors.New("store: grant perm 不在白名单: " + perm)
 	}
@@ -140,9 +153,9 @@ func (d *DB) InsertGrantBound(ctx context.Context, id, principal, resource, perm
 			bound = cnf
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO grants
-			(id,principal,resource,perm,exp,jti,issued_by,issued_at,revoked,cnf_pubkey)
-			VALUES (?,?,?,?,?,?,?,strftime('%s','now'),0,?)`,
-			id, principal, resource, perm, exp, jti, issuedBy, bound)
+			(id,principal,resource,perm,exp,jti,issued_by,issued_at,revoked,cnf_pubkey,kind)
+			VALUES (?,?,?,?,?,?,?,strftime('%s','now'),0,?,?)`,
+			id, principal, resource, perm, exp, jti, issuedBy, bound, kind)
 		return err
 	})
 }
@@ -163,7 +176,7 @@ func (d *DB) RevokeGrant(ctx context.Context, id, issuedBy string) (revoked, fou
 		}
 		found = true
 		res, e := tx.ExecContext(ctx,
-			`UPDATE grants SET revoked=1, revoked_at=strftime('%s','now')
+			`UPDATE grants SET revoked=1, revoked_reason=COALESCE(revoked_reason,'owner_revoke'), revoked_at=strftime('%s','now')
 			 WHERE id=? AND issued_by=? AND revoked=0`, id, issuedBy)
 		if e != nil {
 			return e
@@ -179,7 +192,7 @@ func (d *DB) RevokeGrant(ctx context.Context, id, issuedBy string) (revoked, fou
 func (d *DB) ListGrantsByPrincipal(ctx context.Context, principal string) ([]GrantRow, error) {
 	p, norm := principalCandidates(principal)
 	rows, err := d.Query(ctx, `SELECT id,principal,resource,perm,exp,jti,revoked,
-		COALESCE(cnf_pubkey,'')
+		COALESCE(cnf_pubkey,''),COALESCE(kind,'token'),COALESCE(revoked_reason,'')
 		FROM grants WHERE principal IN (?,?) ORDER BY exp DESC`, p, norm)
 	if err != nil {
 		return nil, err
@@ -191,7 +204,7 @@ func (d *DB) ListGrantsByPrincipal(ctx context.Context, principal string) ([]Gra
 // ListGrantsByResource 列某资源上的授权(属主管理面)。
 func (d *DB) ListGrantsByResource(ctx context.Context, resource string) ([]GrantRow, error) {
 	rows, err := d.Query(ctx, `SELECT id,principal,resource,perm,exp,jti,revoked,
-		COALESCE(cnf_pubkey,'')
+		COALESCE(cnf_pubkey,''),COALESCE(kind,'token'),COALESCE(revoked_reason,'')
 		FROM grants WHERE resource=? ORDER BY exp DESC`, resource)
 	if err != nil {
 		return nil, err
@@ -204,7 +217,7 @@ func (d *DB) ListGrantsByResource(ctx context.Context, resource string) ([]Grant
 // 含分享到会话的 conv: 行——签发者据此撤销,成员变动无需改行)。
 func (d *DB) ListGrantsIssuedBy(ctx context.Context, issuedBy string) ([]GrantRow, error) {
 	rows, err := d.Query(ctx, `SELECT id,principal,resource,perm,exp,jti,revoked,
-		COALESCE(cnf_pubkey,'')
+		COALESCE(cnf_pubkey,''),COALESCE(kind,'token'),COALESCE(revoked_reason,'')
 		FROM grants WHERE issued_by=? ORDER BY exp DESC`, issuedBy)
 	if err != nil {
 		return nil, err
@@ -219,7 +232,7 @@ func scanGrantRows(rows *sql.Rows) ([]GrantRow, error) {
 		var g GrantRow
 		var rev int
 		if err := rows.Scan(&g.ID, &g.Principal, &g.Resource, &g.Perm, &g.Exp, &g.JTI, &rev,
-			&g.CnfPubkey); err != nil {
+			&g.CnfPubkey, &g.Kind, &g.RevokedReason); err != nil {
 			return nil, err
 		}
 		g.Revoked = rev != 0
@@ -247,7 +260,7 @@ func (d *DB) CheckGrant(ctx context.Context, principal, resource, perm, devicePu
 	// 成员判定的候选 uid:规范候选去 user: 前缀(conversation_members 存裸 uid)。
 	uid := strings.TrimPrefix(norm, "user:")
 	rows, err := d.Query(ctx, `SELECT COALESCE(g.cnf_pubkey,'') FROM grants g
-		WHERE g.resource=? AND g.perm=? AND g.revoked=0 AND g.exp>?
+		WHERE g.resource=? AND g.perm=? AND g.revoked=0 AND (g.kind='acl' OR g.exp>?)
 		  AND (g.principal IN (?,?)
 		       OR (g.principal LIKE 'conv:%' AND EXISTS (
 		            SELECT 1 FROM conversation_members m

@@ -46,6 +46,10 @@ type ShareRow struct {
 	Mode     string `json:"mode"`
 	BindConv string `json:"bind_conv,omitempty"`
 	Online   bool   `json:"online"`
+	// Via 可见来源:""(公共)| "conv:<id>"(绑定会话)| "grant:<id>"(显式授权)。
+	Via string `json:"via"`
+	// VisibleReason 便于前端直接展示「为什么我能看见」:public|bind_conv|grant。
+	VisibleReason string `json:"visible_reason"`
 }
 
 // ShareSpec 一次节点注册里声明的共享目录(name/path/bind_conv;来自 SVC_REG)。
@@ -192,23 +196,87 @@ func scanShareRows(rows *sql.Rows) ([]ShareRow, error) {
 	return out, rows.Err()
 }
 
+// ShareOwner 取共享目录属主(授权签发前的归属校验;不存在返回 false)。
+func (d *DB) ShareOwner(ctx context.Context, shareID string) (string, bool, error) {
+	var owner string
+	err := d.QueryRow(ctx, `SELECT COALESCE(owner_id,'') FROM shares WHERE id=?`, shareID).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("store: 查共享属主: %w", err)
+	}
+	return owner, true, nil
+}
+
 // ListSharesForUser 可挂载共享列表(挂载发现端点数据面):
 //   - 只列 mode='dir' 的共享目录(云盘共享 mode='cloud' 不在本面);
 //   - bind_conv 为空 = 未挂载(对全体可见);非空 = 仅该会话成员可见(ACL=会话)。
 //
 // userID 为裸 user_id(adminapi requireUser 已剥 "user:" 前缀)。
+//
+// 2026-11-15 三层模型:可见性不再只由 bind_conv 决定,显式授权行同样生效
+// (一个目录可以同时给个人与多个会话,撤销其中一条不影响其余)。三类来源互斥,
+// 依次为 公共(bind_conv 空) > 绑定会话 > 授权行;响应带 via/visible_reason,
+// 任一行都能回答「为什么我能看见」。
 func (d *DB) ListSharesForUser(ctx context.Context, userID string) ([]ShareRow, error) {
-	rows, err := d.Query(ctx, shareSelect+`
+	const grantMatch = `EXISTS (SELECT 1 FROM grants g
+		 WHERE g.revoked=0 AND (g.kind='acl' OR g.exp>?)
+		   AND g.resource IN ('share:'||s.id, s.id)
+		   AND g.perm IN ('dav:mount','file:read')
+		   AND (g.principal IN ('user:'||?, ?)
+		        OR (g.principal LIKE 'conv:%' AND EXISTS (
+		              SELECT 1 FROM conversation_members m2
+		              WHERE m2.conv_id=substr(g.principal,6) AND m2.user_id=?))))`
+	now := time.Now().Unix()
+	q := `SELECT s.id, COALESCE(s.node_id,''), COALESCE(n.name,''), s.name,
+			COALESCE(s.path,''), s.mode, COALESCE(s.bind_conv,''),
+			CASE WHEN COALESCE(n.tunnel_status,'')=? THEN 1 ELSE 0 END,
+			CASE WHEN COALESCE(s.bind_conv,'')='' AND s.public=1 THEN 'public'
+			     WHEN EXISTS (SELECT 1 FROM conversation_members m
+			                  WHERE m.conv_id=s.bind_conv AND m.user_id=?) THEN 'bind_conv'
+			     ELSE 'grant' END,
+			CASE WHEN COALESCE(s.bind_conv,'')='' AND s.public=1 THEN ''
+			     WHEN EXISTS (SELECT 1 FROM conversation_members m
+			                  WHERE m.conv_id=s.bind_conv AND m.user_id=?) THEN 'conv:'||s.bind_conv
+			     ELSE COALESCE((SELECT 'grant:'||g.id FROM grants g
+			        WHERE g.revoked=0 AND (g.kind='acl' OR g.exp>?)
+			          AND g.resource IN ('share:'||s.id, s.id)
+			          AND g.perm IN ('dav:mount','file:read')
+			          AND (g.principal IN ('user:'||?, ?)
+			               OR (g.principal LIKE 'conv:%' AND EXISTS (
+			                     SELECT 1 FROM conversation_members m2
+			                     WHERE m2.conv_id=substr(g.principal,6) AND m2.user_id=?)))
+			        ORDER BY g.issued_at DESC, g.id DESC LIMIT 1), '')
+			END
+		FROM shares s LEFT JOIN nodes n ON n.id = s.node_id
 		WHERE s.mode='dir'
-		  AND (s.bind_conv IS NULL OR s.bind_conv='' OR EXISTS (
-			SELECT 1 FROM conversation_members m
-			 WHERE m.conv_id=s.bind_conv AND m.user_id=?))
-		ORDER BY s.name ASC, s.id ASC`, NodeStatusUp, userID)
+		  AND ((COALESCE(s.bind_conv,'')='' AND s.public=1)
+		       OR EXISTS (SELECT 1 FROM conversation_members m
+		                  WHERE m.conv_id=s.bind_conv AND m.user_id=?)
+		       OR ` + grantMatch + `)
+		ORDER BY s.name ASC, s.id ASC`
+	rows, err := d.Query(ctx, q,
+		NodeStatusUp, userID, userID,
+		now, userID, userID, userID, // via 子查询
+		userID,                      // 成员分支
+		now, userID, userID, userID) // WHERE 授权分支
 	if err != nil {
 		return nil, fmt.Errorf("store: 列可挂载共享: %w", err)
 	}
 	defer rows.Close()
-	return scanShareRows(rows)
+	var out []ShareRow
+	for rows.Next() {
+		var r ShareRow
+		var online int
+		if err := rows.Scan(&r.ID, &r.NodeID, &r.NodeName, &r.Name, &r.Path, &r.Mode,
+			&r.BindConv, &online, &r.VisibleReason, &r.Via); err != nil {
+			return nil, err
+		}
+		r.Online = online != 0
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // ListSharesByNode 列某节点的共享目录(观测/对账用,不做会话过滤)。

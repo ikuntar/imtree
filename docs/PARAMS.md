@@ -97,3 +97,8 @@
 ## 外键动作:services/shares.bind_conv
 - `ON DELETE SET NULL`(2026-11-12 由 CASCADE 收口):删除会话只清 ACL 绑定,不删服务/共享行
   (服务属于节点,不因某个会话消失而消失)。存量库由 `migrateBindConvSetNull` 整表重建迁移。
+
+## 授权 kind(2026-11-15)
+- `kind='token'`:短时凭证(L1/分享口令),`exp` 必填并按 2h/3650 天规则夹取;
+- `kind='acl'`:长期策略行(目录挂载/服务分享到会话),`exp=0` 表示不自动过期;
+  读路径统一 `(kind='acl' OR exp > now)`。撤销仍是显式动作(`revoked=1`),不靠过期隐式失效。

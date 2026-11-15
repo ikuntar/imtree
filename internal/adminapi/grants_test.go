@@ -18,6 +18,7 @@ type stubGrants struct {
 	expiry  map[string]int64
 	revoked map[string]bool
 	cnf     map[string]string // id→cnf 绑定公钥(空=不绑定设备)
+	kind    map[string]string // id→kind(token|acl)
 }
 
 func newStubGrants() *stubGrants {
@@ -33,6 +34,15 @@ func (s *stubGrants) InsertGrantBound(_ context.Context, id, principal, resource
 	s.expiry[id] = exp
 	s.cnf[id] = cnfPubkey
 	return nil
+}
+
+// InsertGrantKind:测试桩只需要记录 kind(acl 行的 exp 由调用方置 0)。
+func (s *stubGrants) InsertGrantKind(_ context.Context, id, principal, resource, perm, _, issuedBy, cnfPubkey, kind string, exp int64) error {
+	if s.kind == nil {
+		s.kind = map[string]string{}
+	}
+	s.kind[id] = kind
+	return s.InsertGrantBound(context.Background(), id, principal, resource, perm, "", issuedBy, cnfPubkey, exp)
 }
 func (s *stubGrants) RevokeGrant(_ context.Context, id, issuedBy string) (bool, bool, error) {
 	r, ok := s.rows[id]
