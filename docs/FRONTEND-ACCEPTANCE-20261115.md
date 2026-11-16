@@ -16,6 +16,7 @@
 | — | `POST /v1/grants` 支持 `share:<id>` 资源与 `kind:acl` | 已交付 |
 | P1-3 | `GET /v1/convs/{id}/resources` 会话资源聚合 | 已交付 |
 | P1-4 | `POST/DELETE /v1/shares/{id}/bind` 目录绑定写路径 | 已交付 |
+| #17 | 属主可见性:解绑后属主仍可见(`visible_reason=owner`) | 已交付(v0.3.11) |
 | P2-5 | `conv_pins` 引用表 | **未做**(等字段确认) |
 | P2-6 | `source`/`via` 结构化(破坏性) | **未做**(暂缓) |
 
@@ -57,7 +58,9 @@ e2e 里真实复现:解散群之后,目录对不在群里的 bob 显示了(`visi
   "visible_reason": "public" | "bind_conv" | "grant" }
 ```
 
-判定顺序:`public`(未挂载)→ `bind_conv`(我是成员)→ `grant`(命中授权行)。
+判定顺序:**`owner`(我是属主)→ `public`(未挂载)→ `bind_conv`(我是成员)→ `grant`(命中授权行)**。
+属主恒可见——这是对前端反馈 #17 的修复:解绑后属主仍能在列表里看到自己的目录
+(`visible_reason=owner`,`via=""`),从而有入口再挂回去。
 授权的 `perm` 必须是 `dav:mount` 或 `file:read`,`resource` 命中 `share:<id>` 或裸 `<id>`。
 
 ### 3.2 `GET /v1/convs/{id}/resources`

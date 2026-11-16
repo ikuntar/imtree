@@ -232,11 +232,13 @@ func (d *DB) ListSharesForUser(ctx context.Context, userID string) ([]ShareRow, 
 	q := `SELECT s.id, COALESCE(s.node_id,''), COALESCE(n.name,''), s.name,
 			COALESCE(s.path,''), s.mode, COALESCE(s.bind_conv,''),
 			CASE WHEN COALESCE(n.tunnel_status,'')=? THEN 1 ELSE 0 END,
-			CASE WHEN COALESCE(s.bind_conv,'')='' AND s.public=1 THEN 'public'
+			CASE WHEN s.owner_id=? THEN 'owner'
+			     WHEN COALESCE(s.bind_conv,'')='' AND s.public=1 THEN 'public'
 			     WHEN EXISTS (SELECT 1 FROM conversation_members m
 			                  WHERE m.conv_id=s.bind_conv AND m.user_id=?) THEN 'bind_conv'
 			     ELSE 'grant' END,
-			CASE WHEN COALESCE(s.bind_conv,'')='' AND s.public=1 THEN ''
+			CASE WHEN s.owner_id=? THEN ''
+			     WHEN COALESCE(s.bind_conv,'')='' AND s.public=1 THEN ''
 			     WHEN EXISTS (SELECT 1 FROM conversation_members m
 			                  WHERE m.conv_id=s.bind_conv AND m.user_id=?) THEN 'conv:'||s.bind_conv
 			     ELSE COALESCE((SELECT 'grant:'||g.id FROM grants g
@@ -251,15 +253,19 @@ func (d *DB) ListSharesForUser(ctx context.Context, userID string) ([]ShareRow, 
 			END
 		FROM shares s LEFT JOIN nodes n ON n.id = s.node_id
 		WHERE s.mode='dir'
-		  AND ((COALESCE(s.bind_conv,'')='' AND s.public=1)
+		  AND (s.owner_id=?
+		       OR (COALESCE(s.bind_conv,'')='' AND s.public=1)
 		       OR EXISTS (SELECT 1 FROM conversation_members m
 		                  WHERE m.conv_id=s.bind_conv AND m.user_id=?)
 		       OR ` + grantMatch + `)
 		ORDER BY s.name ASC, s.id ASC`
 	rows, err := d.Query(ctx, q,
-		NodeStatusUp, userID, userID,
-		now, userID, userID, userID, // via 子查询
-		userID,                      // 成员分支
+		NodeStatusUp,
+		userID, userID, // reason: owner / bind_conv 成员
+		userID, userID, // via: owner / 成员
+		now, userID, userID, userID, // via 授权子查询
+		userID,                      // WHERE: 属主
+		userID,                      // WHERE: 成员
 		now, userID, userID, userID) // WHERE 授权分支
 	if err != nil {
 		return nil, fmt.Errorf("store: 列可挂载共享: %w", err)

@@ -175,3 +175,36 @@ func TestCheckGrantACLNeverExpires(t *testing.T) {
 		t.Fatalf("过期 token 行不应放行,实际 ok=%v err=%v", ok, err)
 	}
 }
+
+// 属主可见性(2026-11-15 前端实测缺口 #17):解绑后属主仍应看到自己的目录,
+// 否则「我的 → 共享目录」里这一行消失,想挂回去没有入口。
+func TestShareOwnerSeesOwnAfterUnbind(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	seedUsers(t, db, "u-owner", "u-other")
+	if _, err := db.ExecRaw(ctx, `INSERT INTO nodes(id,name,type,tunnel_status,pubkey,created_at)
+		VALUES('n1','n1','lan','up','',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecRaw(ctx, `INSERT INTO conversations(id,type,created_at) VALUES('g1','grp',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecRaw(ctx, `INSERT INTO shares(id,node_id,name,path,mode,bind_conv,owner_id,created_at)
+		VALUES('share:n1:docs','n1','docs','/srv/docs','dir','g1','u-owner',1)`); err != nil {
+		t.Fatal(err)
+	}
+	// 解绑:bind_conv 清空且 public=0 → 只有属主分支能看见
+	if _, _, err := db.BindShare(ctx, "share:n1:docs", "", true); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.ListSharesForUser(ctx, "u-owner")
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("属主应看见自己的目录,实际 %d(err=%v)", len(rows), err)
+	}
+	if rows[0].VisibleReason != "owner" || rows[0].Via != "" {
+		t.Fatalf("来源应为 owner/空,实际 %q/%q", rows[0].VisibleReason, rows[0].Via)
+	}
+	if rows, err = db.ListSharesForUser(ctx, "u-other"); err != nil || len(rows) != 0 {
+		t.Fatalf("非属主不应看见,实际 %d(err=%v)", len(rows), err)
+	}
+}

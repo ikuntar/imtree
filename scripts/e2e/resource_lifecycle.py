@@ -38,7 +38,7 @@ def seed_share():
         conn.close()
 
 
-def shares_row(tok):
+def shares_row(tok, who=""):
     st, body = rest(tok, "GET", "/v1/shares")
     row = next((x for x in body.get("shares", []) if x["id"] == SHARE), None) if st == 200 else None
     return st, row
@@ -110,6 +110,13 @@ def main():
         check("解散后绑定已清、仅剩个人授权可见",
               row is not None and row.get("bind_conv", "") == "" and row.get("visible_reason") == "grant",
               f"{row}")
+
+        # ---------- 3b) 属主解绑后仍可见(前端缺口 #17) ----------
+        st, u = rest(alice, "DELETE", f"/v1/shares/{SHARE}/bind")
+        check("属主解绑", st == 200, f"status={st} {u}")
+        st, row = shares_row(alice, who="u-alice")
+        check("解绑后属主仍看见自己的目录(owner)",
+              row is not None and row.get("visible_reason") == "owner", f"{row}")
 
         # ---------- 4) 已解散会话不能再绑定 ----------
         st, e = rest(alice, "POST", f"/v1/shares/{SHARE}/bind", {"conv_id": gid})
