@@ -570,6 +570,10 @@ func copyWithRID(f *frame.Frame, rid uint32) *frame.Frame {
 
 // ---------------------------------------------------------------- handlers
 
+type svcOwnerChecker interface {
+	CheckNodeServicesOwnership(ctx context.Context, nodeID, registeredBy string, serviceIDs []string) error
+}
+
 // handleSvcReg 提供方全量覆盖式注册(§6.1 幂等;冲突→ERR_SVC_CONFLICT)。
 func (srv *Server) handleSvcReg(sess *Session, f *frame.Frame) {
 	if srv.services == nil {
@@ -585,9 +589,31 @@ func (srv *Server) handleSvcReg(sess *Session, f *frame.Frame) {
 		sess.Enqueue(errFromCode(ErrBadFrameCode, err.Error(), f.RID))
 		return
 	}
-	// 服务绑群(v1.1 可选字段 bind_conv):进注册表前摘掉「绑定到不存在会话」的
+	if srv.requireNodeMTLS && sess.NodeCN() == "" {
+		srv.auditEvent(sess.UserID(), audit.ActionAdminOp, "node:"+*p.NodeID, "svc_reg_denied:non_mtls", true)
+		sess.Enqueue(errFromCode(ErrScopeDenied, "SVC_REG 仅允许经 mTLS 节点口(:8445)注册", f.RID))
+		return
+	}
+	if cn := sess.NodeCN(); cn != "" && cn != *p.NodeID {
+		srv.auditEvent(sess.UserID(), audit.ActionAdminOp, "node:"+*p.NodeID, "svc_reg_denied:cn_mismatch:"+cn, true)
+		sess.Enqueue(errFromCode(ErrScopeDenied, "节点证书 CN 与 node_id 不一致", f.RID))
+		return
+	}
+	if oc, ok := srv.store.(svcOwnerChecker); ok {
+		ids := make([]string, 0, len(p.Services))
+		for _, e := range p.Services {
+			if e.ID != "" {
+				ids = append(ids, e.ID)
+			}
+		}
+		if err := oc.CheckNodeServicesOwnership(context.Background(), *p.NodeID, sess.UserID(), ids); err != nil {
+			sess.Enqueue(errFromCode(ErrSvcConflictCode, err.Error(), f.RID))
+			return
+		}
+	}
+	// 服务绑群(v1.1 可选字段 bind_conv):进注册表前摘掉「绑定到不存在/非成员/已解散会话」的
 	// 条目,使 SVC_LIST 的字段来源与 DB 授权口径一致;坏绑定不拒注册(可用性优先)。
-	srv.cleanSvcEntries(*p.NodeID, p.Services)
+	srv.cleanSvcEntries(*p.NodeID, sess.UserID(), p.Services)
 	prov := services.Provider{
 		Ref: sess,
 		// 哑管道:原帧透传进提供方发送队列,不解析不改写

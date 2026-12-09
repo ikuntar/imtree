@@ -79,7 +79,7 @@ def issue_node_cert():
     """红线三:给节点签 mTLS 客户端叶(certgen 工具)。"""
     subprocess.run([os.path.join(BASE, "imtree-certgen"),
                     "-data", os.path.join(BASE, "data"),
-                    "-cn", "e2e-node", "-out", os.path.join(BASE, "nodecred")],
+                    "-cn", "n1", "-out", os.path.join(BASE, "nodecred")],
                    check=True, capture_output=True)
 
 

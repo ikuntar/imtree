@@ -106,6 +106,10 @@ func TestSvcRegPersistsNodeSharesAndAudit(t *testing.T) {
 	srv.SetAudit(lg)
 
 	prov := login(t, srv, 1, "a-prov")
+	st := srv.store.(*stubStore)
+	st.mu.Lock()
+	st.members["c1"] = append(st.members["c1"], "alice")
+	st.mu.Unlock()
 	n := "n1"
 	prov.send(t, frame.MustJSONFrame(frame.TypeSvcReg, 10, frame.SvcRegPayload{
 		NodeID:   &n,
@@ -118,8 +122,6 @@ func TestSvcRegPersistsNodeSharesAndAudit(t *testing.T) {
 	if f := prov.next(t); f.Type != frame.TypeAck {
 		t.Fatalf("SVC_REG 应 ACK,实际 0x%02X", f.Type)
 	}
-
-	st := srv.store.(*stubStore)
 	st.mu.Lock()
 	status := st.nodes["n1"]
 	decls := append([]ShareDecl(nil), st.nodeShares["n1"]...)

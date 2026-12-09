@@ -77,4 +77,6 @@ var (
 	// ErrInviteNotFound 邀请行不存在(管理面撤销 → 404;与「已吊销」幂等语义
 	// 区分)。普通哨兵:调用方 errors.Is 判定即可。
 	ErrInviteNotFound = errors.New("invite: 邀请不存在")
+	// ErrUserConflict 建号用户名唯一键冲突(供控制面映射 409 ERR_CONFLICT)。
+	ErrUserConflict = errors.New("auth: 用户名已存在")
 )

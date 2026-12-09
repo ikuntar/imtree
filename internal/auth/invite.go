@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -47,6 +48,63 @@ func (s *Service) CreateInvite(ctx context.Context, issuer, note string) (code, 
 		return "", "", newErr(ErrCodeInternal, "落邀请: %v", err)
 	}
 	return code, id, nil
+}
+
+// CheckInvitePending 只读前置检查邀请码是否可用(用于注册前拦截无效码,
+// 避免对无效请求跑 argon2id 与泄露用户名重名信息)。
+func (s *Service) CheckInvitePending(ctx context.Context, code string) error {
+	var one int
+	err := s.store.QueryRow(ctx,
+		`SELECT 1 FROM invites WHERE code_hash=? AND status='pending' AND use_count<max_uses AND expires_at>?`,
+		HashCode(code), s.Now().Unix()).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return newErr(ErrCodeNotAuthenticated, "邀请码无效或不可用")
+	}
+	if err != nil {
+		return newErr(ErrCodeInternal, "查邀请: %v", err)
+	}
+	return nil
+}
+
+// RegisterWithInvite 单事务原子建号并核销邀请码(C-1 修复):
+// 若核销失败(竞态被抢用/过期/吊销),整个事务回滚,绝不残留孤儿账号。
+func (s *Service) RegisterWithInvite(ctx context.Context, code, userID, username, passHash, role string, createdAt int64) (string, error) {
+	if userID == "" || username == "" || passHash == "" || role == "" {
+		return "", newErr(ErrCodeBadRequest, "注册参数缺失")
+	}
+	hash := HashCode(code)
+	var id string
+	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
+		if _, e := tx.ExecContext(ctx,
+			`INSERT INTO users (id, name, pass_hash, role, quota_bytes, created_at)
+			 VALUES (?, ?, ?, ?, NULL, ?)`,
+			userID, username, passHash, role, createdAt); e != nil {
+			if strings.Contains(strings.ToLower(e.Error()), "unique constraint") {
+				return ErrUserConflict
+			}
+			return newErr(ErrCodeInternal, "建号落库: %v", e)
+		}
+		now := s.Now().Unix()
+		res, e := tx.ExecContext(ctx, `UPDATE invites
+			SET use_count=use_count+1, status='redeemed', redeemed_by=?, redeemed_at=?
+			WHERE code_hash=? AND status='pending' AND use_count<max_uses AND expires_at>?`,
+			userID, now, hash, now)
+		if e != nil {
+			return newErr(ErrCodeInternal, "核销邀请: %v", e)
+		}
+		n, e := res.RowsAffected()
+		if e != nil {
+			return newErr(ErrCodeInternal, "核销影响行: %v", e)
+		}
+		if n == 0 {
+			return ErrInviteInvalid
+		}
+		return tx.QueryRowContext(ctx, `SELECT id FROM invites WHERE code_hash=?`, hash).Scan(&id)
+	})
+	if err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
 // RedeemInvite 核销(单事务防并发双花,Q10):affected=0 即失败。

@@ -139,6 +139,8 @@ type Session struct {
 	// remoteIP 建连时的远端 IP(transport 层连接自带 RemoteAddr;假连接为空)。
 	// AUTH 限速主键与未认证审计 actor(ip:<addr>)都取此值,Q10 要求按 IP 计。
 	remoteIP string
+	// nodeCN 经 :8445 mTLS 校验通过的客户端证书 CN(空=非 mTLS 节点连接)。
+	nodeCN string
 
 	// 向前兼容计数(§版本化:未知帧型忽略并计数,不断连不回 ERR)。
 	unknownFrames int
@@ -162,14 +164,21 @@ type Session struct {
 }
 
 func newSession(srv *Server, conn Conn) *Session {
+	nodeCN := ""
+	if nc, ok := conn.(NodeCertConn); ok {
+		nodeCN = strings.TrimSpace(nc.VerifiedNodeCN())
+	}
 	return &Session{srv: srv, conn: conn, wake: make(chan struct{}, 1),
 		closed: make(chan struct{}), writerDone: make(chan struct{}),
-		remoteIP: peerIP(conn)}
+		remoteIP: peerIP(conn), nodeCN: nodeCN}
 }
 
 // UserID / DeviceID / DevicePubkey / IsAuthenticated 只读快照(供测试与注册表)。
 func (s *Session) UserID() string   { s.mu.RLock(); defer s.mu.RUnlock(); return s.userID }
 func (s *Session) DeviceID() string { s.mu.RLock(); defer s.mu.RUnlock(); return s.deviceID }
+
+// NodeCN 返回经 mTLS 节点口校验的客户端证书 CN(非 mTLS 连接为空)。
+func (s *Session) NodeCN() string { return s.nodeCN }
 
 // RemoteIP 建连远端 IP(空=连接不提供地址:测试假连接/内部流)。
 // 只读常量字段,无需加锁(构造期写、运行期读)。

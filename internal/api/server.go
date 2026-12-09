@@ -55,7 +55,13 @@ type Server struct {
 	// retractWindow 作者撤回窗口(秒;G-14 拍板:作者 120 秒,管理员不受限)。
 	// 0=用 RetractWindowDefaultSecs;启动装配期 SetRetractWindow 注入,运行期只读。
 	retractWindow int64
+	// requireNodeMTLS 生产安全红线三:开启后 SVC_REG 必须经带客户端证书的 mTLS
+	// 节点口接入,且证书 CN 必须等于 node_id。默认 false 保持单测桩兼容。
+	requireNodeMTLS bool
 }
+
+// SetRequireNodeMTLS 开启/关闭 SVC_REG 的 mTLS 强制校验(仅启动装配期调用)。
+func (s *Server) SetRequireNodeMTLS(v bool) { s.requireNodeMTLS = v }
 
 // RetractWindowDefaultSecs 作者撤回窗口缺省值(G-14:120 秒)。
 const RetractWindowDefaultSecs int64 = 120

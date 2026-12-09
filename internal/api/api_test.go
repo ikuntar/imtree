@@ -390,8 +390,9 @@ func (s *stubStore) ConvExists(convID string) (bool, error) {
 func (s *stubStore) IsMember(convID, userID string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	uid := strings.TrimPrefix(userID, "user:")
 	for _, u := range s.members[convID] {
-		if u == userID {
+		if u == uid {
 			return true, nil
 		}
 	}

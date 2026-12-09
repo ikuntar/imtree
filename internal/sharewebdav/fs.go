@@ -55,35 +55,73 @@ func newAtomicFS(root string) *atomicFS {
 	return &atomicFS{root: abs}
 }
 
+func hasUnsafePathChars(name string) bool {
+	return strings.ContainsRune(name, '\\') || strings.ContainsRune(name, ':')
+}
+
 // secureJoin 把 webdav 传入的 '/'-分隔路径解析为 root 内的宿主绝对路径。
 //
-// `..` 由 path.Clean 归一化(与 webdav.Dir 的 slashClean 语义一致),不会逃逸;
+// 拒绝 \x00、反斜杠 \、冒号 :(Windows 盘符/ADS);
 // 逐段 Lstat/EvalSymlinks:任何一段(含最后一段)是符号链接且解析结果越出
-// root、或为悬挂/环形链接,均返回 os.ErrPermission。
+// root、或为悬挂/环形链接,均返回 os.ErrPermission;所有返回路径强制校验 within。
 func (fs *atomicFS) secureJoin(name string) (string, error) {
+	return fs.secureJoinInternal(name, true)
+}
+
+// secureJoinNoFollowLast 解析父目录路径并验证边界,但对最后一段不解引用符号链接
+// (供 RemoveAll/Rename 操作链接自身而非链接指向的目标目录)。
+func (fs *atomicFS) secureJoinNoFollowLast(name string) (string, error) {
+	return fs.secureJoinInternal(name, false)
+}
+
+func (fs *atomicFS) secureJoinInternal(name string, followLast bool) (string, error) {
 	if strings.IndexByte(name, 0) >= 0 {
 		return "", os.ErrNotExist
 	}
+	if hasUnsafePathChars(name) {
+		return "", os.ErrPermission
+	}
 	rel := strings.TrimPrefix(path.Clean("/"+name), "/")
 	if rel == "" {
+		if !within(fs.root, fs.root) {
+			return "", os.ErrPermission
+		}
 		return fs.root, nil
 	}
 	host := fs.root
 	segs := strings.Split(rel, "/")
 	for i, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." || hasUnsafePathChars(seg) {
+			return "", os.ErrPermission
+		}
 		cand := filepath.Join(host, filepath.FromSlash(seg))
+		if !within(fs.root, cand) {
+			return "", os.ErrPermission
+		}
+		if !followLast && i == len(segs)-1 {
+			if _, err := os.Lstat(cand); err != nil && !os.IsNotExist(err) {
+				return "", os.ErrPermission
+			}
+			return cand, nil
+		}
 		fi, err := os.Lstat(cand)
 		if err != nil {
 			if !os.IsNotExist(err) {
 				return "", os.ErrPermission
 			}
-			// 该段及其后尚不存在:已无符号链接可解析,拼接余下段返回,
-			// 真正的 os 操作会因父目录缺失自行返回 ENOENT。
+			// 该段及其后尚不存在:已无符号链接可解析,拼接余下段返回并无条件校验 within。
 			parts := make([]string, 0, len(segs)-i)
 			for _, s := range segs[i:] {
+				if s == "" || s == "." || s == ".." || hasUnsafePathChars(s) {
+					return "", os.ErrPermission
+				}
 				parts = append(parts, filepath.FromSlash(s))
 			}
-			return filepath.Join(host, filepath.Join(parts...)), nil
+			joined := filepath.Join(host, filepath.Join(parts...))
+			if !within(fs.root, joined) {
+				return "", os.ErrPermission
+			}
+			return joined, nil
 		}
 		if fi.Mode()&os.ModeSymlink == 0 {
 			host = cand
@@ -97,6 +135,9 @@ func (fs *atomicFS) secureJoin(name string) (string, error) {
 			return "", os.ErrPermission
 		}
 		host = real
+	}
+	if !within(fs.root, host) {
+		return "", os.ErrPermission
 	}
 	return host, nil
 }
@@ -129,9 +170,9 @@ func (fs *atomicFS) Stat(ctx context.Context, name string) (os.FileInfo, error) 
 	return os.Stat(host)
 }
 
-// RemoveAll 直通 os.RemoveAll(禁止删除虚拟根)。
+// RemoveAll 直通 os.RemoveAll(禁止删除虚拟根;末端不解引用 symlink)。
 func (fs *atomicFS) RemoveAll(ctx context.Context, name string) error {
-	host, err := fs.secureJoin(name)
+	host, err := fs.secureJoinNoFollowLast(name)
 	if err != nil {
 		return err
 	}
@@ -141,13 +182,13 @@ func (fs *atomicFS) RemoveAll(ctx context.Context, name string) error {
 	return os.RemoveAll(host)
 }
 
-// Rename 直通 os.Rename(两端均做越界校验,禁止移动虚拟根)。
+// Rename 直通 os.Rename(两端均做越界校验,禁止移动虚拟根;末端不解引用 symlink)。
 func (fs *atomicFS) Rename(ctx context.Context, oldName, newName string) error {
-	oldHost, err := fs.secureJoin(oldName)
+	oldHost, err := fs.secureJoinNoFollowLast(oldName)
 	if err != nil {
 		return err
 	}
-	newHost, err := fs.secureJoin(newName)
+	newHost, err := fs.secureJoinNoFollowLast(newName)
 	if err != nil {
 		return err
 	}
@@ -177,7 +218,19 @@ func isWriteFlag(flag int) bool {
 
 // openAtomic 在目标同目录创建唯一临时文件并返回包装 File:
 // 写入落临时文件,Close 成功时原子替换目标。
+// 显式拒绝 dst==fs.root(防止 PUT / 向共享根父目录写临时文件)、目录与符号链接目标。
 func (fs *atomicFS) openAtomic(ctx context.Context, dst string, perm os.FileMode) (webdav.File, error) {
+	if dst == fs.root || !within(fs.root, filepath.Dir(dst)) {
+		return nil, os.ErrPermission
+	}
+	if fi, err := os.Lstat(dst); err == nil {
+		if fi.IsDir() {
+			return nil, os.ErrInvalid
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, os.ErrPermission
+		}
+	}
 	f, err := os.CreateTemp(filepath.Dir(dst), tmpPrefix)
 	if err != nil {
 		return nil, err
@@ -228,6 +281,10 @@ func (f *atomicFile) Close() error {
 	if err := f.File.Close(); err != nil {
 		_ = os.Remove(f.tmpPath)
 		return err
+	}
+	if fi, err := os.Lstat(f.dstPath); err == nil && (fi.IsDir() || fi.Mode()&os.ModeSymlink != 0) {
+		_ = os.Remove(f.tmpPath)
+		return os.ErrPermission
 	}
 	if err := os.Rename(f.tmpPath, f.dstPath); err != nil {
 		_ = os.Remove(f.tmpPath)

@@ -50,6 +50,46 @@ func svcProtoOK(p string) bool {
 	return false
 }
 
+// ErrSvcOwnerConflict 服务 ID 已被其他节点或用户持有,拒绝离线劫持/覆盖。
+var ErrSvcOwnerConflict = errors.New("store: 服务归属冲突")
+
+func checkSvcRowOwner(row *sql.Row, nodeID, regUID, serviceID string) error {
+	var oldReg, oldNode string
+	err := row.Scan(&oldReg, &oldNode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("store: 校验服务归属(%s): %w", serviceID, err)
+	}
+	if oldNode != "" && oldNode != nodeID {
+		return fmt.Errorf("%w: %s 已归属节点 %s", ErrSvcOwnerConflict, serviceID, oldNode)
+	}
+	if oldReg != "" && oldReg != regUID {
+		return fmt.Errorf("%w: %s 已归属用户 %s", ErrSvcOwnerConflict, serviceID, oldReg)
+	}
+	return nil
+}
+
+// CheckNodeServicesOwnership 校验将要注册的服务 ID 是否允许由 (nodeID, registeredBy) 持有。
+// 防止原节点离线后被他人以同 service_id 劫持服务归属与存量 grants。
+func (d *DB) CheckNodeServicesOwnership(ctx context.Context, nodeID, registeredBy string, serviceIDs []string) error {
+	if nodeID == "" {
+		return errors.New("store: node_id 不能为空")
+	}
+	regUID, _ := registeredUser(registeredBy).(string)
+	for _, sid := range serviceIDs {
+		if sid == "" {
+			continue
+		}
+		row := d.QueryRow(ctx, `SELECT COALESCE(registered_by,''), COALESCE(node_id,'') FROM services WHERE id=?`, sid)
+		if err := checkSvcRowOwner(row, nodeID, regUID, sid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // UpsertNodeServices 一次 SVC_REG 的服务声明全量落库(单事务):
 // 逐条 UPSERT + 软摘除本节点未声明的活跃行。
 //
@@ -73,6 +113,7 @@ func (d *DB) UpsertNodeServices(ctx context.Context, nodeID, registeredBy string
 		now = time.Now().Unix()
 	}
 	regBy := registeredUser(registeredBy)
+	regUID, _ := regBy.(string)
 
 	kept := make([]string, 0, len(decls)) // 本次声明成功落行的 id(软摘除的排除集)
 	return d.InTx(ctx, func(tx *sql.Tx) error {
@@ -82,6 +123,10 @@ func (d *DB) UpsertNodeServices(ctx context.Context, nodeID, registeredBy string
 			}
 			if !svcProtoOK(dc.Proto) {
 				continue // 白名单外 proto 会被 CHECK 拒;跳过而非拖垮整批
+			}
+			row := tx.QueryRowContext(ctx, `SELECT COALESCE(registered_by,''), COALESCE(node_id,'') FROM services WHERE id=?`, dc.ID)
+			if err := checkSvcRowOwner(row, nodeID, regUID, dc.ID); err != nil {
+				return err
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO services
 				(id,node_id,name,proto,local_addr,bind_conv,required_scope,access,

@@ -268,6 +268,10 @@ func validFileID(id string) bool {
 // → ERR_STORAGE_FULL/507(Q14:按 Content-Length 即声明 size 预检,不足不落 uploading,
 // §5.1 状态机图) → ④ 用户配额(默认 2G)→ ERR_QUOTA_EXCEEDED/507(§7 区分个人 vs 全局)。
 // expect_message=true → 自动 hold config.Files.GCHoldDuration(默认 30 天,Q13)。
+// maxChunksPerFile 单文件分片总数硬顶(C-4 防护:避免 chunk_size=1 等极小片引发上亿片 OOM)。
+// 4096 兼容 4GiB@1MiB 及常规测试分片,同时将单文件元数据数组控制在数十 KB 级。
+const maxChunksPerFile = 4096
+
 func (h *Handler) initiate(w http.ResponseWriter, r *http.Request) {
 	uid, e := h.user(r)
 	if e != nil {
@@ -299,7 +303,7 @@ func (h *Handler) initiate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, newErr(ErrFileTooLarge, "超单文件默认上限(100MB,Q14/DESIGN §4)"))
 		return
 	}
-	// 片大小:客户端可请求更小片,不得超协议 8MiB/片(Q4 钉死上限)
+	// 片大小:客户端可请求更小片,不得超协议 8MiB/片(Q4 钉死上限),且总片数不得超 maxChunksPerFile
 	chunkSize := h.cfg.Files.ChunkSizeBytes
 	if req.ChunkSize != 0 {
 		if req.ChunkSize <= 0 || req.ChunkSize > chunkSize {
@@ -307,6 +311,11 @@ func (h *Handler) initiate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		chunkSize = req.ChunkSize
+	}
+	chunkTotal64 := (req.Size + chunkSize - 1) / chunkSize
+	if chunkTotal64 <= 0 || chunkTotal64 > maxChunksPerFile {
+		writeErr(w, newErr(ErrBadRequest, fmt.Sprintf("分片总数超过上限(%d),请增大 chunk_size", maxChunksPerFile)))
+		return
 	}
 	// ③ 水位预检(Q14:≥90% 或剩余 <2G)
 	if e := h.storageCheck(req.Size); e != nil {
@@ -596,6 +605,10 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	// 片长/片数与 putChunk 同源:取 files.chunk_size(0 回配置),审计 H-2。
 	chunkSize, chunkTotal := h.chunkPlan(row)
+	if chunkTotal <= 0 || chunkTotal > maxChunksPerFile {
+		writeErr(w, newErr(ErrBadRequest, fmt.Sprintf("分片总数超过上限(%d)", maxChunksPerFile)))
+		return
+	}
 	idxs, hashes, sizes, sum, err := chunkDigests(r.Context(), h.db, id)
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "读 file_chunks: "+err.Error()))

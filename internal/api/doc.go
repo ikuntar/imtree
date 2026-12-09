@@ -13,6 +13,7 @@ package api
 
 import (
 	"io"
+	"net"
 	"time"
 
 	"imtree/internal/frame"
@@ -195,6 +196,48 @@ type Conn interface {
 type deadlineConn interface {
 	SetWriteDeadline(t time.Time) error
 	SetReadDeadline(t time.Time) error
+}
+
+// NodeCertConn 可选连接能力:携带经 mTLS 节点口(:8445)校验通过的客户端证书 CN。
+// 生产装配下开启 SetRequireNodeMTLS(true) 后,仅实现该接口且 CN 与 SVC_REG.node_id
+// 一致的连接允许注册节点/服务(安全红线三)。
+type NodeCertConn interface {
+	Conn
+	VerifiedNodeCN() string
+}
+
+type verifiedNodeConn struct {
+	Conn
+	cn string
+}
+
+// WithVerifiedNodeCN 把底层连接包装为带 mTLS 客户端证书 CN 身份的 Conn,
+// 同时透传 SetReadDeadline/SetWriteDeadline/RemoteAddr 等可选能力。
+func WithVerifiedNodeCN(c Conn, cn string) Conn {
+	return &verifiedNodeConn{Conn: c, cn: cn}
+}
+
+func (c *verifiedNodeConn) VerifiedNodeCN() string { return c.cn }
+
+func (c *verifiedNodeConn) SetReadDeadline(t time.Time) error {
+	if dc, ok := c.Conn.(interface{ SetReadDeadline(time.Time) error }); ok {
+		return dc.SetReadDeadline(t)
+	}
+	return nil
+}
+
+func (c *verifiedNodeConn) SetWriteDeadline(t time.Time) error {
+	if dc, ok := c.Conn.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		return dc.SetWriteDeadline(t)
+	}
+	return nil
+}
+
+func (c *verifiedNodeConn) RemoteAddr() net.Addr {
+	if ra, ok := c.Conn.(interface{ RemoteAddr() net.Addr }); ok {
+		return ra.RemoteAddr()
+	}
+	return nil
 }
 
 // __APPEND_DOC__

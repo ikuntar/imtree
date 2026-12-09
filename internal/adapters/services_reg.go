@@ -16,6 +16,11 @@ func (a *StoreAdapter) ServiceBindConv(ctx context.Context, serviceID string) (s
 	return a.DB.ServiceBindConv(ctx, serviceID)
 }
 
+// CheckNodeServicesOwnership 持久化服务归属校验(防离线服务劫持)。
+func (a *StoreAdapter) CheckNodeServicesOwnership(ctx context.Context, nodeID, registeredBy string, serviceIDs []string) error {
+	return a.DB.CheckNodeServicesOwnership(ctx, nodeID, registeredBy, serviceIDs)
+}
+
 // UpsertNodeServices SVC_REG 服务声明落库(全量覆盖式:逐条 upsert + 本节点
 // 未声明行软摘除;空 decls=本节点已无服务 → 只做软摘除)。
 func (a *StoreAdapter) UpsertNodeServices(ctx context.Context, nodeID, registeredBy string,

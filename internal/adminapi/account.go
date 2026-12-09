@@ -11,11 +11,19 @@ package adminapi
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/http"
+	"time"
 
 	"imtree/internal/audit"
 	"imtree/internal/auth"
 )
+
+// inviteRegistrar 原子邀请注册面(*auth.Service 实现;测试 stub 可选)。
+type inviteRegistrar interface {
+	CheckInvitePending(ctx context.Context, code string) error
+	RegisterWithInvite(ctx context.Context, code, userID, username, passHash, role string, createdAt int64) (string, error)
+}
 
 // listDevices GET /v1/devices → 当前用户设备面板(§3.4)。
 func (h *Handler) listDevices(w http.ResponseWriter, r *http.Request, uid, currentDevice string) {
@@ -133,23 +141,62 @@ func (h *Handler) redeemInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id, e := h.insertUser(r.Context(), req.Username, req.Password, "member")
-	if e != nil {
-		writeErr(w, e)
-		return
-	}
-	newUID := id
-	inviteID, err := h.cred.RedeemInvite(r.Context(), code, newUID)
-	if err != nil {
-		// 核销是唯一放行闸(单事务防双花);失败即回补删掉本次新建账号。
-		// 非原子(建号/核销各自事务,见流程注),但竞态窗口只涉及本请求新建的 uid。
-		h.deleteUser(r.Context(), newUID)
-		// 失败留痕(黑盒红队 H4):邀请码尝试本身是账号创建入口,错码/过期/重放
-		// 都该能在审计里看到来源 IP —— 否则穷举行为在事后取证里完全不可见。
-		h.auditOp(audit.IPActor(peerHost(r.RemoteAddr)), audit.ActionInviteDenied,
-			"invite:unknown", true)
-		writeErr(w, codeRedeemErr())
-		return
+	var newUID, inviteID string
+	if reg, ok := h.cred.(inviteRegistrar); ok {
+		// 先只读检验邀请码有效:无效直接统一 400(不跑 argon2id、不暴露重名)。
+		if err := reg.CheckInvitePending(r.Context(), code); err != nil {
+			if auth.CodeOf(err) == auth.ErrCodeInternal {
+				writeErr(w, mapAuthErr(err))
+				return
+			}
+			h.auditOp(audit.IPActor(peerHost(r.RemoteAddr)), audit.ActionInviteDenied,
+				"invite:unknown", true)
+			writeErr(w, codeRedeemErr())
+			return
+		}
+		encoded, herr := auth.HashPassword(req.Password)
+		if herr != nil {
+			writeErr(w, newErr(ErrInternal, "口令哈希: %v", herr))
+			return
+		}
+		uid, idErr := newID()
+		if idErr != nil {
+			writeErr(w, newErr(ErrInternal, "生成用户 id: %v", idErr))
+			return
+		}
+		newUID = uid
+		invID, regErr := reg.RegisterWithInvite(r.Context(), code, newUID, req.Username, encoded, "member", h.now().Unix())
+		if regErr != nil {
+			if errors.Is(regErr, auth.ErrUserConflict) || isUniqueViolation(regErr) {
+				writeErr(w, newErr(ErrConflict, "用户名 %q 已存在", req.Username))
+				return
+			}
+			if auth.CodeOf(regErr) == auth.ErrCodeInternal {
+				writeErr(w, mapAuthErr(regErr))
+				return
+			}
+			h.auditOp(audit.IPActor(peerHost(r.RemoteAddr)), audit.ActionInviteDenied,
+				"invite:unknown", true)
+			writeErr(w, codeRedeemErr())
+			return
+		}
+		inviteID = invID
+	} else {
+		id, e := h.insertUser(r.Context(), req.Username, req.Password, "member")
+		if e != nil {
+			writeErr(w, e)
+			return
+		}
+		newUID = id
+		invID, err := h.cred.RedeemInvite(r.Context(), code, newUID)
+		if err != nil {
+			h.deleteUser(newUID)
+			h.auditOp(audit.IPActor(peerHost(r.RemoteAddr)), audit.ActionInviteDenied,
+				"invite:unknown", true)
+			writeErr(w, codeRedeemErr())
+			return
+		}
+		inviteID = invID
 	}
 	// 审计(Q9:邀请核销=账号创建入口,安全事件必录)。actor = 本次新建账号。
 	h.auditOp(audit.UserActor(newUID), audit.ActionInviteRedeem, "invite:"+inviteID, true)
@@ -192,8 +239,10 @@ func (h *Handler) insertUser(ctx context.Context, name, password, role string) (
 	return id, nil
 }
 
-// deleteUser 回补删号(邀请核销失败路径;失败不影响对外错误口径)。
-func (h *Handler) deleteUser(ctx context.Context, id string) {
+// deleteUser 回补删号(仅用于 stub 非原子回退路径;脱离请求 ctx 以免客户端断连阻断删除)。
+func (h *Handler) deleteUser(id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	_ = h.users.InTx(ctx, func(tx *sql.Tx) error {
 		_, e := tx.ExecContext(ctx, `DELETE FROM users WHERE id=?`, id)
 		return e

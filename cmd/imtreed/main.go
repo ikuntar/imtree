@@ -228,6 +228,7 @@ func run() error {
 	svcReg := services.NewRegistry()
 	apiSrv.SetServices(svcReg)
 	apiSrv.SetStreams(api.NewStreamRouter())
+	apiSrv.SetRequireNodeMTLS(true)
 	// Q15 三层字节限速:单流 1MB/s、用户 2MB/s 取 bwlimit 默认;节点档(L3)速率
 	// 改读配置 cfg.BWLimit.NodeBulkBps(= 出口标称 × 80%,PARAMS Q15),不再用包内
 	// 10MB/s 占位。第 4 参 burst 用拍板值 64KiB——此前传 0 会回落到「各档速率值」
@@ -469,6 +470,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	var (
+		nodeMu      sync.Mutex
+		nodeClosed  bool
+		nodeActive  int
+		nodeTunnels = map[*tunnel.Server]struct{}{}
+		nodeWG      sync.WaitGroup
+	)
 	go func() {
 		logger.Info("节点隧道监听启动", "addr", nodeAddr)
 		for {
@@ -476,25 +484,85 @@ func run() error {
 			if err != nil {
 				return // 监听关闭=优雅退出路径
 			}
+			ip := conn.RemoteAddr().String()
+			if h, _, serr := net.SplitHostPort(ip); serr == nil {
+				ip = h
+			}
+			if ok, _ := lim.Allow(ratelimit.KindConn, ip); !ok {
+				_ = conn.Close()
+				continue
+			}
+			nodeMu.Lock()
+			if nodeClosed || (cfg.MaxConns > 0 && nodeActive >= cfg.MaxConns) {
+				nodeMu.Unlock()
+				_ = conn.Close()
+				continue
+			}
+			nodeActive++
+			nodeWG.Add(1)
+			nodeMu.Unlock()
+
 			go func(c net.Conn) {
+				defer func() {
+					nodeMu.Lock()
+					nodeActive--
+					nodeMu.Unlock()
+					nodeWG.Done()
+				}()
+				tc, ok := c.(*tls.Conn)
+				if !ok {
+					_ = c.Close()
+					return
+				}
+				hsCtx, hsCancel := context.WithTimeout(ctx, 10*time.Second)
+				err := tc.HandshakeContext(hsCtx)
+				hsCancel()
+				if err != nil {
+					logger.Warn("节点 TLS 握手失败", "nodeConn", c.RemoteAddr().String(), "err", err)
+					_ = c.Close()
+					return
+				}
+				st := tc.ConnectionState()
+				if len(st.PeerCertificates) == 0 {
+					_ = c.Close()
+					return
+				}
+				cn := strings.TrimSpace(st.PeerCertificates[0].Subject.CommonName)
+				if cn == "" {
+					logger.Warn("节点证书缺少 CN,拒绝", "nodeConn", c.RemoteAddr().String())
+					_ = c.Close()
+					return
+				}
 				ts, err := tunnel.NewServer(c, tunnel.DefaultConfig())
 				if err != nil {
 					logger.Warn("yamux 会话建立失败", "err", err)
 					_ = c.Close()
 					return
 				}
-				ctrl, err := ts.Control() // 约定:首条流=控制流(应用协议帧)
-				if err != nil {
-					logger.Warn("取控制流失败", "err", err)
+				nodeMu.Lock()
+				if nodeClosed {
+					nodeMu.Unlock()
 					_ = ts.Close()
 					return
 				}
-				if err := apiSrv.ServeConn(ctrl); err != nil {
-					// 原实现吞掉返回值:节点侧只看到 ERR/EOF,排障时无从判断
-					// 是半帧、心跳失联还是对端关闭。
-					logger.Warn("节点隧道会话结束", "nodeConn", c.RemoteAddr().String(), "err", err)
+				nodeTunnels[ts] = struct{}{}
+				nodeMu.Unlock()
+				defer func() {
+					nodeMu.Lock()
+					delete(nodeTunnels, ts)
+					nodeMu.Unlock()
+					_ = ts.Close()
+				}()
+
+				ctrlTimer := time.AfterFunc(10*time.Second, func() { _ = ts.Close() })
+				ctrl, err := ts.Control() // 约定:首条流=控制流(应用协议帧)
+				ctrlTimer.Stop()
+				if err != nil {
+					logger.Warn("取控制流失败", "cn", cn, "err", err)
+					return
 				}
-				_ = ts.Close()
+				_ = apiSrv.ServeConn(api.WithVerifiedNodeCN(ctrl, cn))
+				logger.Info("节点隧道会话结束", "nodeConn", c.RemoteAddr().String(), "cn", cn)
 			}(conn)
 		}
 	}()
@@ -512,7 +580,17 @@ func run() error {
 
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout())
 	defer shutCancel()
-	_ = nodeLn.Close()    // 停收新节点隧道
+	_ = nodeLn.Close() // 停收新节点隧道
+	nodeMu.Lock()
+	nodeClosed = true
+	liveTunnels := make([]*tunnel.Server, 0, len(nodeTunnels))
+	for ts := range nodeTunnels {
+		liveTunnels = append(liveTunnels, ts)
+	}
+	nodeMu.Unlock()
+	for _, ts := range liveTunnels {
+		_ = ts.Close()
+	}
 	_ = wsSrv.Shutdown()  // 掐 WS 在活连接并等会话收敛(http.Shutdown 不管 hijack)
 	_ = tcpSrv.Shutdown() // 关帧 TCP 监听与在连
 	if err := srv.Shutdown(shutCtx); err != nil {
@@ -526,7 +604,7 @@ func run() error {
 	bgCtx, bgCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout())
 	defer bgCancel()
 	bgDone := make(chan struct{})
-	go func() { bgWG.Wait(); close(bgDone) }()
+	go func() { bgWG.Wait(); nodeWG.Wait(); close(bgDone) }()
 	select {
 	case <-bgDone:
 	case <-bgCtx.Done():

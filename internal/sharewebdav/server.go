@@ -15,6 +15,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
+	"path"
 	"sync"
 	"time"
 
@@ -139,6 +141,12 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 
+		// 3b) PUT / 禁止覆盖根或落父目录临时文件
+		if r.Method == http.MethodPut && path.Clean("/"+r.URL.Path) == "/" {
+			http.Error(w, "cannot PUT share root", http.StatusMethodNotAllowed)
+			return
+		}
+
 		// 4) 越界路径哨兵:库会跟随共享树内指向根外的符号链接,这里先按
 		//    同一套校验解析请求路径,越界统一回 403(库对 os.ErrPermission
 		//    的 HTTP 映射随方法而异,此处给出确定语义)。
@@ -147,6 +155,19 @@ func (s *Server) Handler() http.Handler {
 				"method", r.Method, "path", r.URL.Path, "err", err)
 			http.Error(w, "path escapes share root", http.StatusForbidden)
 			return
+		}
+		if (r.Method == "MOVE" || r.Method == "COPY") && r.Header.Get("Destination") != "" {
+			du, derr := url.Parse(r.Header.Get("Destination"))
+			if derr != nil {
+				http.Error(w, "invalid destination", http.StatusBadRequest)
+				return
+			}
+			if _, err := fs.secureJoin(du.Path); err != nil {
+				s.logger.Warn("sharewebdav: 拒绝越界 Destination",
+					"method", r.Method, "dest", r.Header.Get("Destination"), "err", err)
+				http.Error(w, "destination escapes share root", http.StatusForbidden)
+				return
+			}
 		}
 
 		h.ServeHTTP(w, r)

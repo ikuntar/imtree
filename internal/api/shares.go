@@ -177,9 +177,9 @@ func (srv *Server) persistNodeRegistration(p *frame.SvcRegPayload, registeredBy 
 		log.Printf("api: 节点注册落库失败(%s): %v", nodeID, err)
 	}
 	// 服务声明:空列表也要调(节点声明「我现在没有服务」→ 软摘除旧行)。
-	// bind_conv 先在 api 侧过一遍存在性(不存在=丢绑定继续,不拒注册)。
+	// bind_conv 先在 api 侧过一遍存在性/未解散/成员校验(不满足=丢绑定继续,不拒注册)。
 	if err := st.UpsertNodeServices(context.Background(), nodeID, registeredBy,
-		srv.bindCheckedSvcDecls(svcRegDecls(p), nodeID), now); err != nil {
+		srv.bindCheckedSvcDecls(svcRegDecls(p), nodeID, registeredBy), now); err != nil {
 		log.Printf("api: 服务声明落库失败(%s): %v", nodeID, err)
 	}
 	if len(p.Shares) == 0 {
@@ -190,7 +190,8 @@ func (srv *Server) persistNodeRegistration(p *frame.SvcRegPayload, registeredBy 
 		if s.Name == "" {
 			continue // 无名共享不落行(挂载发现无展示名,等于不可用)
 		}
-		decls = append(decls, ShareDecl{Name: s.Name, Path: s.Path, BindConv: s.BindConv})
+		bind := srv.sanitizeSvcBind(nodeID, "share:"+s.Name, registeredBy, s.BindConv)
+		decls = append(decls, ShareDecl{Name: s.Name, Path: s.Path, BindConv: bind})
 	}
 	if len(decls) == 0 {
 		return
@@ -230,12 +231,12 @@ func svcRegDecls(p *frame.SvcRegPayload) []SvcRegDecl {
 	return out
 }
 
-// sanitizeSvcBind 校验单条服务绑定,返回「可生效」的会话 id:空=不绑;非空且
-// conversations 表里存在→原样返回;不存在/取数失败→空串 + 记日志(失败方向=
-// 不绑:宁可少一条放行路径,不可凭空绑一个会话)。
-func (srv *Server) sanitizeSvcBind(nodeID, serviceID, conv string) string {
+// sanitizeSvcBind 校验单条服务/共享绑定,返回「可生效」的会话 id:空=不绑;
+// 非空须同时满足「会话存在且未解散」以及「注册主体是该会话成员」;否则清空绑定
+// 并记日志(失败方向=不绑:不可将服务/目录注入他人或已解散会话)。
+func (srv *Server) sanitizeSvcBind(nodeID, serviceID, userID, conv string) string {
 	conv = strings.TrimSpace(conv)
-	if conv == "" {
+	if conv == "" || srv.store == nil {
 		return ""
 	}
 	ok, err := srv.store.ConvExists(conv)
@@ -248,13 +249,23 @@ func (srv *Server) sanitizeSvcBind(nodeID, serviceID, conv string) string {
 			serviceID, conv)
 		return ""
 	}
+	if _, dissolved, found, err := srv.store.ConvState(conv); err != nil || !found || dissolved {
+		log.Printf("api: 服务 %s 声明的 bind_conv=%q 已解散或不可用,忽略该绑定(err=%v)",
+			serviceID, conv, err)
+		return ""
+	}
+	member, err := srv.store.IsMember(conv, userID)
+	if err != nil || !member {
+		log.Printf("api: 主体 %q 非会话 %q 成员,忽略 %s 的 bind_conv(err=%v)",
+			userID, conv, serviceID, err)
+		return ""
+	}
 	return conv
 }
 
-// cleanSvcEntries 就地把「绑定到不存在的会话」的 bind_conv 从注册表条目里摘掉,
-// 使内存快照(SVC_LIST 的字段来源)与 DB 落库口径一致 —— 否则 SVC_LIST 会回一个
-// 谁都用不上的 bind_conv。返回摘除条数(仅用于日志/测试观测)。
-func (srv *Server) cleanSvcEntries(nodeID string, entries []frame.SvcEntry) int {
+// cleanSvcEntries 就地把非法/非成员/已解散会话的 bind_conv 从注册表条目里摘掉,
+// 使内存快照(SVC_LIST 的字段来源)与 DB 落库口径一致。
+func (srv *Server) cleanSvcEntries(nodeID, userID string, entries []frame.SvcEntry) int {
 	if srv.store == nil || len(entries) == 0 {
 		return 0
 	}
@@ -263,10 +274,7 @@ func (srv *Server) cleanSvcEntries(nodeID string, entries []frame.SvcEntry) int 
 		if entries[i].BindConv == "" {
 			continue
 		}
-		// 无论校验通过与否都写回 clean:绑到不存在会话时必须**清空**字段,
-		// 否则坏绑定会留在注册表里,SVC_LIST 会把一个谁都连不上的 bind_conv
-		// 发给客户端(测试 TestCleanSvcEntriesDropsMissingConv 钉住这一点)。
-		clean := srv.sanitizeSvcBind(nodeID, entries[i].ID, entries[i].BindConv)
+		clean := srv.sanitizeSvcBind(nodeID, entries[i].ID, userID, entries[i].BindConv)
 		if clean == "" {
 			dropped++
 		}
@@ -275,21 +283,14 @@ func (srv *Server) cleanSvcEntries(nodeID string, entries []frame.SvcEntry) int 
 	return dropped
 }
 
-// bindCheckedSvcDecls 落库前校验每条声明的 bind_conv:空=不绑(保留空串→NULL);
-// 非空必须是 conversations 表中**存在**的会话,不存在则清空绑定并记日志,
-// **不因此拒注册**(注册可用性优先),也不让一条坏绑定触发 services.bind_conv
-// 外键失败拖垮整批落库。
-//
-// 校验用会话表而非成员表:绑定对象是「会话」这个资源,存在性与成员构成无关;
-// 成员资格在每次 STREAM_OPEN/SVC_LIST 授权时动态判定(见 svcConvMember),
-// 退群立即失效。
-func (srv *Server) bindCheckedSvcDecls(decls []SvcRegDecl, nodeID string) []SvcRegDecl {
+// bindCheckedSvcDecls 落库前校验每条声明的 bind_conv。
+func (srv *Server) bindCheckedSvcDecls(decls []SvcRegDecl, nodeID, userID string) []SvcRegDecl {
 	if len(decls) == 0 {
 		return decls
 	}
 	out := make([]SvcRegDecl, 0, len(decls))
 	for _, d := range decls {
-		d.BindConv = srv.sanitizeSvcBind(nodeID, d.ID, d.BindConv)
+		d.BindConv = srv.sanitizeSvcBind(nodeID, d.ID, userID, d.BindConv)
 		out = append(out, d)
 	}
 	return out

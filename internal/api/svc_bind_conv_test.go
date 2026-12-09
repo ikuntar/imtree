@@ -188,7 +188,7 @@ func TestCleanSvcEntriesDropsMissingConv(t *testing.T) {
 		{ID: "node:b", Proto: "tcp", BindConv: "c-missing"}, // 不存在 → 摘掉
 		{ID: "node:c", Proto: "tcp"},                        // 未绑定 → 不动
 	}
-	if dropped := srv.cleanSvcEntries("n1", ents); dropped != 1 {
+	if dropped := srv.cleanSvcEntries("n1", "u1", ents); dropped != 1 {
 		t.Fatalf("应摘除 1 条坏绑定,实际 %d", dropped)
 	}
 	if ents[0].BindConv != "c1" {
