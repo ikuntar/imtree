@@ -111,34 +111,40 @@ func TestLoginCooldown(t *testing.T) {
 	}
 }
 
-// TestRecycle:空桶闲置超 IdleTTL 被惰性回收;活跃桶与冷却桶不回收。
+// TestRecycle:闲置超 IdleTTL 的桶(含仍有剩余令牌的桶)被惰性回收;活跃桶与冷却桶不回收。
 func TestRecycle(t *testing.T) {
 	l, fc := newTestLimiter(map[string]Rule{
 		KindMsg:  {Cap: 2, Per: 2, Period: time.Minute, IdleTTL: 10 * time.Minute},
 		KindConn: {Cap: 1, Per: 1, Period: time.Minute, MaxFails: 1, CoolDown: time.Hour, IdleTTL: time.Minute},
 	})
-	l.Allow(KindMsg, "idle")        // tokens=1 -> 闲置
+	l.Allow(KindMsg, "idle")        // tokens=1 >= 1,仍应随 IdleTTL 回收
 	l.Allow(KindMsg, "drained")     // tokens=1
-	l.Allow(KindMsg, "drained")     // tokens=0 -> 空桶候选
+	l.Allow(KindMsg, "drained")     // tokens=0
 	l.Allow(KindConn, "blocked")    // tokens=0
 	l.ReportFailure(KindConn, "b2") // 触发冷却(bucket 创建满桶)
-	fc.advance(20 * time.Minute)
-	// 20min 后:msg 速率补满(drained 又有了令牌)-> 不回收?
-	// 补充发生在 Allow 时而非时钟推进,桶状态仍记录 last=创建时刻,
-	// tokens 字段未更新,expired 以字段值为准:tokens=0 且闲置>IdleTTL -> 回收。
+	fc.advance(15 * time.Minute)
+	l.Allow(KindMsg, "active") // t=15m 活跃一次
+	fc.advance(5 * time.Minute)
+	// t=20m:idle/drained/blocked 均闲置 20m > IdleTTL -> 回收;
+	// active 仅闲置 5m <= 10m -> 保留;b2 仍在 1h 冷却窗 -> 保留。
 	n := l.Recycle()
-	if n == 0 {
-		t.Fatal("应回收闲置空桶")
-	}
-	// 冷却中的 conn 桶不回收(仍在 1h 冷却窗口)。
-	if ok, _ := l.Allow(KindConn, "blocked"); !ok {
-		t.Log("blocked 桶冷却拒绝,正常")
+	if n != 3 {
+		t.Fatalf("期望回收 3 个闲置桶(idle/drained/blocked),实际 %d", n)
 	}
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, exists := l.buckets[compositeKey(KindMsg, "idle")]; exists {
+		t.Error("闲置桶(即使 tokens>=1)超过 IdleTTL 后应被回收")
+	}
+	if _, exists := l.buckets[compositeKey(KindMsg, "drained")]; exists {
+		t.Error("闲置空桶超过 IdleTTL 后应被回收")
+	}
+	if _, exists := l.buckets[compositeKey(KindMsg, "active")]; !exists {
+		t.Error("近期活跃的桶不应被回收")
+	}
 	if _, exists := l.buckets[compositeKey(KindConn, "b2")]; !exists {
 		t.Error("冷却中的桶不应被回收")
 	}
-	l.mu.Unlock()
 }
 
 // TestConcurrentSafety:-race 下的并发安全(多 goroutine 同 key/异 key)。

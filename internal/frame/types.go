@@ -32,6 +32,21 @@ func requireField(frameType string, name string, ok bool) error {
 
 // ---------------------------------------------------------------- AUTH(0x01)
 
+// MaxDeviceIDLen device_id 字节长度上限(PROTOCOL §2.3)。
+const MaxDeviceIDLen = 64
+
+func validDeviceID(id string) bool {
+	if id == "" || len(id) > MaxDeviceIDLen {
+		return false
+	}
+	for _, r := range id {
+		if r <= 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // AuthPayload C→S 登录帧(§2.3;method 词表与凭证语义见 §3,帧层只搬运)。
 type AuthPayload struct {
 	ProtoVersion *int           `json:"proto_version"` // *必填 =1
@@ -60,6 +75,9 @@ func (p *AuthPayload) Validate() error {
 	}
 	if err := requireField("AUTH", "device_id", p.DeviceID != nil && *p.DeviceID != ""); err != nil {
 		return err
+	}
+	if !validDeviceID(*p.DeviceID) {
+		return fmt.Errorf("%w: device_id 非法(须 1..%d 字符且不含空白/控制符)", ErrBadFrame, MaxDeviceIDLen)
 	}
 	if *p.ProtoVersion != int(Version) {
 		return ErrVersionMismatch

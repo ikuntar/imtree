@@ -8,9 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"imtree/internal/auth"
+	"imtree/internal/store"
 )
 
 // lifeLogin 模拟一次登录:先登记设备、再签发 L2。
@@ -47,7 +50,33 @@ func lifeErrCode(t *testing.T, rec *httptest.ResponseRecorder) string {
 // lifeDevKicker 记录按设备踢线调用。
 type lifeDevKicker struct{ ids []string }
 
-func (k *lifeDevKicker) KickDevice(id string) { k.ids = append(k.ids, id) }
+func (k *lifeDevKicker) KickDevice(uid, id string) { k.ids = append(k.ids, uid+":"+id) }
+
+// lifeAllKicker 同时实现 SessionKicker / UserKicker / UserExceptKicker,测 WithSessionKicker 自动接线。
+type lifeAllKicker struct {
+	devCalls    []string
+	userCalls   []string
+	exceptCalls []string
+}
+
+func (k *lifeAllKicker) KickDevice(uid, id string) { k.devCalls = append(k.devCalls, uid+":"+id) }
+func (k *lifeAllKicker) KickUser(uid, code, msg string) int {
+	k.userCalls = append(k.userCalls, uid+"/"+code+"/"+msg)
+	return 1
+}
+func (k *lifeAllKicker) KickUserExcept(uid, exceptDev, code, msg string) int {
+	k.exceptCalls = append(k.exceptCalls, uid+"/"+exceptDev+"/"+code+"/"+msg)
+	return 1
+}
+
+type lifeSharesStub struct{ owner string }
+
+func (s *lifeSharesStub) ListSharesForUser(context.Context, string) ([]store.ShareRow, error) {
+	return nil, nil
+}
+func (s *lifeSharesStub) ShareOwner(context.Context, string) (string, bool, error) {
+	return s.owner, true, nil
+}
 
 // lifeUserKicker 记录按用户踢线调用,并回一个可断言的数量。
 type lifeUserKicker struct {
@@ -481,5 +510,152 @@ func TestAdminKickUser_NoCredentialChange(t *testing.T) {
 	}
 	if revokedDevs != 0 {
 		t.Fatalf("踢线不应撤销设备,revoked=%d", revokedDevs)
+	}
+}
+
+// TestAdminResetPassword_KicksUser:重置口令成功后触发按用户踢线。
+func TestAdminResetPassword_KicksUser(t *testing.T) {
+	h, _, svc := cpNewHandler(t)
+	lifeLogin(t, svc, "u-alice", "dev-r1")
+	uk := &lifeUserKicker{n: 2}
+	h.ukicker = uk
+
+	rec := lifeCall(h.resetUserPassword, "u-admin", "u-alice", `{"password":"newpass1234"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("重置口令应 200,实际 %d %s", rec.Code, rec.Body.String())
+	}
+	if len(uk.calls) != 1 || !strings.HasPrefix(uk.calls[0], "u-alice/"+ErrTokenRevoked+"/") {
+		t.Fatalf("重置口令应触发 KickUser(u-alice, %s),实际 %v", ErrTokenRevoked, uk.calls)
+	}
+}
+
+// TestChangePassword_KicksOtherDevices:改密通过 KickUserExcept 踢其他设备且保留 curDevice。
+func TestChangePassword_KicksOtherDevices(t *testing.T) {
+	h, db, svc := cpNewHandler(t)
+	kicker := &lifeAllKicker{}
+	WithSessionKicker(kicker)(h)
+
+	hash, err := auth.HashPassword("oldpass123")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	if _, err := db.RawDB().Exec(`UPDATE users SET pass_hash=? WHERE id='u-alice'`, hash); err != nil {
+		t.Fatalf("写初始口令: %v", err)
+	}
+	pair := lifeLogin(t, svc, "u-alice", "dev-keep")
+
+	rec := cpDo(h, http.MethodPost, "/v1/password",
+		`{"old_password":"oldpass123","new_password":"newpass456"}`, pair.AccessToken)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("改密应 200,实际 %d %s", rec.Code, rec.Body.String())
+	}
+	if len(kicker.exceptCalls) != 1 || !strings.HasPrefix(kicker.exceptCalls[0], "u-alice/dev-keep/"+ErrTokenRevoked+"/") {
+		t.Fatalf("改密应调用 KickUserExcept 保留 dev-keep,实际 %v", kicker.exceptCalls)
+	}
+}
+
+// TestLogout_KicksCurrentDevice:登出调用 KickDevice(uid, deviceID)。
+func TestLogout_KicksCurrentDevice(t *testing.T) {
+	h, _, svc := cpNewHandler(t)
+	dk := &lifeDevKicker{}
+	WithSessionKicker(dk)(h)
+
+	pair := cpToken(t, svc, "u-alice", "dev-out")
+	rec := cpDo(h, http.MethodPost, "/v1/logout", "", pair.AccessToken)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("登出应 200,实际 %d %s", rec.Code, rec.Body.String())
+	}
+	if len(dk.ids) != 1 || dk.ids[0] != "u-alice:dev-out" {
+		t.Fatalf("登出应调用 KickDevice(u-alice, dev-out),实际 %v", dk.ids)
+	}
+}
+
+// TestAdminConcurrentLastAdminRace:并发停用/降级最后两名管理员时,至多一人变更,剩余活跃管理员≥1。
+func TestAdminConcurrentLastAdminRace(t *testing.T) {
+	h, db, _ := cpNewHandler(t)
+	if rec := lifeCall(h.setUserRole, "u-admin", "u-alice", `{"role":"admin"}`); rec.Code != http.StatusOK {
+		t.Fatalf("前置升 admin 应 200,实际 %d %s", rec.Code, rec.Body.String())
+	}
+
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	errCodes := make([]string, 2)
+	startCh := make(chan struct{})
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-startCh
+		rec := lifeCall(h.disableUser, "u-admin", "u-alice", "")
+		codes[0] = rec.Code
+		if rec.Code != http.StatusOK {
+			errCodes[0] = lifeErrCode(t, rec)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-startCh
+		rec := lifeCall(h.setUserRole, "u-alice", "u-admin", `{"role":"member"}`)
+		codes[1] = rec.Code
+		if rec.Code != http.StatusOK {
+			errCodes[1] = lifeErrCode(t, rec)
+		}
+	}()
+	close(startCh)
+	wg.Wait()
+
+	var admins int
+	if err := db.RawDB().QueryRow(`SELECT COUNT(*) FROM users WHERE role='admin' AND disabled=0`).Scan(&admins); err != nil {
+		t.Fatalf("统计活跃管理员: %v", err)
+	}
+	if admins != 1 {
+		t.Fatalf("并发竞争后必须保留 1 名活跃管理员,实际 %d (codes=%v errCodes=%v)", admins, codes, errCodes)
+	}
+	if !((codes[0] == http.StatusOK && codes[1] == http.StatusForbidden && errCodes[1] == ErrScopeDenied) ||
+		(codes[1] == http.StatusOK && codes[0] == http.StatusForbidden && errCodes[0] == ErrScopeDenied)) {
+		t.Fatalf("并发竞争应恰有一方成功、另一方 %s,实际 codes=%v errCodes=%v", ErrScopeDenied, codes, errCodes)
+	}
+}
+
+// TestGrants_AgentRestrictionsAndSameIdentity:验证 sameIdentity 区分 user/agent,
+// 且 agent 授权禁止 kind=acl、share 默认退为 token 且 exp_seconds 夹取 ≤ 3600。
+func TestGrants_AgentRestrictionsAndSameIdentity(t *testing.T) {
+	if sameIdentity("agent:alice", "user:alice") {
+		t.Fatal("sameIdentity 不应把 agent:alice 与 user:alice 视为同一主体")
+	}
+	if sameIdentity("agent:alice", "alice") {
+		t.Fatal("sameIdentity 不应把 agent:alice 与裸 alice 视为同一主体")
+	}
+	if !sameIdentity("alice", "user:alice") {
+		t.Fatal("sameIdentity 应将裸 alice 与 user:alice 视为同一用户")
+	}
+
+	h, _, svc := cpNewHandler(t)
+	now := time.Unix(1_700_000_000, 0)
+	h.Now = func() time.Time { return now }
+	h.ownerOf = func(string) (string, bool) { return "u-alice", true }
+	h.shares = &lifeSharesStub{owner: "u-alice"}
+	tok := cpToken(t, svc, "u-alice", "dev-g1").AccessToken
+
+	// agent 显式 kind=acl 必须 400
+	rec := cpDo(h, http.MethodPost, "/v1/grants",
+		`{"resource":"svc:node:echo","principal":"agent:a1","kind":"acl"}`, tok)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("agent 签发 acl 应 400,实际 %d %s", rec.Code, rec.Body.String())
+	}
+
+	// share 资源下 agent 默认 kind 必须为 token(非 acl),且 exp 夹取 ≤ 3600
+	rec = cpDo(h, http.MethodPost, "/v1/grants",
+		`{"resource":"share:s1","principal":"agent:a1","exp_seconds":9999}`, tok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("agent 签发 share token 应 200,实际 %d %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Kind string `json:"kind"`
+		Exp  int64  `json:"exp"`
+	}
+	cpJSON(t, rec, &out)
+	if out.Kind != "token" || out.Exp != now.Unix()+agentGrantMaxExpSeconds {
+		t.Fatalf("agent share 授权应为 kind=token 且 exp=%d,实际 %+v", now.Unix()+agentGrantMaxExpSeconds, out)
 	}
 }

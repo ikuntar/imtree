@@ -14,12 +14,14 @@ package adminapi
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 
 	"imtree/internal/audit"
 	"imtree/internal/auth"
+	"imtree/internal/store"
 )
 
 // lifeMinPassword 重置口令的最小长度(与 auth.SetPassword 同口径)。
@@ -122,10 +124,6 @@ func (h *Handler) disableUser(w http.ResponseWriter, r *http.Request, actor, id 
 		writeErr(w, e)
 		return
 	}
-	if e := h.lifeAcct(); e != nil {
-		writeErr(w, e)
-		return
-	}
 	var req struct {
 		Reason string `json:"reason"`
 	}
@@ -134,49 +132,32 @@ func (h *Handler) disableUser(w http.ResponseWriter, r *http.Request, actor, id 
 		return
 	}
 
+	// 自锁护栏:停用自己=立刻失去管理面入口(且凭证被吊销,无法自救)。
+	if actor == id {
+		writeErr(w, newErr(ErrScopeDenied, "不能停用自己的账号"))
+		return
+	}
 	ctx := r.Context()
-	role, disabled, found, err := h.admin.UserAdminMeta(ctx, id)
+	found, changed, devices, tokens, err := h.admin.DisableUserAtomic(ctx, id, h.now().Unix())
 	if err != nil {
-		writeErr(w, newErr(ErrInternal, "读取账号状态: %v", err))
+		if errors.Is(err, store.ErrLastAdmin) {
+			writeErr(w, newErr(ErrScopeDenied, "不能停用最后一个管理员"))
+			return
+		}
+		writeErr(w, newErr(ErrInternal, "停用账号: %v", err))
 		return
 	}
 	if !found {
 		writeErr(w, newErr(ErrNotFound, "用户不存在"))
 		return
 	}
-	if disabled {
+	if !changed {
 		// 幂等:状态未变就不重复吊销。重复吊销会把「本次撤销数」变成噪声,
 		// 客户端也无从判断是否真的执行了。
 		writeJSON(w, http.StatusOK, map[string]any{
 			"id": id, "disabled": true,
 			"revoked_devices": 0, "revoked_tokens": 0, "kicked": 0,
 		})
-		return
-	}
-	// 自锁护栏:停用自己=立刻失去管理面入口(且凭证被吊销,无法自救)。
-	if actor == id {
-		writeErr(w, newErr(ErrScopeDenied, "不能停用自己的账号"))
-		return
-	}
-	if role == "admin" {
-		n, e := h.admin.CountActiveAdmins(ctx)
-		if e != nil {
-			writeErr(w, newErr(ErrInternal, "统计管理员: %v", e))
-			return
-		}
-		if n <= 1 {
-			writeErr(w, newErr(ErrScopeDenied, "不能停用最后一个管理员"))
-			return
-		}
-	}
-
-	if _, _, err := h.admin.SetUserDisabled(ctx, id, true, h.now().Unix()); err != nil {
-		writeErr(w, newErr(ErrInternal, "停用账号: %v", err))
-		return
-	}
-	devices, tokens, err := h.acct.RevokeAllForUser(ctx, id)
-	if err != nil {
-		writeErr(w, mapAuthErr(err))
 		return
 	}
 	kicked := h.lifeKickUser(id, lifeKickCodeDisabled, lifeKickMsgDisabled)
@@ -277,6 +258,7 @@ func (h *Handler) resetUserPassword(w http.ResponseWriter, r *http.Request, acto
 		writeErr(w, mapAuthErr(err))
 		return
 	}
+	h.lifeKickUser(id, ErrTokenRevoked, "管理员已重置口令,请重新登录")
 	h.auditOp(actor, audit.ActionUserPassword, "user:"+id, true) // 只记「谁重置了谁」,绝不带明文
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": id, "password": pwd, "generated": generated,
@@ -307,43 +289,30 @@ func (h *Handler) setUserRole(w http.ResponseWriter, r *http.Request, actor, id 
 		return
 	}
 
+	if actor == id {
+		writeErr(w, newErr(ErrScopeDenied, "不能修改自己的角色"))
+		return
+	}
 	ctx := r.Context()
-	cur, disabled, found, err := h.admin.UserAdminMeta(ctx, id)
+	found, changed, err := h.admin.SetUserRoleAtomic(ctx, id, role)
 	if err != nil {
-		writeErr(w, newErr(ErrInternal, "读取账号状态: %v", err))
+		if errors.Is(err, store.ErrUserDisabled) {
+			writeErr(w, newErr(CodeBadRequest, "账号已停用,请先恢复再改角色"))
+			return
+		}
+		if errors.Is(err, store.ErrLastAdmin) {
+			writeErr(w, newErr(ErrScopeDenied, "不能降级最后一个管理员"))
+			return
+		}
+		writeErr(w, newErr(ErrInternal, "改角色: %v", err))
 		return
 	}
 	if !found {
 		writeErr(w, newErr(ErrNotFound, "用户不存在"))
 		return
 	}
-	// 停用账号的角色不生效(它也登不进来)→ 先恢复再改,避免出现
-	// 「已停用但角色是 admin」这种审计上说不清的中间态。
-	if disabled {
-		writeErr(w, newErr(CodeBadRequest, "账号已停用,请先恢复再改角色"))
-		return
-	}
-	if actor == id {
-		writeErr(w, newErr(ErrScopeDenied, "不能修改自己的角色"))
-		return
-	}
-	if cur == role { // 幂等:状态未变不落库、不落审计
+	if !changed { // 幂等:状态未变不落库、不落审计
 		writeJSON(w, http.StatusOK, map[string]any{"id": id, "role": role})
-		return
-	}
-	if cur == "admin" && role == "member" {
-		n, e := h.admin.CountActiveAdmins(ctx)
-		if e != nil {
-			writeErr(w, newErr(ErrInternal, "统计管理员: %v", e))
-			return
-		}
-		if n <= 1 {
-			writeErr(w, newErr(ErrScopeDenied, "不能降级最后一个管理员"))
-			return
-		}
-	}
-	if _, err := h.admin.SetUserRole(ctx, id, role); err != nil {
-		writeErr(w, newErr(ErrInternal, "改角色: %v", err))
 		return
 	}
 	h.auditOp(actor, audit.ActionUserRoleChange, "user:"+id, true)
@@ -380,7 +349,7 @@ func (h *Handler) kickUser(w http.ResponseWriter, r *http.Request, actor, id str
 		// 降级路径:只有按设备踢线面。已撤销设备没有活连接(踢它是空操作),
 		// 仍逐台调用:回执的 kicked 就是本次覆盖的设备数,与「按用户踢」口径一致。
 		for _, dev := range detail.Devices {
-			h.kicker.KickDevice(dev.ID)
+			h.kicker.KickDevice(id, dev.ID)
 			kicked++
 		}
 	}

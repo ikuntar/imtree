@@ -10,7 +10,8 @@
 #      ★ 两个 SQL 必须随二进制一起部署;只拷 imtreed 时空库首启必失败。
 #   3) config.json 放 /var/lib/imtree/config.json(不传 -config 时隐式读取),
 #      并显式写 schema_dir="/usr/local/share/imtree/db"(绝对路径,勿依赖 CWD):
-#        { "listen_addr": "0.0.0.0:8443", "data_dir": "/var/lib/imtree",
+#        { "listen_addr": "0.0.0.0:8443", "frame_addr": "0.0.0.0:8444",
+#          "node_addr": "0.0.0.0:8445", "data_dir": "/var/lib/imtree",
 #          "schema_dir": "/usr/local/share/imtree/db" }
 #   4) 首管理员(离线写库,先于 systemctl start;口令 ≥8 位,走环境变量避免 ps):
 #        sudo -u imtree env IMTREE_ADMIN_USER=root \
@@ -33,8 +34,10 @@ User=imtree
 Group=imtree
 WorkingDirectory=/var/lib/imtree
 ExecStart=/usr/local/bin/imtreed
-# Q7 拍板(2026-10-16):代码默认仅绑回环 127.0.0.1:8443;对外监听必须在配置
-# 文件里显式设置 listen_addr(如 0.0.0.0:8443),不依赖默认值暴露公网。
+# Q7 拍板(2026-10-16,H-3 收口):代码默认仅绑回环 127.0.0.1:8443(HTTP/WS)、
+# 127.0.0.1:8444(frame_addr)、127.0.0.1:8445(node_addr);对外监听必须在
+# config.json 显式设置(或通过 IMTREE_LISTEN_ADDR / IMTREE_FRAME_ADDR /
+# IMTREE_NODE_ADDR 覆盖),不依赖默认值暴露公网。
 Restart=on-failure
 RestartSec=2
 # 进程面收权(§安全基线:最小暴露)

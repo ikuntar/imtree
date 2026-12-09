@@ -48,18 +48,14 @@ func (s *Service) ListDevices(ctx context.Context, userID string) ([]DeviceInfo,
 // 「踢活跃会话」由调用方在成功后经 SessionKicker 尽力执行(auth 包不持有连接面)。
 func (s *Service) RevokeDevice(ctx context.Context, userID, deviceID string) error {
 	return s.store.InTx(ctx, func(tx *sql.Tx) error {
-		var owner string
+		var exists int
 		err := tx.QueryRowContext(ctx,
-			`SELECT user_id FROM devices WHERE id=?`, deviceID).Scan(&owner)
+			`SELECT 1 FROM devices WHERE user_id=? AND id=?`, userID, deviceID).Scan(&exists)
 		if errors.Is(err, sql.ErrNoRows) {
 			return newErr(ErrCodeNotAuthenticated, "设备不存在或未登记")
 		}
 		if err != nil {
 			return newErr(ErrCodeInternal, "查设备归属: %v", err)
-		}
-		if owner != userID {
-			// 与「设备不存在」同一错误口径:不区分「他人设备/不存在」,防枚举。
-			return newErr(ErrCodeNotAuthenticated, "设备不存在或未登记")
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE issued_tokens SET status='revoked'
 			WHERE user_id=? AND device_id=? AND status IN ('active','rotated')`,
@@ -70,7 +66,7 @@ func (s *Service) RevokeDevice(ctx context.Context, userID, deviceID string) err
 		// 无法区分「换过 token」与「已被吊销」。token_hash 置空仍是凭证失效的
 		// 判据,revoked=1 是持久语义位(重新登录时 UpsertDevice 会复位 0)。
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE devices SET token_hash='', revoked=1 WHERE id=?`, deviceID); err != nil {
+			`UPDATE devices SET token_hash='', revoked=1 WHERE user_id=? AND id=?`, userID, deviceID); err != nil {
 			return newErr(ErrCodeInternal, "清设备凭证: %v", err)
 		}
 		return nil

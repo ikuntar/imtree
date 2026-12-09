@@ -31,7 +31,7 @@ func WithLimiter(l *ratelimit.Limiter) Option {
 // 保持依赖解耦。未注入时不影响正确性——吊销已落 jti 黑名单,连接在下次
 // VerifyAccess 时自然失效(§3.1),只是不走「立即断连」的即时路径。
 type SessionKicker interface {
-	KickDevice(deviceID string)
+	KickDevice(userID, deviceID string)
 }
 
 // WithSessionKicker 注入会话踢线面(nil 安全:未注入即跳过即时踢线)。
@@ -42,6 +42,9 @@ func WithSessionKicker(k SessionKicker) Option {
 		// 不给装配层再加一个 Option。
 		if uk, ok := k.(UserKicker); ok {
 			h.ukicker = uk
+		}
+		if uek, ok := k.(UserExceptKicker); ok {
+			h.uekicker = uek
 		}
 	}
 }
@@ -167,7 +170,9 @@ type AdminStore interface {
 	ListAdminInvites(ctx context.Context, status string, limit int, cursor string) ([]store.AdminInviteRow, string, error)
 	ListAdminConvs(ctx context.Context, typ string, limit int, cursor string) ([]store.AdminConvRow, string, error)
 	SetUserDisabled(ctx context.Context, id string, disabled bool, now int64) (bool, bool, error)
+	DisableUserAtomic(ctx context.Context, id string, now int64) (found, changed bool, devices, tokens int, err error)
 	SetUserRole(ctx context.Context, id, role string) (bool, error)
+	SetUserRoleAtomic(ctx context.Context, id, role string) (found, changed bool, err error)
 	UserAdminMeta(ctx context.Context, id string) (role string, disabled, found bool, err error)
 	RevokeAllUserCredentials(ctx context.Context, id string) (devices int, tokens int, err error)
 	// ConvState 会话治理状态(冻结/解散);改名等写操作前判定。
@@ -187,4 +192,9 @@ type AccountAdmin interface {
 // 与 SessionKicker(按设备)分开声明:加方法到既有接口会破坏所有测试桩。
 type UserKicker interface {
 	KickUser(userID, code, message string) int
+}
+
+// UserExceptKicker 按用户踢除除指定设备外的全部活跃会话(改密保活发起端)。
+type UserExceptKicker interface {
+	KickUserExcept(userID, exceptDeviceID, code, message string) int
 }

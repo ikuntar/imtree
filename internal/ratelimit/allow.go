@@ -59,15 +59,19 @@ func (l *Limiter) ReportFailure(kind string, key string) (cooled bool) {
 	if !exists || r.MaxFails <= 0 {
 		return false
 	}
+	now := l.now()
 	ck := compositeKey(kind, key)
 	b, ok := l.buckets[ck]
 	if !ok {
-		b = &bucket{tokens: r.Cap, last: l.now()}
+		b = &bucket{tokens: r.Cap, last: now}
 		l.buckets[ck] = b
+	} else {
+		// 记录失败时刷新活跃时间,避免活跃失败计数在到达 MaxFails 前被回收
+		b.last = now
 	}
 	b.strikes++
 	if b.strikes >= r.MaxFails {
-		b.coolEnd = l.now().Add(r.CoolDown)
+		b.coolEnd = now.Add(r.CoolDown)
 		b.strikes = 0
 		return true
 	}

@@ -687,6 +687,10 @@ func (srv *Server) handleStreamOpen(sess *Session, f *frame.Frame) {
 		sess.Enqueue(errFromCode(ErrSvcNotFoundCode, "服务不存在: "+*p.ServiceID, f.RID))
 		return
 	}
+	if ent.RequiredScope != "" && sess.IsAgent() && !sess.HasScope(ent.RequiredScope) {
+		sess.Enqueue(errFromCode(ErrScopeDenied, "agent 缺少服务所需作用域 "+ent.RequiredScope, f.RID))
+		return
+	}
 	if !ent.Provider.Alive() {
 		sess.Enqueue(errFromCode(ErrNodeOfflineCode, "提供方离线,退避重连(§7)", f.RID))
 		return

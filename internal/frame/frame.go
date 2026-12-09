@@ -17,8 +17,9 @@ import (
 const (
 	Version       byte   = 0x01             // 帧头主版本(v1 冻结)
 	TransportID   byte   = 0x49             // 连接首字节协商:'I' = imtree v1 over 本帧格式
-	HeaderSize    int    = 8                // 帧头定长
-	MaxFrameBytes uint32 = 16 * 1024 * 1024 // 单帧上限 16MiB(含头,不含前缀)(§2.1)
+	HeaderSize           int    = 8                // 帧头定长
+	PreAuthMaxFrameBytes uint32 = 16 * 1024        // 鉴权前单帧上限 16KiB(H-2 防未认证大帧撑爆内存)
+	MaxFrameBytes        uint32 = 16 * 1024 * 1024 // 单帧上限 16MiB(含头,不含前缀)(§2.1)
 )
 
 // 错误码常量(§7 子集;只增不改)。供客户端/网关在自身日志与提示中复用同一码表,
@@ -145,6 +146,15 @@ func WriteFrame(w io.Writer, f *Frame) error {
 // 失败语义:前缀读不满/长度<HeaderSize/载荷读不满 → ErrBadFrame(断连);
 // 长度>16MiB → ErrFrameTooLarge(断连);流在帧首干净 EOF → io.EOF(正常关闭)。
 func ReadFrame(r io.Reader) (*Frame, error) {
+	return ReadFrameLimit(r, MaxFrameBytes)
+}
+
+// ReadFrameLimit 同 ReadFrame,但允许调用方指定更严的单帧上限 maxBytes
+// (如鉴权前传 PreAuthMaxFrameBytes;0 或超 MaxFrameBytes 时夹取为 MaxFrameBytes)。
+func ReadFrameLimit(r io.Reader, maxBytes uint32) (*Frame, error) {
+	if maxBytes == 0 || maxBytes > MaxFrameBytes {
+		maxBytes = MaxFrameBytes
+	}
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
 		if errors.Is(err, io.EOF) {
@@ -156,8 +166,8 @@ func ReadFrame(r io.Reader) (*Frame, error) {
 	if total < uint32(HeaderSize) {
 		return nil, fmt.Errorf("%w: 长度前缀 %d < 帧头 8", ErrBadFrame, total)
 	}
-	if total > MaxFrameBytes {
-		return nil, fmt.Errorf("%w: 帧长 %d > %d", ErrFrameTooLarge, total, MaxFrameBytes)
+	if total > maxBytes {
+		return nil, fmt.Errorf("%w: 帧长 %d > %d", ErrFrameTooLarge, total, maxBytes)
 	}
 	body := make([]byte, total)
 	if _, err := io.ReadFull(r, body); err != nil {

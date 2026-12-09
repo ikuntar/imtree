@@ -24,8 +24,11 @@ import (
 )
 
 // grantMaxExpSeconds 授权时效上限(拍板:L2 授权 2h,与委托凭证窗一致)。
-// 仅适用于 user/agent 型主体;conv 型见 grantConvDefaultExpSeconds。
-const grantMaxExpSeconds = 7200
+// 仅适用于 user 型主体;agent 型见 agentGrantMaxExpSeconds,conv 型见 grantConvDefaultExpSeconds。
+const (
+	grantMaxExpSeconds      = 7200
+	agentGrantMaxExpSeconds = 3600
+)
 
 // grantConvDefaultExpSeconds conv 型(服务分享到会话)默认时效=3650 天:
 // 产品语义「直到我撤销」;显式给正数按正数,0/负数回落到本默认值,不设上限。
@@ -147,10 +150,15 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 		writeErr(w, newErr(CodeBadRequest, "resource 须为 svc:<id> 或 share:<id>"))
 		return
 	}
-	// kind:目录类默认 acl(长期策略行),服务类保持 token(短时凭证)。
+	isAgent := strings.HasPrefix(req.Principal, "agent:")
+	if isAgent && strings.TrimSpace(strings.TrimPrefix(req.Principal, "agent:")) == "" {
+		writeErr(w, newErr(CodeBadRequest, "agent 型 principal 须为 agent:<id>"))
+		return
+	}
+	// kind:目录类默认 acl(长期策略行),服务类/agent 主体保持 token(短时凭证)。
 	kind := strings.TrimSpace(req.Kind)
 	if kind == "" {
-		if isShare {
+		if isShare && !isAgent {
 			kind = "acl"
 		} else {
 			kind = "token"
@@ -160,8 +168,12 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 		writeErr(w, newErr(CodeBadRequest, "kind 仅支持 token / acl"))
 		return
 	}
-	// principal 形态与时效:conv: 型=服务分享到会话(不套 2h 上限),user/agent 型
-	// 保持原样(≤2h 夹取,0/负数=上限)。
+	if isAgent && kind == "acl" {
+		writeErr(w, newErr(CodeBadRequest, "agent 主体禁止签发永久 acl 授权"))
+		return
+	}
+	// principal 形态与时效:conv: 型=服务分享到会话(不套 2h 上限),agent 型≤1h,
+	// user 型≤2h(0/负数=上限)。
 	conv := isConvPrincipal(req.Principal)
 	convID := strings.TrimPrefix(req.Principal, "conv:")
 	if conv {
@@ -171,6 +183,10 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 		}
 		if req.ExpSeconds <= 0 {
 			req.ExpSeconds = grantConvDefaultExpSeconds // 「直到我撤销」默认 3650 天
+		}
+	} else if isAgent {
+		if req.ExpSeconds <= 0 || req.ExpSeconds > agentGrantMaxExpSeconds {
+			req.ExpSeconds = agentGrantMaxExpSeconds // agent 越界夹取(≤1h)
 		}
 	} else if kind == "acl" {
 		req.ExpSeconds = 0 // 策略行不自动过期(exp=0;读路径按 kind='acl' 判)
@@ -302,9 +318,25 @@ func (h *Handler) revokeGrant(w http.ResponseWriter, r *http.Request, uid, id st
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "revoked": done})
 }
 
-// sameIdentity 身份归一比较(裸 uid / user:<id> / agent:<id> 双形态)。
+// parseIdentity 解析主体类别与 id(无 ':' 按 user 处理;未知前缀视为非法)。
+func parseIdentity(s string) (kind, id string, ok bool) {
+	i := strings.IndexByte(s, ':')
+	if i < 0 {
+		if s == "" {
+			return "", "", false
+		}
+		return "user", s, true
+	}
+	kind, id = s[:i], s[i+1:]
+	if id == "" || (kind != "user" && kind != "agent") {
+		return "", "", false
+	}
+	return kind, id, true
+}
+
+// sameIdentity 身份归一比较(要求主体类别一致,禁止 agent:alice 冒充 user:alice)。
 func sameIdentity(a, b string) bool {
-	na := strings.TrimPrefix(strings.TrimPrefix(a, "user:"), "agent:")
-	nb := strings.TrimPrefix(strings.TrimPrefix(b, "user:"), "agent:")
-	return na != "" && na == nb
+	ka, ida, oka := parseIdentity(a)
+	kb, idb, okb := parseIdentity(b)
+	return oka && okb && ka == kb && ida == idb
 }

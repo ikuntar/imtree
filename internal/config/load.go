@@ -17,6 +17,8 @@ import (
 func Default() *Config {
 	c := &Config{
 		ListenAddr: "127.0.0.1:8443", // Q7 拍板(2026-10-16):默认仅绑回环;部署对外监听须在配置文件显式设置 listen_addr(如 0.0.0.0:8443)
+		FrameAddr:  "127.0.0.1:8444", // 默认仅绑回环;IMTREE_FRAME_ADDR 或 config.json 可覆盖
+		NodeAddr:   "127.0.0.1:8445", // 默认仅绑回环;IMTREE_NODE_ADDR 或 config.json 可覆盖
 		MaxConns:   1024,             // 并发连接上限(新增 config 字段,需同步 PARAMS.md)
 		PerIPConns: 64,               // 每远端 IP 连接上限(需同步 PARAMS.md)
 		DataDir:    "/var/lib/imtree",
@@ -145,6 +147,12 @@ func Load(path string) (*Config, error) {
 	if v := os.Getenv("IMTREE_LISTEN_ADDR"); v != "" {
 		cfg.ListenAddr = v
 	}
+	if v := os.Getenv("IMTREE_FRAME_ADDR"); v != "" {
+		cfg.FrameAddr = v
+	}
+	if v := os.Getenv("IMTREE_NODE_ADDR"); v != "" {
+		cfg.NodeAddr = v
+	}
 
 	// 浏览器 HTTPS 口的外部证书(前端第三批 #10)。Certbot 续期脚本可直接用
 	// 环境变量指路,免改 config.json;两个变量分别覆盖各自字段,只设一个会在
@@ -183,8 +191,9 @@ const (
 
 // Validate 拒绝偏离 PARAMS 拍板下界的非法值(水位单调、TTL 正数、L1 窗合法)。
 func (c *Config) Validate() error {
-	if c.ListenAddr == "" || c.DataDir == "" {
-		return fmt.Errorf("config: listen_addr/data_dir 不能为空")
+	if strings.TrimSpace(c.ListenAddr) == "" || strings.TrimSpace(c.FrameAddr) == "" ||
+		strings.TrimSpace(c.NodeAddr) == "" || strings.TrimSpace(c.DataDir) == "" {
+		return fmt.Errorf("config: listen_addr/frame_addr/node_addr/data_dir 不能为空")
 	}
 	if !(c.Disk.WarnPercent < c.Disk.PredictAlertPct &&
 		c.Disk.PredictAlertPct < c.Disk.WriteProtectPct &&

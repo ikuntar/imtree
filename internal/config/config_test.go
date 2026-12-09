@@ -105,11 +105,16 @@ func TestDefault_PassesValidate(t *testing.T) {
 func TestLoad_NoFileFallsBackToDefaults(t *testing.T) {
 	t.Setenv("IMTREE_DATA_DIR", t.TempDir()) // 空目录 → 无 config.json
 	t.Setenv("IMTREE_LISTEN_ADDR", "")
+	t.Setenv("IMTREE_FRAME_ADDR", "")
+	t.Setenv("IMTREE_NODE_ADDR", "")
 	t.Setenv("IMTREE_TLS_CERT_FILE", "") // 前端第三批 #10:防宿主环境残留导致非 hermetic
 	t.Setenv("IMTREE_TLS_KEY_FILE", "")
 	c, err := Load("")
 	if err != nil {
 		t.Fatalf("Load(\"\") 无文件: %v", err)
+	}
+	if c.FrameAddr != "127.0.0.1:8444" || c.NodeAddr != "127.0.0.1:8445" {
+		t.Errorf("默认监听绑定偏离: frame=%q node=%q", c.FrameAddr, c.NodeAddr)
 	}
 	if c.Tokens.AccessTTL.Duration != 2*time.Hour || c.Disk.EmergencyPct != 96 {
 		t.Errorf("Load 结果偏离默认拍板值(access=%v, emergency=%d%%)",
@@ -127,6 +132,8 @@ func TestConfigValidateLowerBounds(t *testing.T) {
 		mutate func(c *Config)
 	}{
 		{"ListenAddr 空", func(c *Config) { c.ListenAddr = "" }},
+		{"FrameAddr 空", func(c *Config) { c.FrameAddr = "" }},
+		{"NodeAddr 空", func(c *Config) { c.NodeAddr = "" }},
 		{"DataDir 空", func(c *Config) { c.DataDir = "" }},
 		{"水位非严格单调", func(c *Config) { c.Disk.PredictAlertPct = c.Disk.WarnPercent }},
 		{"水位超 100", func(c *Config) { c.Disk.EmergencyPct = 101 }},
@@ -215,6 +222,10 @@ func TestConfigValidateLowerBoundsMatrix(t *testing.T) {
 	cases := []tc{
 		{"ListenAddr 空", func(c *Config) { c.ListenAddr = "" },
 			func(c *Config) { c.ListenAddr = ":8443" }},
+		{"FrameAddr 空", func(c *Config) { c.FrameAddr = "" },
+			func(c *Config) { c.FrameAddr = "127.0.0.1:8444" }},
+		{"NodeAddr 空", func(c *Config) { c.NodeAddr = "" },
+			func(c *Config) { c.NodeAddr = "127.0.0.1:8445" }},
 		{"DataDir 空", func(c *Config) { c.DataDir = "" },
 			func(c *Config) { c.DataDir = "/var/lib/imtree" }},
 		{"水位非严格单调", func(c *Config) { c.Disk.PredictAlertPct = c.Disk.WarnPercent },

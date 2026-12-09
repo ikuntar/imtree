@@ -10,6 +10,7 @@ package frame
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -44,6 +45,24 @@ func TestFrameValidateRequiredFields(t *testing.T) {
 		}, ErrBadFrame},
 		{"AUTH device_id 空串", func() error {
 			return (&AuthPayload{ProtoVersion: iptr(v), Method: sptr("password"), DeviceID: sptr("")}).Validate()
+		}, ErrBadFrame},
+		{"AUTH device_id 64 字符通过", func() error {
+			return (&AuthPayload{ProtoVersion: iptr(v), Method: sptr("password"), DeviceID: sptr(strings.Repeat("a", 64))}).Validate()
+		}, nil},
+		{"AUTH device_id node:n1 通过", func() error {
+			return (&AuthPayload{ProtoVersion: iptr(v), Method: sptr("node_cert"), DeviceID: sptr("node:n1")}).Validate()
+		}, nil},
+		{"AUTH device_id 65 字符超限", func() error {
+			return (&AuthPayload{ProtoVersion: iptr(v), Method: sptr("password"), DeviceID: sptr(strings.Repeat("a", 65))}).Validate()
+		}, ErrBadFrame},
+		{"AUTH device_id 含空格", func() error {
+			return (&AuthPayload{ProtoVersion: iptr(v), Method: sptr("password"), DeviceID: sptr("dev 1")}).Validate()
+		}, ErrBadFrame},
+		{"AUTH device_id 含 NUL", func() error {
+			return (&AuthPayload{ProtoVersion: iptr(v), Method: sptr("password"), DeviceID: sptr("dev\x001")}).Validate()
+		}, ErrBadFrame},
+		{"AUTH device_id 含换行", func() error {
+			return (&AuthPayload{ProtoVersion: iptr(v), Method: sptr("password"), DeviceID: sptr("dev\n1")}).Validate()
 		}, ErrBadFrame},
 		{"AUTH version 0", func() error {
 			return (&AuthPayload{ProtoVersion: iptr(0), Method: sptr("password"), DeviceID: sptr("d")}).Validate()
@@ -228,7 +247,7 @@ func TestFrameValidateRequiredFields(t *testing.T) {
 
 func authReqOK(p *AuthPayload) bool {
 	return p.ProtoVersion != nil && *p.ProtoVersion == int(Version) &&
-		ptrNonEmpty(p.Method) && ptrNonEmpty(p.DeviceID)
+		ptrNonEmpty(p.Method) && p.DeviceID != nil && validDeviceID(*p.DeviceID)
 }
 
 func authOKReqOK(p *AuthOKPayload) bool {

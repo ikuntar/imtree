@@ -98,6 +98,7 @@ func (s *Service) Rotate(ctx context.Context, refreshToken string) (*TokenPair, 
 	}
 	var pair *TokenPair
 	var authErr error // 吊销类裁决:须**随事务提交**后再返回(回滚会撤销吊销写)
+	kickCode, kickMsg := "", ""
 	err = s.store.InTx(ctx, func(tx *sql.Tx) error {
 		var status, family string
 		var sessionSince int64
@@ -116,6 +117,8 @@ func (s *Service) Rotate(ctx context.Context, refreshToken string) (*TokenPair, 
 			if err := s.revokeAllTx(ctx, tx, uid); err != nil {
 				return err
 			}
+			kickCode = string(ErrCodeTokenRevoked)
+			kickMsg = "refresh 重用(泄露信号),会话已吊销(TV-07)"
 			authErr = newErr(ErrCodeTokenRevoked, "refresh 重用(泄露信号),已吊销该用户全部会话(TV-07)")
 			return nil
 		case "revoked", "superseded":
@@ -126,6 +129,8 @@ func (s *Service) Rotate(ctx context.Context, refreshToken string) (*TokenPair, 
 			if err := s.revokeAllTx(ctx, tx, uid); err != nil {
 				return err
 			}
+			kickCode = string(ErrCodeTokenExpired)
+			kickMsg = "会话超 30 天,已强制重新登录"
 			authErr = newErr(ErrCodeTokenExpired, "会话累计超 30 天,强制重新登录(§3.1)")
 			return nil
 		}
@@ -153,6 +158,9 @@ func (s *Service) Rotate(ctx context.Context, refreshToken string) (*TokenPair, 
 		return nil, err
 	}
 	if authErr != nil {
+		if kickCode != "" && s.ukicker != nil {
+			s.ukicker.KickUser(uid, kickCode, kickMsg)
+		}
 		return nil, authErr // 吊销已随事务提交(TV-07/30 天路径)
 	}
 	return pair, nil
@@ -184,7 +192,7 @@ func (s *Service) Logout(ctx context.Context, userID, deviceID string) error {
 			return newErr(ErrCodeInternal, "吊销设备会话: %v", err)
 		}
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE devices SET token_hash='' WHERE id=?`, deviceID); err != nil {
+			`UPDATE devices SET token_hash='' WHERE user_id=? AND id=?`, userID, deviceID); err != nil {
 			return newErr(ErrCodeInternal, "清设备凭证: %v", err)
 		}
 		return nil
@@ -201,12 +209,19 @@ func (s *Service) VerifyAccess(ctx context.Context, token string) (*Claims, erro
 		return nil, newErr(ErrCodeNotAuthenticated, "非 access 凭证")
 	}
 	var status string
-	err = s.store.QueryRow(ctx, `SELECT status FROM issued_tokens WHERE jti=?`, claims.Jti).Scan(&status)
+	var disabled int
+	err = s.store.QueryRow(ctx, `SELECT t.status, u.disabled
+		FROM issued_tokens t
+		JOIN users u ON u.id = t.user_id
+		WHERE t.jti = ?`, claims.Jti).Scan(&status, &disabled)
 	if err == sql.ErrNoRows {
 		return nil, newErr(ErrCodeTokenRevoked, "凭证不存在或已吊销")
 	}
 	if err != nil {
 		return nil, newErr(ErrCodeInternal, "查凭证: %v", err)
+	}
+	if disabled != 0 {
+		return nil, ErrAccountDisabled
 	}
 	if status != "active" {
 		return nil, newErr(ErrCodeTokenRevoked, "凭证状态 %s", status)

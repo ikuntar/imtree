@@ -47,8 +47,12 @@ var grantPerms = map[string]bool{
 	"file:read": true, "file:write": true, "dav:mount": true,
 }
 
-// principalCandidates 判定候选:裸身份与规范 user: 前缀各一(调用方两种形态都可能出现)。
+// principalCandidates 判定候选:agent:<id> 保持原样(绝不合成 user:agent:...);
+// 其余主体给裸身份与规范 user: 前缀各一。
 func principalCandidates(p string) (string, string) {
+	if strings.HasPrefix(p, "agent:") {
+		return p, p
+	}
 	norm := "user:" + strings.TrimPrefix(p, "user:")
 	return p, norm
 }
@@ -142,6 +146,15 @@ func (d *DB) InsertGrantKind(ctx context.Context, id, principal, resource, perm,
 	// conv 型主体必须带会话 id(空 id 无法做成员判定,拒绝入库)。
 	if strings.HasPrefix(principal, "conv:") && strings.TrimPrefix(principal, "conv:") == "" {
 		return errors.New("store: conv 型 principal 缺会话 id")
+	}
+	// agent 型主体必须带 agent id,且禁止写入永久 acl 授权(H-7)。
+	if strings.HasPrefix(principal, "agent:") {
+		if strings.TrimSpace(strings.TrimPrefix(principal, "agent:")) == "" {
+			return errors.New("store: agent 型 principal 缺 agent id")
+		}
+		if kind == "acl" {
+			return errors.New("store: agent 主体禁止写入 acl 永久授权")
+		}
 	}
 	cnf, err := NormalizeCnfPubkey(cnfPubkey)
 	if err != nil {
@@ -256,16 +269,28 @@ func scanGrantRows(rows *sql.Rows) ([]GrantRow, error) {
 // cnf 与时间语义对两类行一致。同一 (principal,resource,perm) 可有多行(如一条
 // 不绑定 + 一条绑定),逐行判定,任一行放行即 true。
 func (d *DB) CheckGrant(ctx context.Context, principal, resource, perm, devicePubkey string, now int64) (bool, error) {
-	p, norm := principalCandidates(principal)
-	// 成员判定的候选 uid:规范候选去 user: 前缀(conversation_members 存裸 uid)。
-	uid := strings.TrimPrefix(norm, "user:")
-	rows, err := d.Query(ctx, `SELECT COALESCE(g.cnf_pubkey,'') FROM grants g
-		WHERE g.resource=? AND g.perm=? AND g.revoked=0 AND (g.kind='acl' OR g.exp>?)
-		  AND (g.principal IN (?,?)
-		       OR (g.principal LIKE 'conv:%' AND EXISTS (
-		            SELECT 1 FROM conversation_members m
-		            WHERE m.conv_id=substr(g.principal,6) AND m.user_id=?)))`,
-		resource, perm, now, p, norm, uid)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if strings.HasPrefix(principal, "agent:") {
+		// agent 仅匹配直授非 acl 未过期行(不走 conv:% 成员匹配,也不吃 acl)。
+		rows, err = d.Query(ctx, `SELECT COALESCE(g.cnf_pubkey,'') FROM grants g
+			WHERE g.resource=? AND g.perm=? AND g.revoked=0 AND g.kind!='acl' AND g.exp>?
+			  AND g.principal=?`,
+			resource, perm, now, principal)
+	} else {
+		p, norm := principalCandidates(principal)
+		// 成员判定的候选 uid:规范候选去 user: 前缀(conversation_members 存裸 uid)。
+		uid := strings.TrimPrefix(norm, "user:")
+		rows, err = d.Query(ctx, `SELECT COALESCE(g.cnf_pubkey,'') FROM grants g
+			WHERE g.resource=? AND g.perm=? AND g.revoked=0 AND (g.kind='acl' OR g.exp>?)
+			  AND (g.principal IN (?,?)
+			       OR (g.principal LIKE 'conv:%' AND EXISTS (
+			            SELECT 1 FROM conversation_members m
+			            WHERE m.conv_id=substr(g.principal,6) AND m.user_id=?)))`,
+			resource, perm, now, p, norm, uid)
+	}
 	if err != nil {
 		return false, err
 	}

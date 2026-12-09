@@ -82,8 +82,13 @@ func (a *AuthAdapter) authAgent(ctx context.Context, p *frame.AuthPayload) (*api
 	}
 	exp := time.Unix(claims.Exp, 0).UTC().Format(time.RFC3339)
 	return &api.AuthenticateResult{
-		AuthResult: api.AuthResult{UserID: claims.Sub, ExpiresAt: exp}, // agent:<id>
-		OK:         &frame.AuthOKPayload{ExpiresAt: &exp},              // 复用现 agent 凭证,不换新
+		AuthResult: api.AuthResult{
+			UserID:    claims.Sub,
+			ExpiresAt: exp,
+			IsAgent:   true,
+			Scopes:    append([]string(nil), claims.Scope...),
+		}, // agent:<id>
+		OK: &frame.AuthOKPayload{ExpiresAt: &exp}, // 复用现 agent 凭证,不换新
 	}, nil
 }
 
@@ -162,6 +167,8 @@ func (a *AuthAdapter) authAccessToken(ctx context.Context, p *frame.AuthPayload,
 			AuthResult: api.AuthResult{UserID: "user:" + uid, ExpiresAt: exp},
 			OK:         &frame.AuthOKPayload{ExpiresAt: &exp}, // 复用现 access,不换新对
 		}, nil
+	} else if auth.CodeOf(err) == auth.ErrCodeAccountDisabled {
+		return nil, err
 	}
 	pair, err := a.Svc.Rotate(ctx, p.Token) // refresh 续期(§3.1 滑动)
 	if err != nil {

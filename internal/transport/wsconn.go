@@ -5,11 +5,14 @@
 package transport
 
 import (
+	"errors"
 	"net"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"imtree/internal/frame"
 )
 
 type wsConn struct {
@@ -30,6 +33,9 @@ func (c *wsConn) Read(p []byte) (int, error) {
 	for len(c.buf) == 0 {
 		mt, b, err := c.ws.ReadMessage()
 		if err != nil {
+			if errors.Is(err, websocket.ErrReadLimit) {
+				return 0, frame.ErrFrameTooLarge
+			}
 			return 0, err
 		}
 		if mt != websocket.BinaryMessage {
@@ -66,3 +72,6 @@ func (c *wsConn) RemoteAddr() net.Addr { return c.ws.RemoteAddr() }
 // api 会话层的读/写超时经此生效,与裸 TCP 同语义)。
 func (c *wsConn) SetReadDeadline(t time.Time) error  { return c.ws.SetReadDeadline(t) }
 func (c *wsConn) SetWriteDeadline(t time.Time) error { return c.ws.SetWriteDeadline(t) }
+
+// SetReadLimit 调整底层 WS 单消息读上限(鉴权前收紧为 PreAuthMaxFrameBytes,鉴权后放宽)。
+func (c *wsConn) SetReadLimit(n int64) { c.ws.SetReadLimit(n) }

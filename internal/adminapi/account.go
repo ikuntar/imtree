@@ -75,7 +75,7 @@ func (h *Handler) revokeDevice(w http.ResponseWriter, r *http.Request, uid, curD
 		return
 	}
 	if h.kicker != nil { // 尽力即时踢线;未注入则靠 jti 黑名单在下次校验时失效
-		h.kicker.KickDevice(target)
+		h.kicker.KickDevice(uid, target)
 	}
 	h.auditOp(uid, audit.ActionAdminOp, "device:"+target+":revoke", true)
 	writeJSON(w, http.StatusOK, map[string]any{"id": target, "status": "revoked"})
@@ -102,6 +102,9 @@ func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request, uid, cu
 	if err := h.cred.ChangePassword(r.Context(), uid, curDevice, req.OldPassword, req.NewPassword); err != nil {
 		writeErr(w, mapAuthErr(err)) // 旧口令错 → auth.ErrUserNotFound → 401(§7 同登录口径)
 		return
+	}
+	if h.uekicker != nil {
+		h.uekicker.KickUserExcept(uid, curDevice, ErrTokenRevoked, "密码已修改,请重新登录")
 	}
 	h.auditOp(uid, audit.ActionAdminOp, "user:"+uid+":password-change", true)
 	writeJSON(w, http.StatusOK, map[string]any{"user_id": uid, "status": "changed"})

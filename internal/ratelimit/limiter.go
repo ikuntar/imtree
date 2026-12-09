@@ -13,13 +13,9 @@ type bucket struct {
 	coolEnd time.Time // 冷却截止时刻(零值 = 未冷却)
 }
 
-// expired 判断空桶是否可回收:冷却中、或仍有 >=1 可用令牌,均不回收;
-// 否则闲置超过 IdleTTL 即回收。
+// expired 判断桶是否可回收:冷却中不回收;否则闲置超过 IdleTTL 即回收。
 func (b *bucket) expired(now time.Time, r Rule) bool {
 	if now.Before(b.coolEnd) {
-		return false
-	}
-	if b.tokens >= 1 {
 		return false
 	}
 	return now.Sub(b.last) > r.idleTTL()

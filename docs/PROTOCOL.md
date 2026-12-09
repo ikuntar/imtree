@@ -92,7 +92,7 @@ offset  size  field     说明
 | username | string | method=password 时必填 |
 | password | string | 仅 password:走 TLS 信道,服务端校验后换 L2 |
 | token | string | access/L1/agent 凭证(JWT EdDSA 或 PASETO v4.public,§3) |
-| device_id* | string | 设备标识;L1/agent 首用绑定时写入 |
+| device_id* | string | 设备标识(≤64 字符,禁止空白/控制字符);L1/agent 首用绑定时写入 |
 | proof | object | 首用绑定:临时公钥+签名自证(DPoP 式,§3.2) |
 | client_caps | object | 可选能力声明(v1 保留空对象) |
 

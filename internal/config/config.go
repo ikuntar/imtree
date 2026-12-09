@@ -39,6 +39,8 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 // Config 全量配置树;Load() 给出与 PARAMS.md 一致的默认值。
 type Config struct {
 	ListenAddr string `json:"listen_addr"`  // 监听绑定(Q7 拍板:默认 127.0.0.1:8443 仅回环,部署显式配置对外)
+	FrameAddr  string `json:"frame_addr"`   // 帧 TCP 监听绑定(默认 127.0.0.1:8444 仅回环)
+	NodeAddr   string `json:"node_addr"`    // 节点隧道 mTLS 监听绑定(默认 127.0.0.1:8445 仅回环)
 	MaxConns   int    `json:"max_conns"`    // 并发连接上限(0=不限;新增 config 字段,需同步 PARAMS.md)
 	PerIPConns int    `json:"per_ip_conns"` // 每远端 IP 连接上限(0=不限;需同步 PARAMS.md)
 

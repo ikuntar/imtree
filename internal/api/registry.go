@@ -133,7 +133,9 @@ type Session struct {
 	mu           sync.RWMutex
 	userID       string
 	deviceID     string
-	devicePubkey string // 设备公钥(cnf;可选,来源 AuthResult.DevicePubkey)
+	devicePubkey string          // 设备公钥(cnf;可选,来源 AuthResult.DevicePubkey)
+	isAgent      bool            // 是否 agent 主体(H-7)
+	scopes       map[string]bool // agent 作用域集(H-7)
 	authed       bool
 
 	// remoteIP 建连时的远端 IP(transport 层连接自带 RemoteAddr;假连接为空)。
@@ -207,6 +209,38 @@ func (s *Session) markAuthed(userID, deviceID, devicePubkey string) {
 	s.mu.Unlock()
 	s.noteInbound()    // 鉴权帧即入站活动
 	s.startHeartbeat() // 服务端主动心跳(鉴权成功才起,见 heartbeat.go)
+}
+
+func (s *Session) setAgentScopes(isAgent bool, scopes []string) {
+	s.mu.Lock()
+	s.isAgent = isAgent
+	if len(scopes) > 0 {
+		m := make(map[string]bool, len(scopes))
+		for _, sc := range scopes {
+			m[sc] = true
+		}
+		s.scopes = m
+	} else {
+		s.scopes = nil
+	}
+	s.mu.Unlock()
+}
+
+// IsAgent 返回会话是否属于 agent 主体。
+func (s *Session) IsAgent() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.isAgent || strings.HasPrefix(s.userID, "agent:")
+}
+
+// HasScope 校验当前会话是否拥有指定作用域(普通用户恒为 true)。
+func (s *Session) HasScope(scope string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !(s.isAgent || strings.HasPrefix(s.userID, "agent:")) {
+		return true
+	}
+	return s.scopes != nil && s.scopes[scope]
 }
 
 func (s *Session) countUnknown() {
@@ -405,14 +439,30 @@ func (s *Session) wakeUp() {
 
 // __APPEND_REGISTRY__
 
-// KickDevice 立即关闭某设备当前在线连接(管理端撤销设备;满足
-// adminapi.SessionKicker)。找不到=已离线,静默。
-func (r *Registry) KickDevice(deviceID string) {
-	// 管理端只给 device_id(不知道 user),按后缀扫一遍;设备数很小。
+// userKeys 生成用户键候选(裸 uid ↔ user:<id>;agent:<id> 不衍生 user:agent:*)。
+func userKeys(userID string) []string {
+	if userID == "" {
+		return nil
+	}
+	keys := []string{userID}
+	if strings.HasPrefix(userID, "user:") {
+		keys = append(keys, strings.TrimPrefix(userID, "user:"))
+	} else if !strings.Contains(userID, ":") {
+		keys = append(keys, "user:"+userID)
+	}
+	return keys
+}
+
+// KickDevice 立即关闭某用户指定设备当前在线连接(管理端撤销设备/登出;满足
+// adminapi.SessionKicker)。按 userID+deviceID 精确查表,防不同用户同 device_id 误踢。
+func (r *Registry) KickDevice(userID, deviceID string) {
+	if userID == "" || deviceID == "" {
+		return
+	}
 	r.mu.RLock()
 	var s *Session
-	for k, sess := range r.devices {
-		if strings.HasSuffix(k, "\x00"+deviceID) {
+	for _, k := range userKeys(userID) {
+		if sess := r.devices[deviceKey(k, deviceID)]; sess != nil {
 			s = sess
 			break
 		}
@@ -428,18 +478,24 @@ func (r *Registry) KickDevice(deviceID string) {
 // code 由调用方给:停用=ERR_ACCOUNT_DISABLED(凭证已吊销,不应重连),排障踢线=
 // ERR_SESSION_SUPERSEDED(凭证仍在,可重连)。
 func (r *Registry) KickUser(userID, code, message string) int {
+	return r.kickUser(userID, "", code, message)
+}
+
+// KickUserExcept 关闭某用户除 exceptDeviceID 外的全部在线连接(改密保活发起设备)。
+func (r *Registry) KickUserExcept(userID, exceptDeviceID, code, message string) int {
+	return r.kickUser(userID, exceptDeviceID, code, message)
+}
+
+func (r *Registry) kickUser(userID, exceptDeviceID, code, message string) int {
 	// 注册表的 user 轴键是 principal("user:<id>",见 markAuthed),而管理端传的是
 	// 裸 uid。两种写法都要认,否则踢线静默变成 0(2026-10-29 定点复现发现)。
-	keys := []string{userID}
-	if strings.HasPrefix(userID, "user:") {
-		keys = append(keys, strings.TrimPrefix(userID, "user:"))
-	} else {
-		keys = append(keys, "user:"+userID)
-	}
 	seen := map[*Session]bool{}
 	var sessions []*Session
-	for _, k := range keys {
+	for _, k := range userKeys(userID) {
 		for _, s := range r.SessionsOf(k) {
+			if exceptDeviceID != "" && s.DeviceID() == exceptDeviceID {
+				continue
+			}
 			if !seen[s] {
 				seen[s] = true
 				sessions = append(sessions, s)

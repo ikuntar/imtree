@@ -551,6 +551,9 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request, uid, deviceID s
 		writeErr(w, mapAuthErr(err))
 		return
 	}
+	if h.kicker != nil {
+		h.kicker.KickDevice(uid, deviceID)
+	}
 	h.auditOp(uid, audit.ActionLogout, "device:"+deviceID, true)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "logged_out"})
 }

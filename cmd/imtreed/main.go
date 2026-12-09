@@ -56,7 +56,10 @@ func overrideRule(rules map[string]ratelimit.Rule, kind, v string) {
 		return
 	}
 	r := rules[kind]
-	r.Cap, r.Per, r.Period = float64(n), float64(n), time.Minute
+	if r.Period <= 0 {
+		r.Period = time.Minute
+	}
+	r.Cap, r.Per = float64(n), float64(n)
 	rules[kind] = r
 }
 
@@ -184,6 +187,8 @@ func run() error {
 		return err
 	}
 	apiSrv := api.NewServer(adapters.NewStoreAdapter(db), adapters.NewAuthAdapter(authSvc, db))
+	// H-6 TV-07:refresh 重用触发全会话吊销时同步踢掉在线帧会话
+	authSvc.SetUserKicker(apiSrv.Registry())
 	// M-5:附件上限读配置(config.Messages.AttachmentsMax,缺省 8),不在 api 层硬编码。
 	apiSrv.SetAttachmentsMax(cfg.Messages.AttachmentsMax)
 	apiSrv.SetRetractWindow(int64(cfg.Tokens.RetractWindow.Duration / time.Second)) // G-14:作者撤回窗口
@@ -208,6 +213,20 @@ func run() error {
 	overrideRule(rules, ratelimit.KindLogin, os.Getenv("IMTREE_LIMIT_LOGIN"))
 	overrideRule(rules, ratelimit.KindHTTP, os.Getenv("IMTREE_LIMIT_HTTP"))
 	lim := ratelimit.New(rules)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		t := time.NewTicker(5 * time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				lim.Recycle()
+			}
+		}
+	}()
 	auditor, err := audit.New(audit.NewSQLStore(db.RawDB()))
 	if err != nil {
 		return err
@@ -434,11 +453,8 @@ func run() error {
 		}
 	}()
 
-	// 帧会话 TCP 监听(PROTOCOL §1;默认 :8444,IMTREE_FRAME_ADDR 覆盖)
-	frameAddr := os.Getenv("IMTREE_FRAME_ADDR")
-	if frameAddr == "" {
-		frameAddr = ":8444"
-	}
+	// 帧会话 TCP 监听(PROTOCOL §1;默认 127.0.0.1:8444,config/IMTREE_FRAME_ADDR 覆盖)
+	frameAddr := cfg.FrameAddr
 	tcpSrv := transport.NewTCPServer(apiSrv)
 	tcpSrv.SetLimiter(lim)                             // 连接限速(KindConn,远端 IP)
 	tcpSrv.SetConnLimits(cfg.MaxConns, cfg.PerIPConns) // 并发连接上限(config 拍板)
@@ -452,17 +468,14 @@ func run() error {
 		}
 	}()
 
-	// 节点隧道监听(PROTOCOL §6;默认 :8445,IMTREE_NODE_ADDR 覆盖):
+	// 节点隧道监听(PROTOCOL §6;默认 127.0.0.1:8445,config/IMTREE_NODE_ADDR 覆盖):
 	// TLS 接入→yamux 会话→控制流跑标准帧会话(node=agent 身份,哑管道)。
 	//
 	// 安全红线三:节点口单独克隆一份 tls.Config 开 mTLS——
 	// ClientAuth=RequireAndVerifyClientCert + ClientCAs=自家根池,节点必须出示
 	// 本 CA 签的客户端叶(EKU ClientAuth)才能完成握手;口令(AUTH password)
 	// 降为第二因子。HTTP/帧口不受影响,仍纯服务端证书。
-	nodeAddr := os.Getenv("IMTREE_NODE_ADDR")
-	if nodeAddr == "" {
-		nodeAddr = ":8445"
-	}
+	nodeAddr := cfg.NodeAddr
 	nodeTLS := tlsCfg.Clone()
 	nodeTLS.ClientAuth = tls.RequireAndVerifyClientCert
 	nodeTLS.ClientCAs = ca.RootCertPool()

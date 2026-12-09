@@ -21,7 +21,11 @@ import (
 // heartbeatSeconds §2.3 已废弃:实际值由 heartbeatInterval() 决定并实时下发。
 // 保留常量仅为兼容旧引用(装配/测试注入用 heartbeatInterval),新代码不要读它。
 // PARAMS 未钉死 → 用文档示意 25,主会话接线时可改。
-const heartbeatSeconds = 15
+const (
+	heartbeatSeconds = 15
+	negotiateTimeout = 10 * time.Second
+	authTimeout      = 15 * time.Second
+)
 
 // msgACK §11 MSG_ACK 载荷(§2.3 冻结字段:client_msg_id/seq/conv_id/status/msg_ts)。
 type msgACK struct {
@@ -111,13 +115,30 @@ func (srv *Server) ServeConn(conn Conn) *Session {
 	}
 	go sess.writeLoop()
 
+	authDeadline := time.Now().Add(authTimeout)
 	for {
-		// 每帧前设读 deadline(3×heartbeat_interval,slowloris/半开防护);连接
-		// 不带截止期能力(测试假连接)则跳过,不影响既有行为。
-		if dc, ok := conn.(deadlineConn); ok {
-			_ = dc.SetReadDeadline(time.Now().Add(readTimeout()))
+		authed := sess.IsAuthenticated()
+		if !authed && time.Now().After(authDeadline) {
+			return sess
 		}
-		f, err := frame.ReadFrame(conn)
+		// 每帧前设读 deadline(3×heartbeat_interval,slowloris/半开防护);未鉴权时
+		// 额外受 authDeadline(15s)封顶。连接不支持截止期能力(测试假连接)则跳过。
+		if dc, ok := conn.(deadlineConn); ok {
+			dl := time.Now().Add(readTimeout())
+			if !authed && authDeadline.Before(dl) {
+				dl = authDeadline
+			}
+			_ = dc.SetReadDeadline(dl)
+		}
+		var (
+			f   *frame.Frame
+			err error
+		)
+		if authed {
+			f, err = frame.ReadFrame(conn)
+		} else {
+			f, err = frame.ReadFrameLimit(conn, frame.PreAuthMaxFrameBytes)
+		}
 		if err != nil {
 			if err != io.EOF {
 				// §7:坏帧/超限 → 回 ERR 后断连;帧头版本不符 → 只断连不回 ERR
@@ -139,6 +160,10 @@ func (srv *Server) ServeConn(conn Conn) *Session {
 // 不等时回帧边界必然失同步,唯一安全动作=断连。WS 绑定的"首条二进制消息"由
 // cmd 层包装成同样的字节流后复用本函数(字节级同构,§1)。
 func negotiateTransport(conn Conn) error {
+	dc, hasDL := conn.(deadlineConn)
+	if hasDL {
+		_ = dc.SetReadDeadline(time.Now().Add(negotiateTimeout))
+	}
 	var b [1]byte
 	if _, err := io.ReadFull(conn, b[:]); err != nil {
 		return err
@@ -146,8 +171,15 @@ func negotiateTransport(conn Conn) error {
 	if b[0] != frame.TransportID {
 		return frame.ErrTransportMismatch
 	}
+	if hasDL {
+		_ = dc.SetWriteDeadline(time.Now().Add(negotiateTimeout))
+	}
 	if _, err := conn.Write(b[:]); err != nil {
 		return err
+	}
+	if hasDL {
+		_ = dc.SetReadDeadline(time.Time{})
+		_ = dc.SetWriteDeadline(time.Time{})
 	}
 	return nil
 }
@@ -191,6 +223,23 @@ func (srv *Server) dispatch(sess *Session, f *frame.Frame) {
 		sess.Enqueue(errFromCode(ErrNotAuthenticated,
 			"§3.2:AUTH 成功前禁止发送其他帧", f.RID))
 		return
+	}
+	if sess.IsAgent() {
+		switch f.Type {
+		case frame.TypeMsg, frame.TypePull, frame.TypeNote:
+			if !sess.HasScope("msg:send") {
+				sess.Enqueue(errFromCode(ErrScopeDenied, "agent 缺少 msg:send 作用域", f.RID))
+				return
+			}
+		case frame.TypeStreamOpen, frame.TypeClose, frame.TypeSvcList, frame.TypeData:
+			if !sess.HasScope("svc:connect") {
+				sess.Enqueue(errFromCode(ErrScopeDenied, "agent 缺少 svc:connect 作用域", f.RID))
+				return
+			}
+		case frame.TypeGrpAdd, frame.TypeGrpKick, frame.TypeGrpLeave, frame.TypeSvcReg:
+			sess.Enqueue(errFromCode(ErrScopeDenied, "agent 无权执行群管理或节点注册", f.RID))
+			return
+		}
 	}
 	switch f.Type {
 	case frame.TypeMsg:
@@ -326,7 +375,11 @@ func (srv *Server) handleAuth(sess *Session, f *frame.Frame) {
 	// 已认证:actor=user:<uid>(schema 语义,Q9)。
 	srv.auditLogin(audit.UserActor(res.UserID), ActionLoginOk)
 
+	sess.setAgentScopes(res.IsAgent, res.Scopes)
 	sess.markAuthed(res.UserID, *p.DeviceID, res.DevicePubkey)
+	if rlc, ok := sess.conn.(readLimitConn); ok {
+		rlc.SetReadLimit(int64(frame.MaxFrameBytes) + 64)
+	}
 	srv.registry.Add(sess)
 	if old := srv.registry.attachDevice(*p.DeviceID, sess); old != nil {
 		// 顶号:旧连接收 ERR_SESSION_SUPERSEDED 后被服务端关闭(§3.4;

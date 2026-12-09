@@ -123,9 +123,9 @@ func (w *WSServer) Handler() http.HandlerFunc {
 		if err != nil {
 			return // Upgrade 已写错误响应
 		}
-		// 读上限:单帧 16MiB + 长度前缀 + 头部余量(§2.1 超限帧在适配器之上
-		// 由 frame.ReadFrame 判 ERR_FRAME_TOO_LARGE;WS 层只防爆内存)。
-		ws.SetReadLimit(int64(frame.MaxFrameBytes) + 64)
+		// 鉴权前读上限收紧为 PreAuthMaxFrameBytes + 头部余量,防未认证大帧撑爆内存;
+		// 鉴权通过后由会话层通过 wsConn.SetReadLimit 放宽至 MaxFrameBytes。
+		ws.SetReadLimit(int64(frame.PreAuthMaxFrameBytes) + 64)
 
 		w.mu.Lock()
 		w.conns[ws] = struct{}{}

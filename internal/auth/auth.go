@@ -24,11 +24,17 @@ type Store interface {
 
 // Service 凭证服务(L1/L2/邀请/设备四条路径共用一个实例)。
 type Service struct {
-	store  Store
-	cfg    *config.Config
-	Sign   func(payload []byte) (kid string, sig []byte, err error) // 密钥环当前签发密钥(pki.KeyRing.Sign 适配)
-	Now    func() time.Time                                         // 时钟注入位(测试拨时钟;生产=time.Now)
-	verify verifyFn                                                 // 验签抽象(kid→Ed25519 公钥)
+	store   Store
+	cfg     *config.Config
+	Sign    func(payload []byte) (kid string, sig []byte, err error) // 密钥环当前签发密钥(pki.KeyRing.Sign 适配)
+	Now     func() time.Time                                         // 时钟注入位(测试拨时钟;生产=time.Now)
+	verify  verifyFn                                                 // 验签抽象(kid→Ed25519 公钥)
+	ukicker interface{ KickUser(userID, code, message string) int }  // 可选:重用/超期吊销时即时踢线
+}
+
+// SetUserKicker 注入按用户踢线面(可选;生产=api.Registry)。
+func (s *Service) SetUserKicker(k interface{ KickUser(userID, code, message string) int }) {
+	s.ukicker = k
 }
 
 // NewService 装配;verify 传 pki.KeyRing.Verify。cfg 为 nil 时用 Default()。

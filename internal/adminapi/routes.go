@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"imtree/internal/auth"
 	"imtree/internal/ratelimit"
 	"net/http"
 	"strings"
@@ -267,13 +268,19 @@ func (h *Handler) requireAdmin(ctx context.Context, r *http.Request) (string, *A
 		return "", newErr(ErrNotAuthenticated, "缺少 Authorization: Bearer 凭证(§3.1)")
 	}
 	claims, err := h.cred.VerifyAccess(ctx, token)
-	if err != nil || claims == nil {
+	if err != nil {
+		if auth.CodeOf(err) == auth.ErrCodeAccountDisabled {
+			return "", mapAuthErr(err)
+		}
 		return "", newErr(ErrNotAuthenticated, "凭证无效或已过期(§3.1)")
 	}
-	uid := strings.TrimPrefix(claims.Sub, "user:")
-	if uid == "" {
+	if claims == nil {
+		return "", newErr(ErrNotAuthenticated, "凭证无效或已过期(§3.1)")
+	}
+	if !strings.HasPrefix(claims.Sub, "user:") || len(claims.Sub) <= len("user:") {
 		return "", newErr(ErrNotAuthenticated, "凭证主体非法")
 	}
+	uid := strings.TrimPrefix(claims.Sub, "user:")
 	var role string
 	err = h.users.QueryRow(ctx, `SELECT role FROM users WHERE id=?`, uid).Scan(&role)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -297,7 +304,13 @@ func (h *Handler) requireUser(r *http.Request) (uid, deviceID string, e *APIErro
 		return "", "", newErr(ErrNotAuthenticated, "缺少 Authorization: Bearer <L2 token>")
 	}
 	claims, err := h.cred.VerifyAccess(r.Context(), token)
-	if err != nil || claims == nil {
+	if err != nil {
+		if auth.CodeOf(err) == auth.ErrCodeAccountDisabled {
+			return "", "", mapAuthErr(err)
+		}
+		return "", "", newErr(ErrNotAuthenticated, "凭证无效或已过期(§3.1)")
+	}
+	if claims == nil {
 		return "", "", newErr(ErrNotAuthenticated, "凭证无效或已过期(§3.1)")
 	}
 	if !strings.HasPrefix(claims.Sub, "user:") || len(claims.Sub) <= len("user:") {

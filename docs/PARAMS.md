@@ -21,6 +21,7 @@
 
 ## 平台(Q7)
 - 手机默认=原生 APK 小客户端(Go 核 + foreground service specialUse,绑定 127.0.0.1);targetSdk 37 前评估 ACCESS_LOCAL_NETWORK;Termux 仅入高级用户文档
+- 监听绑定(Q7/H-3):`listen_addr`(默认 `127.0.0.1:8443`)、`frame_addr`(默认 `127.0.0.1:8444`)、`node_addr`(默认 `127.0.0.1:8445`)默认均仅绑回环地址;可通过 config JSON 或环境变量 `IMTREE_LISTEN_ADDR`/`IMTREE_FRAME_ADDR`/`IMTREE_NODE_ADDR` 覆盖
 - WireGuard 轮廓=opt-in 进阶(独占 VPN 槽+常驻通知+用户态耗电),不做默认
 - 验收:息屏 30min 后跨 LAN 直传/云转发各一次皆通
 

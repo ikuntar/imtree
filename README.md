@@ -126,13 +126,15 @@ store: 读 DDL db/schema.sql: no such file or directory
 | 字段 | 默认 | 含义 |
 |---|---|---|
 | `listen_addr` | `127.0.0.1:8443` | HTTP/WS 的 TLS 监听地址。**默认只绑回环**;对外服务必须显式改成 `0.0.0.0:8443` 或具体网卡 IP,不要依赖默认值暴露公网。 |
+| `frame_addr` | `127.0.0.1:8444` | 帧协议裸 TCP(TLS)监听地址。**默认只绑回环**;可通过 `config.json` 或 `IMTREE_FRAME_ADDR` 覆盖。 |
+| `node_addr` | `127.0.0.1:8445` | 节点隧道 mTLS 监听地址。**默认只绑回环**;可通过 `config.json` 或 `IMTREE_NODE_ADDR` 覆盖。 |
 | `data_dir` | `/var/lib/imtree` | 数据根:`imtree.db`、`blobs/`、`thumbs/`、`pki/`、`backups/` 都在其下;运行用户必须可写。 |
 | `schema_dir` | `""` | DDL 目录(须同时含 `schema.sql` 与 `schema_fts5.sql`,**空库首次建库时读取**;已有库 `PRAGMA user_version>0` 会跳过建表)。空值:store 默认按 `<cwd>/db` 读取;启动前还会探测 `<cwd>/schema.sql`(旧布局兼容),若 `<二进制目录>/db/schema.sql` 存在则优先改用它。生产建议写绝对路径,别依赖 CWD。 |
 | `max_conns` | `1024` | 每个监听面(WS / 帧 TCP)各自的并发连接上限;`0`=不限。 |
 | `per_ip_conns` | `64` | 每个监听面上每远端 IP 的并发连接上限;`0`=不限。 |
 | `shutdown_timeout` | `15s` | 收到 SIGINT/SIGTERM 后优雅退出的总预算。 |
 
-另有两个**不在 config.json 里**的监听地址(环境变量):`IMTREE_FRAME_ADDR`(默认 `:8444`,帧 TCP)与 `IMTREE_NODE_ADDR`(默认 `:8445`,节点 mTLS 隧道)。
+`frame_addr`(默认 `127.0.0.1:8444`,帧 TCP)与 `node_addr`(默认 `127.0.0.1:8445`,节点 mTLS 隧道)同样默认仅绑回环,可在 `config.json` 中配置或用环境变量 `IMTREE_FRAME_ADDR` / `IMTREE_NODE_ADDR` 覆盖。
 
 ### 2.2 磁盘水位 `disk`
 
@@ -209,8 +211,8 @@ store: 读 DDL db/schema.sql: no such file or directory
 |---|---|
 | `IMTREE_DATA_DIR` | 覆盖 `data_dir`;同时决定隐式 `config.json` 的查找位置。 |
 | `IMTREE_LISTEN_ADDR` | 覆盖 `listen_addr`。 |
-| `IMTREE_FRAME_ADDR` | 帧 TCP 监听(默认 `:8444`)。 |
-| `IMTREE_NODE_ADDR` | 节点隧道 mTLS 监听(默认 `:8445`)。 |
+| `IMTREE_FRAME_ADDR` | 覆盖 `frame_addr`(帧 TCP 监听,默认 `127.0.0.1:8444`)。 |
+| `IMTREE_NODE_ADDR` | 覆盖 `node_addr`(节点隧道 mTLS 监听,默认 `127.0.0.1:8445`)。 |
 | `IMTREE_LIMIT_CONN` / `_MSG` / `_LOGIN` / `_HTTP` | 覆盖对应限速档的容量与速率(每分钟,`0`=不覆盖);用于压测,生产保持默认。 |
 
 默认限速:登录 10/小时(同键连续失败 5 次冷却 15 分钟)、消息 30/分钟、上传会话 10/分钟、建连 5/分钟、HTTP 端点 240/分钟。

@@ -52,6 +52,11 @@ func (h *Handler) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, newErr(CodeBadRequest, "refresh_token 必填"))
 		return
 	}
+	req.DeviceID = strings.TrimSpace(req.DeviceID)
+	if len(req.DeviceID) > 64 {
+		writeErr(w, newErr(CodeBadRequest, "device_id 长度不能超过 64"))
+		return
+	}
 
 	pair, err := h.refresh.Rotate(r.Context(), req.RefreshToken)
 	if err != nil {

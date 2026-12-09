@@ -75,7 +75,7 @@ CREATE UNIQUE INDEX ux_users_name ON users(name);
 -- Q12 缩略图不计设备——本表只承载:绑定公钥+吊销位。
 -- ----------------------------------------------------------------------------
 CREATE TABLE devices (
-  id                 TEXT PRIMARY KEY,
+  id                 TEXT NOT NULL,
   user_id            TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   token_hash         TEXT,                    -- refresh token 哈希;吊销现行实现=置空串
                                               -- (auth: UPDATE token_hash=''),NULL/'' 均=无活跃凭证
@@ -85,7 +85,8 @@ CREATE TABLE devices (
   revoked            INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1)),
   last_seen          INTEGER,
   ua                 TEXT,                    -- 客户端 UA/标识
-  created_at         INTEGER NOT NULL
+  created_at         INTEGER NOT NULL,
+  PRIMARY KEY (user_id, id)
 );
 CREATE INDEX idx_devices_user ON devices(user_id);
 CREATE INDEX idx_devices_token ON devices(token_hash);  -- 按 token 反查会话(jti 吊销路径)

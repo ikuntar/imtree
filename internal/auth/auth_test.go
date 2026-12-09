@@ -52,11 +52,12 @@ func newTestDB(t *testing.T) *sql.DB {
 			pass_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member',
 			quota_bytes INTEGER, disabled INTEGER NOT NULL DEFAULT 0,
 			disabled_at INTEGER, created_at INTEGER NOT NULL)`,
-		`CREATE TABLE devices (id TEXT PRIMARY KEY,
+		`CREATE TABLE devices (id TEXT NOT NULL,
 			user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 			token_hash TEXT, bound_pubkey TEXT, bound_at INTEGER,
 			refresh_rotated_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1)),
-			last_seen INTEGER, ua TEXT, created_at INTEGER NOT NULL)`,
+			last_seen INTEGER, ua TEXT, created_at INTEGER NOT NULL,
+			PRIMARY KEY (user_id, id))`,
 		`CREATE TABLE invites (id TEXT PRIMARY KEY,
 			code_hash TEXT NOT NULL UNIQUE, issuer TEXT NOT NULL,
 			max_uses INTEGER NOT NULL DEFAULT 1 CHECK (max_uses >= 1),
@@ -513,5 +514,82 @@ func TestDummyVerifyPasswordCost(t *testing.T) {
 	// ratio 远小于 0.1,测试即失败。
 	if ratio < 0.1 || ratio > 10 {
 		t.Fatalf("假校验耗时与真实校验不在同量级(ratio=%.3f,t1=%v,t2=%v)", ratio, t1, t2)
+	}
+}
+
+// TestSharedDeviceIDIsolation —— H-1:devices 复合主键 (user_id, id) 后,不同用户
+// 可使用相同 device_id="shared-dev",彼此登记/吊销/登出互不影响。
+func TestSharedDeviceIDIsolation(t *testing.T) {
+	s, db, _ := newService(t)
+	ctx := context.Background()
+	if _, err := db.Exec(`INSERT INTO users(id,name,pass_hash,created_at) VALUES('u2','bob','x',1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	const devID = "shared-dev"
+	if _, err := s.UpsertDevice(ctx, "u1", devID, "tok-u1", "ua1"); err != nil {
+		t.Fatalf("u1 UpsertDevice: %v", err)
+	}
+	pair1, err := s.IssuePair(ctx, "u1", devID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// u2 用同一 device_id 登录不应顶掉/吊销 u1 的活跃凭证
+	kicked, err := s.UpsertDevice(ctx, "u2", devID, "tok-u2", "ua2")
+	if err != nil {
+		t.Fatalf("u2 UpsertDevice: %v", err)
+	}
+	if len(kicked) != 0 {
+		t.Fatalf("u2 登录不应踢出任何 jti,实际 %v", kicked)
+	}
+	pair2, err := s.IssuePair(ctx, "u2", devID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.VerifyAccess(ctx, pair1.AccessToken); err != nil {
+		t.Fatalf("u2 登记同 device_id 后 u1 access 应仍有效: %v", err)
+	}
+	if tok, err := s.GetDeviceToken(ctx, "u1", devID); err != nil || tok != "tok-u1" {
+		t.Fatalf("u1 GetDeviceToken=%q err=%v,期望 tok-u1", tok, err)
+	}
+	if tok, err := s.GetDeviceToken(ctx, "u2", devID); err != nil || tok != "tok-u2" {
+		t.Fatalf("u2 GetDeviceToken=%q err=%v,期望 tok-u2", tok, err)
+	}
+
+	// RevokeDevice("u1", devID) 不得影响 u2
+	if err := s.RevokeDevice(ctx, "u1", devID); err != nil {
+		t.Fatalf("u1 RevokeDevice: %v", err)
+	}
+	if _, err := s.VerifyAccess(ctx, pair1.AccessToken); errCode(err) != ErrCodeTokenRevoked {
+		t.Fatalf("u1 access 应被吊销,实际 %v", err)
+	}
+	if _, err := s.VerifyAccess(ctx, pair2.AccessToken); err != nil {
+		t.Fatalf("u1 RevokeDevice 不得影响 u2 access: %v", err)
+	}
+	if tok, err := s.GetDeviceToken(ctx, "u2", devID); err != nil || tok != "tok-u2" {
+		t.Fatalf("u1 RevokeDevice 不得清空 u2 device token,实际 %q err=%v", tok, err)
+	}
+
+	// Logout("u1", devID) 同样不得影响 u2
+	if _, err := s.UpsertDevice(ctx, "u1", devID, "tok-u1b", "ua1"); err != nil {
+		t.Fatal(err)
+	}
+	pair1b, err := s.IssuePair(ctx, "u1", devID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Logout(ctx, "u1", devID); err != nil {
+		t.Fatalf("u1 Logout: %v", err)
+	}
+	if _, err := s.VerifyAccess(ctx, pair1b.AccessToken); errCode(err) != ErrCodeTokenRevoked {
+		t.Fatalf("u1 Logout 后新 access 应失效,实际 %v", err)
+	}
+	if _, err := s.VerifyAccess(ctx, pair2.AccessToken); err != nil {
+		t.Fatalf("u1 Logout 不得影响 u2 access: %v", err)
+	}
+	if tok, err := s.GetDeviceToken(ctx, "u2", devID); err != nil || tok != "tok-u2" {
+		t.Fatalf("u1 Logout 不得清空 u2 device token,实际 %q err=%v", tok, err)
 	}
 }

@@ -82,8 +82,12 @@ func (s *Service) SetPassword(ctx context.Context, userID, password string) erro
 			return ErrUserNotFound
 		}
 		if _, e := tx.ExecContext(ctx,
-			`UPDATE issued_tokens SET status='revoked' WHERE user_id=? AND status='active'`, userID); e != nil {
+			`UPDATE issued_tokens SET status='revoked' WHERE user_id=? AND status IN ('active','rotated')`, userID); e != nil {
 			return newErr(ErrCodeInternal, "吊销凭证: %v", e)
+		}
+		if _, e := tx.ExecContext(ctx,
+			`UPDATE devices SET revoked=1, token_hash='' WHERE user_id=?`, userID); e != nil {
+			return newErr(ErrCodeInternal, "撤销设备: %v", e)
 		}
 		return nil
 	})

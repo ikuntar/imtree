@@ -21,6 +21,13 @@ const (
 	adminListMaxLimit     = 200
 )
 
+var (
+	// ErrLastAdmin 尝试停用或降级最后一个未停用管理员时返回。
+	ErrLastAdmin = errors.New("store: 不能停用或降级最后一个管理员")
+	// ErrUserDisabled 尝试修改已停用账号角色时返回。
+	ErrUserDisabled = errors.New("store: 账号已停用")
+)
+
 // AdminUserRow 用户列表项。
 type AdminUserRow struct {
 	ID          string
@@ -405,6 +412,104 @@ func (d *DB) SetUserRole(ctx context.Context, id, role string) (found bool, err 
 		return false, fmt.Errorf("store: 改角色: %w", err)
 	}
 	return found, nil
+}
+
+// DisableUserAtomic 单事务原子停用:存在性校验 + 最后管理员护栏 + 置 disabled +
+// 吊销全部 active/rotated 凭证 + 撤销全部设备。
+func (d *DB) DisableUserAtomic(ctx context.Context, id string, now int64) (found, changed bool, devices, tokens int, err error) {
+	err = d.InTx(ctx, func(tx *sql.Tx) error {
+		var role string
+		var disabled int
+		e := tx.QueryRowContext(ctx, `SELECT role, disabled FROM users WHERE id=?`, id).Scan(&role, &disabled)
+		if errors.Is(e, sql.ErrNoRows) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		found = true
+		if disabled != 0 {
+			return nil
+		}
+		if role == "admin" {
+			var n int
+			if e := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE role='admin' AND disabled=0`).Scan(&n); e != nil {
+				return e
+			}
+			if n <= 1 {
+				return ErrLastAdmin
+			}
+		}
+		if _, e := tx.ExecContext(ctx, `UPDATE users SET disabled=1, disabled_at=? WHERE id=?`, now, id); e != nil {
+			return e
+		}
+		changed = true
+		res, e := tx.ExecContext(ctx, `UPDATE issued_tokens SET status='revoked' WHERE user_id=? AND status IN ('active','rotated')`, id)
+		if e != nil {
+			return e
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			tokens = int(n)
+		}
+		res, e = tx.ExecContext(ctx, `UPDATE devices SET revoked=1, token_hash='', last_seen=COALESCE(last_seen,?) WHERE user_id=?`, now, id)
+		if e != nil {
+			return e
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			devices = int(n)
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrLastAdmin) {
+			return found, false, 0, 0, err
+		}
+		return false, false, 0, 0, fmt.Errorf("store: 停用账号: %w", err)
+	}
+	return found, changed, devices, tokens, nil
+}
+
+// SetUserRoleAtomic 单事务原子改角色:存在性校验 + 停用拒改 + 最后管理员护栏 + UPDATE。
+func (d *DB) SetUserRoleAtomic(ctx context.Context, id, role string) (found, changed bool, err error) {
+	err = d.InTx(ctx, func(tx *sql.Tx) error {
+		var cur string
+		var disabled int
+		e := tx.QueryRowContext(ctx, `SELECT role, disabled FROM users WHERE id=?`, id).Scan(&cur, &disabled)
+		if errors.Is(e, sql.ErrNoRows) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		found = true
+		if disabled != 0 {
+			return ErrUserDisabled
+		}
+		if cur == role {
+			return nil
+		}
+		if cur == "admin" && role == "member" {
+			var n int
+			if e := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE role='admin' AND disabled=0`).Scan(&n); e != nil {
+				return e
+			}
+			if n <= 1 {
+				return ErrLastAdmin
+			}
+		}
+		if _, e := tx.ExecContext(ctx, `UPDATE users SET role=? WHERE id=?`, role, id); e != nil {
+			return e
+		}
+		changed = true
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrUserDisabled) || errors.Is(err, ErrLastAdmin) {
+			return found, false, err
+		}
+		return false, false, fmt.Errorf("store: 改角色: %w", err)
+	}
+	return found, changed, nil
 }
 
 // UserAdminMeta 停用/角色护栏需要的现状。

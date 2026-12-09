@@ -53,7 +53,7 @@ func Open(ctx context.Context, cfg *config.Config) (*DB, error) {
 	registerDriver()
 	setJournalSizeLimit(cfg.DB.JournalSizeLimit)
 
-	w, err := sql.Open(driverName, dsn)
+	w, err := sql.Open(driverName, dsn+"&_txlock=immediate")
 	if err != nil {
 		return nil, fmt.Errorf("store: 打开写连接: %w", err)
 	}
@@ -131,6 +131,11 @@ func Open(ctx context.Context, cfg *config.Config) (*DB, error) {
 		return nil, err
 	}
 	if err := migrateChangeRev(w); err != nil {
+		_ = w.Close()
+		_ = r.Close()
+		return nil, err
+	}
+	if err := migrateDevicesCompositePK(w); err != nil {
 		_ = w.Close()
 		_ = r.Close()
 		return nil, err

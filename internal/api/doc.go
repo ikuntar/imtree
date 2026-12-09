@@ -32,6 +32,8 @@ type AuthResult struct {
 	// 取不到留空——此时 grant 带 cnf 绑定的放行路径一律拒(安全方向,见
 	// Server.canConnect)。字段只增,旧实现不填不影响既有语义。
 	DevicePubkey string
+	IsAgent      bool     // 是否 agent 主体(H-7)
+	Scopes       []string // agent 作用域白名单(H-7)
 }
 
 // AuthenticateResult S→C 的 AUTH_OK 载荷 + 身份,一次返回。
@@ -198,6 +200,11 @@ type deadlineConn interface {
 	SetReadDeadline(t time.Time) error
 }
 
+// readLimitConn 可选连接能力:WS 连接在 AUTH 成功后放宽单帧读上限(H-2)。
+type readLimitConn interface {
+	SetReadLimit(int64)
+}
+
 // NodeCertConn 可选连接能力:携带经 mTLS 节点口(:8445)校验通过的客户端证书 CN。
 // 生产装配下开启 SetRequireNodeMTLS(true) 后,仅实现该接口且 CN 与 SVC_REG.node_id
 // 一致的连接允许注册节点/服务(安全红线三)。
@@ -238,6 +245,12 @@ func (c *verifiedNodeConn) RemoteAddr() net.Addr {
 		return ra.RemoteAddr()
 	}
 	return nil
+}
+
+func (c *verifiedNodeConn) SetReadLimit(n int64) {
+	if rlc, ok := c.Conn.(readLimitConn); ok {
+		rlc.SetReadLimit(n)
+	}
 }
 
 // __APPEND_DOC__

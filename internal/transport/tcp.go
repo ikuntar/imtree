@@ -6,11 +6,13 @@
 package transport
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
 	"sync"
+	"time"
 
 	"imtree/internal/api"
 	"imtree/internal/ratelimit"
@@ -132,10 +134,22 @@ func (t *TCPServer) Serve() error {
 		go func() {
 			defer t.accepts.Done()
 			defer t.csl.release(ip)
+			defer func() {
+				t.mu.Lock()
+				delete(t.conns, conn)
+				t.mu.Unlock()
+			}()
+			// TLS 握手设置 10s 超时(防慢客户端占住 goroutine / conns 槽位)
+			if tc, ok := conn.(*tls.Conn); ok {
+				hsCtx, hsCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				err := tc.HandshakeContext(hsCtx)
+				hsCancel()
+				if err != nil {
+					_ = conn.Close()
+					return
+				}
+			}
 			t.apiSrv.ServeConn(conn) // ServeConn 保证返回前 Close(conn)
-			t.mu.Lock()
-			delete(t.conns, conn)
-			t.mu.Unlock()
 		}()
 	}
 }
