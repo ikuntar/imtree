@@ -270,6 +270,15 @@ func TestServicesListShareACL(t *testing.T) {
 	if got := svcGet(t, h, bob); len(got.Services) != 0 {
 		t.Fatalf("共享绑到非我会话后不应可见: %+v", got.Services)
 	}
+	// 解绑/解散后 public=0 且无授权时,非属主同样不可见,属主仍可见。
+	svcExec(t, db, `UPDATE shares SET bind_conv=NULL, public=0, owner_id='u-alice' WHERE id='share:n-1:webdav'`)
+	if got := svcGet(t, h, bob); len(got.Services) != 0 {
+		t.Fatalf("解绑(public=0)后无授权非属主不应可见: %+v", got.Services)
+	}
+	alice := cpToken(t, authSvc, "u-alice", "dev-a").AccessToken
+	if got := svcGet(t, h, alice); len(got.Services) != 1 {
+		t.Fatalf("解绑(public=0)后属主仍应可见 1 条: %+v", got.Services)
+	}
 }
 
 // TestServicesListSortAndAuth ⑦+排序:未登录 401、非 GET 405、在线优先 → node_id → service_id。

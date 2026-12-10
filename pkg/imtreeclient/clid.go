@@ -15,11 +15,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"runtime"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -70,7 +73,10 @@ type Client struct {
 	pubB64   string // Ed25519 裸公钥 base64url(kid 首用绑定,跨会话恒定)
 	priv     ed25519.PrivateKey
 	testDial func(ctx context.Context) (net.Conn, error) // 仅供包内测试(假云端裸 TCP)
-	stdout   io.Writer                                   // 人读输出,默认 os.Stdout
+	// testAllowLoopbackDirect 仅供包内测试:允许直传拨号回环地址(生产拒绝,
+	// 见 validateLANAddr)。假 LAN 回显服务起在 127.0.0.1。
+	testAllowLoopbackDirect bool
+	stdout                  io.Writer // 人读输出,默认 os.Stdout
 
 	// 直传候选表(§6.2):service_id → 局域网可达地址;svcList 按 SVC_LIST 整表刷新,
 	// 仅 DirectHint=lan 且 lan 非空入表。directMu 保护(serveMappings 各连接 goroutine 并发读写)。
@@ -98,6 +104,33 @@ type Client struct {
 	state     string   // 最近一次 state 事件(空=尚未发起会话)
 	services  []string // 最近一次 SVC_LIST 的服务 id 整表
 	curDevice string   // 本会话实际使用的设备号(DeviceID 留空时由 Store/生成推导)
+}
+
+// validateLANAddr 校验直传候选地址:必须是 IP 字面量 + 合法端口,且仅在私网
+// 网段(allowLoopback=false 时回环也拒绝)。目的是让云端下发的 lan 提示不能把
+// 本地流量引向任意主机 —— 拒公网、链路本地(如 169.254.169.254 元数据地址)、
+// 未指定、多播、生产回环,以及任何主机名(防 DNS 解析绕过)。
+func validateLANAddr(addr string, allowLoopback bool) error {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("直传地址 %q 非法: %w", addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("直传地址端口非法: %q", addr)
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("直传地址必须是 IP 字面量(拒绝主机名): %q", addr)
+	}
+	ip = ip.Unmap() // ::ffff:127.0.0.1 之类先归一,回环/私网判定才可靠
+	if ip.IsPrivate() {
+		return nil
+	}
+	if allowLoopback && ip.IsLoopback() {
+		return nil
+	}
+	return fmt.Errorf("直传地址非私有网段(拒绝): %q", addr)
 }
 
 // logger 返回配置日志器,nil 兜底 slog.Default。

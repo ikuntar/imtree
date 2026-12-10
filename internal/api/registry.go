@@ -200,6 +200,17 @@ func (s *Session) IsAuthenticated() bool {
 	return s.authed
 }
 
+// IsClosed 非阻塞判定会话是否已进入关闭流程(closed 由 Close 的 once 关闭)。
+// 提供方存活位据此即时翻转,避免 Close 后仍报 online=true。
+func (s *Session) IsClosed() bool {
+	select {
+	case <-s.closed:
+		return true
+	default:
+		return false
+	}
+}
+
 // UnknownFrameCount 被忽略的未知帧型计数(观测/测试断言)。
 func (s *Session) UnknownFrameCount() int { s.mu.RLock(); defer s.mu.RUnlock(); return s.unknownFrames }
 

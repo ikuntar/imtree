@@ -9,6 +9,7 @@
 package imtreeclient
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"crypto/x509"
 	"errors"
@@ -18,13 +19,19 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // TrustOptions trust-ca 输入。
 type TrustOptions struct {
-	CAPath    string // 根 CA PEM 路径(必填;通常即 --ca/IMTREE_CA)
-	PrintOnly bool   // 只打印指引,不改系统状态
+	CAPath      string    // 根 CA PEM 路径(必填;通常即 --ca/IMTREE_CA)
+	PrintOnly   bool      // 只打印指引,不改系统状态
+	Fingerprint string    // 期望的根 CA SHA-256 指纹(TOFU;非空即强校验)
+	In          io.Reader // 交互确认输入(nil → os.Stdin)
 }
+
+// trustGOOS 当前系统标识;测试可替换,避免真走 Windows/certutil 分支。
+var trustGOOS = runtime.GOOS
 
 // CertFingerprint 证书 DER 的 SHA-256 冒号十六进制(TOFU 人读指纹)。
 // 与 pki.SpkiFingerprint(裸 hex,作 pin 配置值)区分:此值只供人工比对。
@@ -35,6 +42,20 @@ func CertFingerprint(cert *x509.Certificate) string {
 		parts = append(parts, strings.ToUpper(fmt.Sprintf("%02x", b)))
 	}
 	return strings.Join(parts, ":")
+}
+
+// normalizeFingerprint 归一化指纹比较值:去掉所有 ':' 与空白并转大写,
+// 让 "ab:cd" / "AB CD" / "abcd" 这类人工抄写差异不影响 TOFU 校验。
+func normalizeFingerprint(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == ':' || unicode.IsSpace(r) {
+			continue
+		}
+		b.WriteRune(unicode.ToUpper(r))
+	}
+	return b.String()
 }
 
 // printManualTrustGuide 打印各平台手动导入步骤(非 Windows 或 --print 时用)。
@@ -64,6 +85,15 @@ func RunTrustCA(o TrustOptions, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if want := strings.TrimSpace(o.Fingerprint); want != "" {
+		if len(certs) != 1 {
+			return errors.New("根 CA 文件含多张证书,无法按指纹校验")
+		}
+		got := CertFingerprint(certs[0])
+		if normalizeFingerprint(want) != normalizeFingerprint(got) {
+			return fmt.Errorf("根 CA 指纹不一致(期望 %s,实际 %s),已中止且未安装", want, got)
+		}
+	}
 	fmt.Fprintf(out, "根 CA: %s(%d 张证书)\n", path, len(certs))
 	for _, c := range certs {
 		fmt.Fprintf(out, "  Subject: %s\n", c.Subject.String())
@@ -74,12 +104,30 @@ func RunTrustCA(o TrustOptions, out io.Writer) error {
 	fmt.Fprintln(out, "\nTOFU 提示: 首次连接前请与管理员带外公布的 SHA-256 指纹逐段核对;"+
 		"不一致立即中止,别把陌生根装进信任库。")
 
-	if runtime.GOOS != "windows" || o.PrintOnly {
-		if runtime.GOOS != "windows" {
-			fmt.Fprintf(out, "\n当前系统 %s 不支持自动导入,按下面步骤在目标 Windows 上执行。\n", runtime.GOOS)
+	if trustGOOS != "windows" || o.PrintOnly {
+		if trustGOOS != "windows" {
+			fmt.Fprintf(out, "\n当前系统 %s 不支持自动导入,按下面步骤在目标 Windows 上执行。\n", trustGOOS)
 		}
 		printManualTrustGuide(out, path)
 		return nil
+	}
+
+	// 未给指纹时,安装前必须由人工逐段核对并显式确认;非 y/yes 一律中止。
+	if strings.TrimSpace(o.Fingerprint) == "" {
+		fmt.Fprint(out, "确认指纹已与管理员带外公布值核对一致,继续安装? [y/N]: ")
+		in := o.In
+		if in == nil {
+			in = os.Stdin
+		}
+		line, rerr := bufio.NewReader(in).ReadString('\n')
+		if rerr != nil && rerr != io.EOF {
+			return fmt.Errorf("读取确认输入失败: %w", rerr)
+		}
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "y", "yes":
+		default:
+			return errors.New("未确认指纹一致,已中止(根 CA 未安装)")
+		}
 	}
 
 	if _, err := runExec(30*time.Second, "certutil", "-addstore", "-user", "Root", path); err != nil {

@@ -15,6 +15,7 @@ import (
 	"net"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"imtree/internal/frame"
 )
@@ -22,31 +23,89 @@ import (
 // 桥读缓冲大小:哑管道只搬字节,不解析载荷(§6.2;分片语义=v1 一帧一 chunk)。
 const bridgeChunk = 32 * 1024
 
+// 云→本地方向每流缓冲上限(4MiB)与单次写 deadline。溢出只收敛该流,绝不
+// 阻塞 frameLoop(一个慢本地服务不得拖死同会话其它流)。真正的流级信用
+// 窗口留待协议 v1.1。
+const (
+	bridgeMaxPending   = 4 << 20
+	bridgeWriteTimeout = 30 * time.Second
+)
+
 // 节点侧错误码(与云端 §7 码表对齐的字符串;仅日志/对端可读,不参与路由)。
 const (
 	errSvcNotFound = "ERR_SVC_NOT_FOUND"
 	errInternal    = "ERR_INTERNAL"
-	errQueueFull   = "ERR_QUEUE_FULL" // 每节点中继桥超上限(PARAMS:≤8)
+	errQueueFull   = "ERR_QUEUE_FULL"  // 每节点中继桥超上限(PARAMS:≤8)
+	errBadRequest  = "ERR_BAD_REQUEST" // proto_hint 与服务声明不同向
 )
 
 // maxNodeBridges 每节点中继桥上限(PARAMS 拍板:每节点中继流 ≤8)。超限拒绝新桥。
 const maxNodeBridges = 8
 
-// bridge 一条活跃服务流:流标签(prid)+ 本地 TCP 连接 + 停止钩子。
+// bridge 一条活跃服务流:流标签(prid)+ 本地 TCP 连接 + 停止钩子 + 有界队列。
+// 云→本地 DATA 由 frameLoop 非阻塞入队,专用 pumpCloudToLocal 串行写入本地连接;
+// 队列按字节封顶(bridgeMaxPending),溢出只收敛本桥,绝不阻塞 frameLoop。
 type bridge struct {
 	prid     uint32 // 流标签 = STREAM_OPEN 帧头 RID;云→节点 DATA 归属判据
 	streamID string
 	local    net.Conn
 	stop     chan struct{} // 关闭 = 令泵 goroutine 立刻收摊
 	once     sync.Once
+
+	qmu    sync.Mutex
+	queue  [][]byte
+	qbytes int
+	wake   chan struct{} // 非阻塞唤醒(pumpCloudToLocal 消费)
 }
 
-// shutdown 幂等关桥(只生效一次)。
-func (b *bridge) shutdown() { b.once.Do(func() { close(b.stop); _ = b.local.Close() }) }
+// enqueue 非阻塞入队;false=已关闭或本桥待写字节将超过 4MiB(调用方收敛该桥)。
+func (b *bridge) enqueue(p []byte) bool {
+	b.qmu.Lock()
+	defer b.qmu.Unlock()
+	select {
+	case <-b.stop:
+		return false
+	default:
+	}
+	if b.qbytes+len(p) > bridgeMaxPending {
+		return false
+	}
+	b.queue = append(b.queue, p)
+	b.qbytes += len(p)
+	select {
+	case b.wake <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// dequeue 取下一块待写字节(无数据回 nil)。
+func (b *bridge) dequeue() []byte {
+	b.qmu.Lock()
+	defer b.qmu.Unlock()
+	if len(b.queue) == 0 {
+		return nil
+	}
+	p := b.queue[0]
+	b.queue[0] = nil
+	b.queue = b.queue[1:]
+	b.qbytes -= len(p)
+	return p
+}
+
+// shutdown 幂等关桥(只生效一次):停泵、关本地连接、释放剩余队列。
+func (b *bridge) shutdown() {
+	b.once.Do(func() {
+		close(b.stop)
+		_ = b.local.Close()
+		b.qmu.Lock()
+		b.queue, b.qbytes = nil, 0
+		b.qmu.Unlock()
+	})
+}
 
 // session 帧循环期共享状态:写锁串行化控制流写(泵与循环并发写)、rid 计数、
-// 并发多桥表(prid 主表 + stream_id 反查表)、最近打开的桥(DATA 兼容回退)、
-// 会话 context(本地拨号可被取消)。
+// 并发多桥表(prid 主表 + stream_id 反查表)、会话 context(本地拨号可被取消)。
 type session struct {
 	ctx      context.Context
 	ctrl     net.Conn
@@ -56,7 +115,6 @@ type session struct {
 	mu       sync.Mutex
 	bridges  map[uint32]*bridge // prid → 桥(并发多流主表)
 	byStream map[string]*bridge // stream_id → 桥(CLOSE 载荷定位反查表)
-	last     *bridge            // 最近打开的桥(未升级网关的 DATA 回退目标)
 	// UDP 伪连接桥(Q6):每条 STREAM_OPEN(proto_hint=udp)一条 udpBridge,
 	// 该服务内多个伪连接共享此流标签(prid=RID);DATA 载荷自带 4B 伪连接标签定位。
 	udp       map[uint32]*udpBridge
@@ -78,9 +136,9 @@ func (s *session) sendFrame(f *frame.Frame) error {
 }
 
 // addBridge 登记新桥(以 f.RID 即 prid 为流标签;**不覆盖**同会话既有桥),
-// 并更新 stream_id 反查表与『最近打开』指针。超出每节点中继桥上限(≤8)时
-// 拒绝登记并返回 false(由调用方回 ERR_QUEUE_FULL;桥关闭时由 removeBridge
-// 自动递减,计数即 len(s.bridges))。
+// 并更新 stream_id 反查表。超出每节点中继桥上限(≤8)时拒绝登记并返回 false
+// (由调用方回 ERR_QUEUE_FULL;桥关闭时由 removeBridge 自动递减,计数即
+// len(s.bridges))。
 func (s *session) addBridge(b *bridge) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -95,7 +153,6 @@ func (s *session) addBridge(b *bridge) bool {
 	}
 	s.bridges[b.prid] = b
 	s.byStream[b.streamID] = b
-	s.last = b
 	return true
 }
 
@@ -111,21 +168,15 @@ func (s *session) removeBridge(b *bridge) bool {
 	if cur, ok := s.byStream[b.streamID]; ok && cur == b {
 		delete(s.byStream, b.streamID)
 	}
-	if s.last == b {
-		s.last = nil // 回退目标已收敛,不再指它(其余流仍按各自 prid 精确归属)
-	}
 	return registered
 }
 
-// dataTarget 云→本地 DATA 归属:先按帧头 RID(=prid)精确查表;查不到则回退
-// 『最近一次打开的桥』(兼容尚未升级、不设流标签的网关);仍无 → nil(容忍丢弃)。
+// dataTarget 云→本地 DATA 归属:只按帧头 RID(=prid)精确查表;查不到 → nil
+// (容忍丢弃)。不设「最近打开」回退——随机/迟到 RID 绝不跨流串字节。
 func (s *session) dataTarget(rid uint32) *bridge {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if b, ok := s.bridges[rid]; ok {
-		return b
-	}
-	return s.last
+	return s.bridges[rid]
 }
 
 // lookupByStream 按 CLOSE 载荷 stream_id 反查桥(可 nil)。
@@ -191,7 +242,7 @@ func (s *session) closeAll() {
 	for _, b := range s.udp {
 		udpAll = append(udpAll, b)
 	}
-	s.bridges, s.byStream, s.last = nil, nil, nil
+	s.bridges, s.byStream = nil, nil
 	s.udp, s.udpStream = nil, nil
 	s.mu.Unlock()
 	for _, b := range all {
@@ -261,9 +312,19 @@ func (n *NodeCore) handleStreamOpen(s *session, f *frame.Frame) error {
 		n.sendErr(s, f.RID, errSvcNotFound, err.Error())
 		return nil // 协议级错:回 ERR,不断会话
 	}
-	// proto_hint=udp:走伪连接桥(Q6,见 handleUDPStreamOpen);其余(tcp/空)照旧。
-	if p.ProtoHint == "udp" {
+	// 服务声明的 proto 与 STREAM_OPEN 的 proto_hint 必须同向(网关已先校验,
+	// 节点侧再验一层,防直连/旧网关把 UDP 流误当 TCP 拨号,或反之):
+	//   - SvcProto[svc]=="udp":hint 只能空或 udp,走伪连接桥(Q6);
+	//   - 其余(tcp/http/缺省):hint=udp 一律拒绝(ERR_BAD_REQUEST)。
+	if svcProto := n.SvcProto[*p.ServiceID]; svcProto == "udp" {
+		if p.ProtoHint != "" && p.ProtoHint != "udp" {
+			n.sendErr(s, f.RID, errBadRequest, "服务为 UDP,proto_hint 须为空或 udp: "+*p.ServiceID)
+			return nil
+		}
 		return n.handleUDPStreamOpen(s, f, p)
+	} else if p.ProtoHint == "udp" {
+		n.sendErr(s, f.RID, errBadRequest, "服务非 UDP,不接受 proto_hint=udp: "+*p.ServiceID)
+		return nil
 	}
 	localAddr, ok := n.Services[*p.ServiceID]
 	if !ok {
@@ -276,7 +337,8 @@ func (n *NodeCore) handleStreamOpen(s *session, f *frame.Frame) error {
 		n.sendErr(s, f.RID, errInternal, "拨本地服务失败: "+err.Error())
 		return nil
 	}
-	b := &bridge{prid: f.RID, streamID: *p.StreamID, local: local, stop: make(chan struct{})}
+	b := &bridge{prid: f.RID, streamID: *p.StreamID, local: local,
+		stop: make(chan struct{}), wake: make(chan struct{}, 1)}
 	// 并发多流:以 STREAM_OPEN 帧头 RID 为流标签登记,不覆盖任何既有桥。
 	// 每节点中继桥 ≤8(PARAMS):超限拒新桥,关本地连接并回 ERR_QUEUE_FULL。
 	if !s.addBridge(b) {
@@ -284,8 +346,9 @@ func (n *NodeCore) handleStreamOpen(s *session, f *frame.Frame) error {
 		n.sendErr(s, f.RID, errQueueFull, "节点并发中继桥已达上限(8)")
 		return nil
 	}
-	// 本地→云泵:本地读到数据即造 DATA 帧回云(哑管道,不解析)。
+	// 本地→云泵 + 云→本地点泵:双向各自独立,互不阻塞 frameLoop。
 	go n.pumpLocalToCloud(s, b)
+	go n.pumpCloudToLocal(s, b)
 	n.logger().Info("noded: 服务流已桥接", "prid", b.prid, "stream", b.streamID,
 		"service", *p.ServiceID, "local", localAddr)
 	return n.sendAck(s, f.RID)
@@ -337,8 +400,9 @@ func (n *NodeCore) handleClose(s *session, f *frame.Frame) {
 	_ = n.sendAck(s, f.RID)
 }
 
-// handleData 云→本地:DATA 裸字节写进 RID 所指桥(prid 命中);RID 未命中(未升级
-// 网关)回退最近打开的桥;都无归属则容忍丢弃(与云端无归属语义对称)。
+// handleData 云→本地:DATA 裸字节交给 RID(=prid)所指桥的字节有界队列;
+// RID 未命中则容忍丢弃(没有「最近打开」回退,随机/迟到 DATA 绝不串流)。
+// frameLoop 永不因单个慢本地服务阻塞:队列超 4MiB 只收敛该桥并代发 CLOSE。
 func (n *NodeCore) handleData(s *session, f *frame.Frame) {
 	// UDP 伪连接桥优先:按 RID(=prid)精确定位;载荷自带 4B 伪连接标签分发回程。
 	// 无归属即丢(不学 TCP 回退最近活跃:UDP 无连接,误发比丢弃更糟)。
@@ -350,10 +414,53 @@ func (n *NodeCore) handleData(s *session, f *frame.Frame) {
 	if b == nil {
 		return // 无归属 DATA:忽略不断连(§2.2 未知容忍面)
 	}
-	if _, err := b.local.Write(f.Payload); err != nil {
-		n.logger().Warn("noded: 写本地失败,收敛桥", "prid", b.prid, "stream", b.streamID, "err", err)
+	// 拷贝载荷:队列跨 goroutine 持有,帧/读缓冲可能被复用;只拷 DATA 字节,
+	// 不解析(哑管道红线)。
+	payload := make([]byte, len(f.Payload))
+	copy(payload, f.Payload)
+	if b.enqueue(payload) {
+		return
+	}
+	// 溢出/已关闭:只拆这一条慢流,不阻塞 frameLoop、不影响同会话其它桥。
+	n.logger().Warn("noded: 云→本地缓冲超限,收敛桥", "prid", b.prid,
+		"stream", b.streamID, "queued", b.qbytes)
+	s.removeBridge(b)
+	b.shutdown()
+	_ = n.sendClose(s, b.streamID, "local_backpressure")
+}
+
+// pumpCloudToLocal 云→本地写泵:串行消费桥的有界队列写入本地连接。独立
+// goroutine 保证 frameLoop 的非阻塞入队语义;写 deadline 30s 防本地服务
+// 卡死;panic/写失败只收敛本桥(recover 纵深),不杀节点进程。
+func (n *NodeCore) pumpCloudToLocal(s *session, b *bridge) {
+	defer func() {
+		if r := recover(); r != nil {
+			n.logger().Error("noded: 下行泵 panic,收敛桥", "prid", b.prid,
+				"stream", b.streamID, "panic", r, "stack", string(debug.Stack()))
+		}
 		s.removeBridge(b)
 		b.shutdown()
+	}()
+	for {
+		select {
+		case <-b.stop:
+			return
+		case <-b.wake:
+		}
+		for {
+			p := b.dequeue()
+			if p == nil {
+				break
+			}
+			_ = b.local.SetWriteDeadline(time.Now().Add(bridgeWriteTimeout))
+			if _, err := b.local.Write(p); err != nil {
+				if !errors.Is(err, net.ErrClosed) {
+					n.logger().Warn("noded: 写本地失败,收敛桥", "prid", b.prid,
+						"stream", b.streamID, "err", err)
+				}
+				return
+			}
+		}
 	}
 }
 
@@ -425,10 +532,12 @@ func (n *NodeCore) sendErr(s *session, rid uint32, code, msg string) {
 }
 
 // sendClose 节点主动代关服务流(本地 EOF 时云端尚不知晓)。
-func (n *NodeCore) sendClose(s *session, streamID, reason string) {
+func (n *NodeCore) sendClose(s *session, streamID, reason string) error {
 	sid := streamID
 	if err := s.sendFrame(frame.MustJSONFrame(frame.TypeClose, s.nextRID(),
 		frame.ClosePayload{StreamID: &sid, Reason: reason})); err != nil {
 		n.logger().Warn("noded: CLOSE 帧发送失败", "err", err)
+		return err
 	}
+	return nil
 }

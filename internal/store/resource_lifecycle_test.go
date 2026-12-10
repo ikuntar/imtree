@@ -102,6 +102,10 @@ func TestDissolveRevokesConvGrantsAndUnbinds(t *testing.T) {
 		VALUES('share:n1:docs','n1','docs','/srv/docs','dir','g1','u-a',1)`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.ExecRaw(ctx, `INSERT INTO services(id,node_id,name,proto,local_addr,bind_conv,registered_at)
+		VALUES('node:webdav','n1','webdav','http','127.0.0.1:8080','g1',1)`); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.InsertGrantKind(ctx, "g3", "conv:g1", "svc:node:webdav",
 		"svc:connect", "g3", "u-a", "", "acl", 0); err != nil {
 		t.Fatal(err)
@@ -129,6 +133,13 @@ func TestDissolveRevokesConvGrantsAndUnbinds(t *testing.T) {
 	}
 	if bind != nil {
 		t.Fatalf("解散后绑定应清空,实际 %q", *bind)
+	}
+	var svcBind *string
+	if err := db.QueryRow(ctx, `SELECT bind_conv FROM services WHERE id='node:webdav'`).Scan(&svcBind); err != nil {
+		t.Fatalf("服务行不应被删除: %v", err)
+	}
+	if svcBind != nil {
+		t.Fatalf("解散后 services.bind_conv 应清空,实际 %q", *svcBind)
 	}
 
 	// 已解散会话不能再绑定

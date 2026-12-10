@@ -22,6 +22,9 @@ const (
 	udpReadBuf     = 65536 // 读缓冲:容一个最大包
 	udpIdleDefault = 30 * time.Second
 	udpSendQueue   = 64 // 每 UDP 服务发送队列上限(满即丢,永不阻塞读泵)
+	// maxUDPPConns 每服务伪连接表硬上限:源地址泛洪不得无界吃内存。达到上限
+	// 后新 4-tuple 一律拒绝(返回 nil,读泵丢包),已有伪连接照常刷新/回程。
+	maxUDPPConns = 4096
 )
 
 // pconnKey 4-tuple(源地址 + 本地目标;字符串规整,免 IPv4/IPv6 形态差异)。
@@ -54,7 +57,8 @@ func newPconnTable(idle time.Duration) *pconnTable {
 }
 
 // getOrCreate 查/建伪连接:命中则刷新活跃时间(同 4-tuple 复用);未命中即建新
-// (标签 = seq 递增)。dst 仅参与键(本地目标,同服务不变)。
+// (标签 = seq 递增)。dst 仅参与键(本地目标,同服务不变)。表满(maxUDPPConns)
+// 时拒绝新项并返回 nil(已有项仍可刷新;读泵据此丢包)。
 func (t *pconnTable) getOrCreate(src, dst *net.UDPAddr, now time.Time) *pseudoConn {
 	k := pconnKey{src: src.String(), dst: dst.String()}
 	t.mu.Lock()
@@ -62,6 +66,9 @@ func (t *pconnTable) getOrCreate(src, dst *net.UDPAddr, now time.Time) *pseudoCo
 	if pc, ok := t.byKey[k]; ok {
 		pc.lastActive = now
 		return pc
+	}
+	if len(t.byKey) >= maxUDPPConns {
+		return nil
 	}
 	t.seq++
 	pc := &pseudoConn{id: t.seq, returnTo: src, lastActive: now}

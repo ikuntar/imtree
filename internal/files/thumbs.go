@@ -124,6 +124,18 @@ func clearThumbs(dataDir, fileID string) {
 	}
 }
 
+// removeAllThumbs 彻底清除一个文件的缩略图派生产物(H-8):两档 jpg 及 .tmp、
+// .none/.failed 终态标记及 .tmp。删除/GC/队列丢弃统一走此入口,避免残留档被
+// 下发或误判为 ready。全部 best-effort(ENOENT 视为已清除)。
+func removeAllThumbs(dataDir, fileID string) {
+	clearThumbs(dataDir, fileID)
+	for _, st := range []string{thumbStatusNone, thumbStatusFailed} {
+		p := thumbMarkerPath(dataDir, fileID, st)
+		_ = os.Remove(p)
+		_ = os.Remove(p + ".tmp")
+	}
+}
+
 // thumbFail 收敛失败路径:清半成品 → 落终态标记(none|failed)→ 返回原错误。
 func thumbFail(dataDir, fileID, status string, err error) error {
 	clearThumbs(dataDir, fileID)
@@ -190,21 +202,29 @@ var errThumbTooLarge = errors.New("图片像素超限(解压炸弹防护)")
 // ≤32M),超限直接拒绝,绝不进入 image.Decode 的内存分配,防解压炸弹/大图 OOM。
 // 终态:策略拒绝(头部宽高超限)落 .none;解码/IO/水位/头部不可解落 .failed;
 // 成功清标记(幂等:重复调用覆盖)。失败路径统一走 thumbFail,不再恒 generating。
+// 例外:主对象已不存在(删除/GC 后队列残留任务)直接返回 wrapped ErrNotExist,
+// 不落任何标记——已无主对象的文件不该留下终态标记孤儿,且不得掩盖真实原因。
 // 配额:缩略图是派生产物,不计入用户 2G 配额(配额只结算主对象 size),但生成前
 // 做一次 storageCheck(0) 受磁盘水位保护(Q14:≥90% 写保护/剩余 <2G 即放弃)。
 func (h *Handler) generateThumbs(fileID, mainPath string) error {
 	dataDir := h.cfg.DataDir
-	// ① 水位预检一次(Q14):失败不写盘,落 failed 终态
+	// ① 先确认主对象可读:文件已被删除/从未落盘时直接返回,绝不为已不存在的
+	// 文件落终态标记(否则 tombstone/GC 后仍留 .failed 孤儿,且掩盖真实原因)。
+	// 注意顺序:此步必须在水位预检之前,磁盘满也不能把「不存在」误记成 failed。
+	f, err := os.Open(mainPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("打开主对象(已不存在): %w", err)
+		}
+		return thumbFail(dataDir, fileID, thumbStatusFailed, fmt.Errorf("打开主对象: %w", err))
+	}
+	defer f.Close()
+	// ② 水位预检一次(Q14):失败不写盘,落 failed 终态
 	if e := h.storageCheck(0); e != nil {
 		return thumbFail(dataDir, fileID, thumbStatusFailed,
 			fmt.Errorf("水位预检: %s", e.Message))
 	}
-	f, err := os.Open(mainPath)
-	if err != nil {
-		return thumbFail(dataDir, fileID, thumbStatusFailed, fmt.Errorf("打开主对象: %w", err))
-	}
-	defer f.Close()
-	// ② 解码前头部校验:宽高上限(单边 8192 / 总像素 32M),超限不解码
+	// ③ 解码前头部校验:宽高上限(单边 8192 / 总像素 32M),超限不解码
 	cfg, _, err := image.DecodeConfig(f)
 	if err != nil {
 		return thumbFail(dataDir, fileID, thumbStatusFailed, fmt.Errorf("读图片头: %w", err))
@@ -230,7 +250,7 @@ func (h *Handler) generateThumbs(fileID, mainPath string) error {
 			return thumbFail(dataDir, fileID, thumbStatusFailed, err)
 		}
 	}
-	// ③ 成功:清终态标记(重试/覆盖场景保持单真相)
+	// ④ 成功:清终态标记(重试/覆盖场景保持单真相)
 	_ = os.Remove(thumbMarkerPath(dataDir, fileID, thumbStatusNone))
 	_ = os.Remove(thumbMarkerPath(dataDir, fileID, thumbStatusFailed))
 	return nil

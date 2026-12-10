@@ -145,30 +145,40 @@ func (d *DB) UpsertShare(ctx context.Context, id, nodeID, name, path, bindConv s
 // UpsertNodeShares 一次节点注册的共享目录批量 upsert(单事务,逐行幂等)。
 // 空 name 的行跳过(=节点侧该服务未声明共享,不落行);不删旧行(见最终答复
 // 申报:摘除语义未裁决,保守保留,避免误删他人已挂载的共享)。
-func (d *DB) UpsertNodeShares(ctx context.Context, nodeID string, specs []ShareSpec) error {
+//
+// ownerID 是注册主体("user:<uid>"/裸 uid;"agent:"/空 → NULL),首次插入即
+// 落 owner_id,供属主可见性/审计回收;冲突更新用 COALESCE 保留既有属主。
+//
+// 三层模型写边界:
+//   - bind_conv 只在 public=1(节点从未挂载)时随注册刷新;public=0 是控制面
+//     已显式绑定/解绑/解散的行,节点注册不得覆盖(否则解绑被注册悄悄挂回);
+//   - public 列永不被本函数改写(控制面/迁移独占);
+//   - INSERT 的 bind_conv 用子查询校验外键:不存在的会话落 NULL,整批不失败。
+func (d *DB) UpsertNodeShares(ctx context.Context, nodeID, ownerID string, specs []ShareSpec) error {
 	if nodeID == "" || len(specs) == 0 {
 		return nil
 	}
+	owner := registeredUser(ownerID)
 	now := time.Now().Unix()
 	return d.InTx(ctx, func(tx *sql.Tx) error {
 		for _, sp := range specs {
 			if sp.Name == "" {
 				continue
 			}
-			var bind any
-			if sp.BindConv != "" {
-				bind = sp.BindConv
-			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO shares
-				(id,node_id,name,path,mode,bind_conv,created_at)
-				VALUES (?,?,?,?,'dir',?,?)
+				(id,node_id,name,path,mode,bind_conv,owner_id,created_at)
+				VALUES (?,?,?,?,'dir',
+					CASE WHEN ?='' THEN NULL ELSE (SELECT id FROM conversations WHERE id=?) END,
+					?,?)
 				ON CONFLICT(id) DO UPDATE SET
 					node_id=excluded.node_id,
 					name=excluded.name,
 					path=excluded.path,
 					mode='dir',
-					bind_conv=excluded.bind_conv`,
-				ShareID(nodeID, sp.Name), nodeID, sp.Name, sp.Path, bind, now); err != nil {
+					bind_conv=CASE WHEN shares.public=0 THEN shares.bind_conv ELSE excluded.bind_conv END,
+					owner_id=COALESCE(shares.owner_id, excluded.owner_id)`,
+				ShareID(nodeID, sp.Name), nodeID, sp.Name, sp.Path,
+				sp.BindConv, sp.BindConv, owner, now); err != nil {
 				return fmt.Errorf("store: 共享目录批量落库(%s): %w", sp.Name, err)
 			}
 		}

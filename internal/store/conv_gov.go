@@ -130,6 +130,11 @@ func (d *DB) DissolveConv(ctx context.Context, convID, by string, now int64) (fo
 		if _, e := tx.ExecContext(ctx, `UPDATE shares SET bind_conv=NULL, public=0 WHERE bind_conv=?`, convID); e != nil {
 			return e
 		}
+		// 服务绑定同样清空(ACL 随会话):会话已解散,残留 bind_conv 会让
+		// 成员判定永远失败且留下悬空语义;行保留(服务属于属主/节点)。
+		if _, e := tx.ExecContext(ctx, `UPDATE services SET bind_conv=NULL WHERE bind_conv=?`, convID); e != nil {
+			return e
+		}
 		return nil
 	})
 	if err != nil {

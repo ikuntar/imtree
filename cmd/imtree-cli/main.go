@@ -78,6 +78,7 @@ func runTrustCA(args []string) error {
 	fs := flag.NewFlagSet("trust-ca", flag.ContinueOnError)
 	ca := fs.String("ca", "", "根 CA PEM 路径(或 IMTREE_CA)")
 	printOnly := fs.Bool("print", false, "只打印导入指引,不修改系统")
+	fp := fs.String("fingerprint", "", "根 CA SHA-256 指纹(TOFU 校验;不一致即中止)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -85,7 +86,12 @@ func runTrustCA(args []string) error {
 	if path == "" {
 		return errors.New("缺必填:ca/IMTREE_CA(根 CA PEM 路径)")
 	}
-	return imtreeclient.RunTrustCA(imtreeclient.TrustOptions{CAPath: path, PrintOnly: *printOnly}, os.Stdout)
+	return imtreeclient.RunTrustCA(imtreeclient.TrustOptions{
+		CAPath:      path,
+		PrintOnly:   *printOnly,
+		Fingerprint: *fp,
+		In:          os.Stdin,
+	}, os.Stdout)
 }
 
 // runDaemon:imtree-cli daemon —— 常驻引擎 + 本机 socket 控制面(E-7)。

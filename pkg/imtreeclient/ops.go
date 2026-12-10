@@ -2,8 +2,7 @@
 // 多流并发(云端按 DATA 帧头 RID 做流标签路由):客户端为每条本地连接取一个唯一
 // 流标签 r(= STREAM_OPEN 帧头 RID,该流双向 DATA 帧头 RID 恒为 r),以 r 在
 // sinks 表登记下行落点;读者循环按 f.RID 精确投递,多路互不串流。网关内部另有
-// provider 腿重映射,客户端无需感知。尚未升级的网关(DATA 头 RID 不带流标签)
-// 回退:恰一条活跃流时按它投递,多条活跃无法判定则丢弃。
+// provider 腿重映射,客户端无需感知。
 package imtreeclient
 
 import (
@@ -307,6 +306,12 @@ func (c *Client) directFallback(svcID, userID string, cause error) {
 // 连接(err=失败原因,调用方回落 relay);used=true:对拷已结束(err=对拷结果,
 // nil=本地正常收尾)。直传全程不占流标签、不写云端 sink(直传字节不进云)。
 func (c *Client) tryDirect(ctx context.Context, svcID, lanAddr string, local net.Conn) (bool, error) {
+	// 拨号前先验地址:只允许私网 IP 字面量(拒绝公网/链路本地/未指定/多播/
+	// 生产回环与主机名)。云端 SVC_LIST 的 lan 提示不可信,防止把本地流量
+	// 引到任意主机(如云元数据地址)。
+	if err := validateLANAddr(lanAddr, c.testAllowLoopbackDirect); err != nil {
+		return false, err
+	}
 	d := &net.Dialer{Timeout: directProbeTimeout}
 	up, err := d.DialContext(ctx, "tcp", lanAddr)
 	if err != nil {

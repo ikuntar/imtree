@@ -92,6 +92,10 @@ func (b *udpBridge) readLoop() {
 			continue
 		}
 		pc := b.tbl.getOrCreate(src, b.local, time.Now())
+		if pc == nil { // 伪连接表满(maxUDPPConns):丢包,不建立无界状态
+			b.dropped.Add(1)
+			continue
+		}
 		payload := make([]byte, udpTagSize+m)
 		binary.BigEndian.PutUint32(payload[:udpTagSize], pc.id)
 		copy(payload[udpTagSize:], buf[:m])
@@ -112,6 +116,7 @@ func (b *udpBridge) writeLoop() {
 		case payload := <-b.out:
 			if err := b.s.sendFrame(frame.NewDataFrame(b.prid, payload)); err != nil {
 				b.n.logger().Warn("noded: UDP DATA 上云失败,桥收敛", "prid", b.prid, "err", err)
+				b.s.removeUDPBridge(b)
 				b.shutdown()
 				return
 			}

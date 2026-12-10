@@ -65,7 +65,7 @@ type nodeRegStore interface {
 	// UpsertNodeServices 全量覆盖式服务声明落库:逐条 upsert(软摘除的 id 复活),
 	// 本节点本次未声明的活跃行置 removed_at(软摘除)。decls 为空=本节点已无服务。
 	UpsertNodeServices(ctx context.Context, nodeID, registeredBy string, decls []SvcRegDecl, now int64) error
-	UpsertNodeShares(ctx context.Context, nodeID string, shares []ShareDecl) error
+	UpsertNodeShares(ctx context.Context, nodeID, ownerID string, shares []ShareDecl) error
 	SetNodeOffline(ctx context.Context, id string) error
 }
 
@@ -105,10 +105,23 @@ func nodeAuditDetail(services, shares int) string {
 	return string(b)
 }
 
-// shareMember 共享目录 ACL=会话判定(§4):目标服务对应 shares 行且 bind_conv
-// 非空时,请求者是该会话成员即放行。与属主/grant 判定并列(STREAM_OPEN 第三条)。
-// 任何一步取不到数据都回 false —— 失败方向=拒(不因存储故障放宽权限)。
-func (srv *Server) shareMember(userID string, ent *services.Entry) bool {
+// grantChecker 显式授权判定面(Store 已实现;独立小接口便于类型断言/桩装配)。
+type grantChecker interface {
+	CheckGrant(principal, resource, perm, devicePubkey string, now int64) (bool, error)
+}
+
+// now 授权判定的时间基准(单点;便于将来注入测试时钟而无需改调用面)。
+func (srv *Server) now() time.Time { return time.Now() }
+
+// shareAccess 共享目录 ACL 判定(§4,STREAM_OPEN 第三/四条放行路径):
+//  1. 目标服务对应 shares 行且 bind_conv 非空 → 请求者是该会话成员即放行;
+//  2. 否则(shares 行有稳定 id)认 share 级显式授权:resource ∈ {id, "share:"+id}
+//     × perm ∈ {dav:mount, file:read},未撤销未过期,principal=我或我会话;
+//     grant 带 cnf 绑定时仅绑定设备放行(devicePubkey 空=拒,安全方向)。
+//
+// 未挂载(bind_conv 空)且无授权 = 拒——不能因「未挂载」把目录变成公开入口。
+// 任何一步取不到数据都回 false(失败方向=拒,不因存储故障放宽权限)。
+func (srv *Server) shareAccess(userID, devicePubkey string, ent *services.Entry) bool {
 	if srv.store == nil || ent == nil || userID == "" {
 		return false
 	}
@@ -117,11 +130,37 @@ func (srv *Server) shareMember(userID string, ent *services.Entry) bool {
 		return false
 	}
 	sh, found, err := sa.ShareByService(context.Background(), ent.NodeID, ent.ID, ent.Name)
-	if err != nil || !found || sh.BindConv == "" {
+	if err != nil || !found {
 		return false
 	}
-	member, err := srv.store.IsMember(sh.BindConv, userID)
-	return err == nil && member
+	// ① ACL=会话:绑定非空时只认成员资格(与既有 TestStreamOpenShareACL 同义)。
+	if sh.BindConv != "" {
+		member, merr := srv.store.IsMember(sh.BindConv, userID)
+		if merr == nil && member {
+			return true
+		}
+	}
+	// ② 显式 share 级授权:两种资源形态(裸 id / share:<id>)去重后 × 两种权限。
+	if sh.ID == "" {
+		return false
+	}
+	gc, ok := srv.store.(grantChecker)
+	if !ok {
+		return false
+	}
+	resources := []string{sh.ID}
+	if alt := "share:" + sh.ID; alt != sh.ID {
+		resources = append(resources, alt)
+	}
+	now := srv.now().Unix()
+	for _, res := range resources {
+		for _, perm := range []string{"dav:mount", "file:read"} {
+			if granted, gerr := gc.CheckGrant(userID, res, perm, devicePubkey, now); gerr == nil && granted {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // svcBindConvReader services.bind_conv 取数面(由 adapters.StoreAdapter 实现)。
@@ -196,7 +235,7 @@ func (srv *Server) persistNodeRegistration(p *frame.SvcRegPayload, registeredBy 
 	if len(decls) == 0 {
 		return
 	}
-	if err := st.UpsertNodeShares(context.Background(), nodeID, decls); err != nil {
+	if err := st.UpsertNodeShares(context.Background(), nodeID, registeredBy, decls); err != nil {
 		log.Printf("api: 共享目录落库失败(%s): %v", nodeID, err)
 	}
 }

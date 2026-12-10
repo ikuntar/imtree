@@ -54,20 +54,20 @@ var (
 // (测试拨表用;零值/nil=时间走 time.Now);auditor/limiter 见 options.go,
 // kicker 为可选会话踢线面(设备吊销时尽力踢活跃会话,见 options.go)。
 type Handler struct {
-	cred    CredService
-	users   Store
-	Now     func() time.Time
-	auditor *audit.Logger
-	limiter *ratelimit.Limiter
-	kicker  SessionKicker
-	ownerOf ServiceOwnerLookup // 资源属主查询(grants 校验;见 options.go)
-	grants  GrantsStore        // 授权持久面(nil=回退 h.users 断言)
-	shares  SharesStore        // 共享目录数据面(nil=回退 h.users 断言;见 options.go)
-	convs   ConvStore          // 控制面会话/用户数据面(nil=回退 h.users 断言;见 controlplane.go)
-	logouts LogoutService      // 单设备登出面(nil=回退 h.cred 断言;见 controlplane.go)
-	svcList ServiceListFunc    // 服务注册表活表快照(nil=只有 DB 数据源;见 services_list.go)
-	storage *StorageLimits     // 云盘额度口径(nil=不下发 storage;见 options.go)
-	refresh TokenRefresher     // HTTP 续期面(nil=端点回 501;见 options.go)
+	cred     CredService
+	users    Store
+	Now      func() time.Time
+	auditor  *audit.Logger
+	limiter  *ratelimit.Limiter
+	kicker   SessionKicker
+	ownerOf  ServiceOwnerLookup // 资源属主查询(grants 校验;见 options.go)
+	grants   GrantsStore        // 授权持久面(nil=回退 h.users 断言)
+	shares   SharesStore        // 共享目录数据面(nil=回退 h.users 断言;见 options.go)
+	convs    ConvStore          // 控制面会话/用户数据面(nil=回退 h.users 断言;见 controlplane.go)
+	logouts  LogoutService      // 单设备登出面(nil=回退 h.cred 断言;见 controlplane.go)
+	svcList  ServiceListFunc    // 服务注册表活表快照(nil=只有 DB 数据源;见 services_list.go)
+	storage  *StorageLimits     // 云盘额度口径(nil=不下发 storage;见 options.go)
+	refresh  TokenRefresher     // HTTP 续期面(nil=端点回 501;见 options.go)
 	admin    AdminStore         // 管理端数据面(nil=回退 h.users 类型断言)
 	acct     AccountAdmin       // 账号治理面(nil=回退 h.cred 类型断言)
 	ukicker  UserKicker         // 按用户踢线面(nil=不即时断连)

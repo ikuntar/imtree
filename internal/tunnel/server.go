@@ -104,6 +104,17 @@ func (s *Server) OpenStream() (net.Conn, error) {
 	return stream, nil
 }
 
+// IsClosed 报告隧道会话是否已关闭(显式 Close 或 yamux 会话已终止;
+// sess 为 nil 的零值/未装配句柄一律视为关闭)。
+func (s *Server) IsClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed || s.sess == nil || s.sess.IsClosed()
+}
+
+// Alive 存活位(上层 Provider.Alive/重连换代判定用)。
+func (s *Server) Alive() bool { return !s.IsClosed() }
+
 // Close 关闭会话(向对端发 shutdown),幂等:重复调用返回 nil。
 // 注意:关闭会话后 Control/AcceptData/OpenStream 均报错,上层应重建隧道。
 func (s *Server) Close() error {

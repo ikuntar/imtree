@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -376,6 +377,7 @@ func TestDirectShortcut(t *testing.T) {
 	port := freePort(t)
 	var buf lockedBuf
 	c := newTestClientOut(fc, map[string]string{"node:echo": strconv.Itoa(port)}, &buf)
+	c.testAllowLoopbackDirect = true // 假 LAN 回显起在 127.0.0.1(生产默认拒绝回环)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() { _ = c.Run(ctx) }()
@@ -415,6 +417,7 @@ func TestDirectFallbackRelay(t *testing.T) {
 
 	var buf lockedBuf
 	c := newTestClientOut(fc, map[string]string{"node:echo": strconv.Itoa(port)}, &buf)
+	c.testAllowLoopbackDirect = true // 假 LAN 地址是 127.0.0.1(死端口:仍须走探测失败路径)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() { _ = c.Run(ctx) }()
@@ -573,5 +576,132 @@ func TestVerifyServerChainEKU(t *testing.T) {
 	}
 	if err := verifyServerChain([][]*x509.Certificate{{srv}}, strings.Repeat("0", 64)); err == nil {
 		t.Fatal("根 pin 不符应拒")
+	}
+}
+
+// ------------------------------------------------- H-4 下行队列 / 直传地址校验
+
+// TestValidateLANAddr 直传候选地址校验:只接受私网 IP 字面量;生产(allowLoopback
+// =false)连回环也拒,测试开关仅放行回环。公网/链路本地(元数据地址)/未指定/
+// 多播/主机名/坏端口一律拒绝。
+func TestValidateLANAddr(t *testing.T) {
+	cases := []struct {
+		addr          string
+		allowLoopback bool
+		ok            bool
+	}{
+		{"192.168.1.5:8080", false, true},
+		{"10.0.0.1:1", false, true},
+		{"172.16.0.1:65535", false, true},
+		{"[fd00::1]:443", false, true},
+		{"127.0.0.1:80", true, true},
+		{"[::1]:80", true, true},
+		{"127.0.0.1:80", false, false},
+		{"[::ffff:127.0.0.1]:80", false, false},
+		{"169.254.169.254:80", false, false},
+		{"8.8.8.8:443", false, false},
+		{"example.com:80", false, false},
+		{"0.0.0.0:80", false, false},
+		{"224.0.0.1:80", false, false},
+		{"10.0.0.1:0", false, false},
+		{"10.0.0.1:65536", false, false},
+		{"10.0.0.1:abc", false, false},
+		{"10.0.0.1", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%s/allowLoopback=%v", tc.addr, tc.allowLoopback), func(t *testing.T) {
+			err := validateLANAddr(tc.addr, tc.allowLoopback)
+			if tc.ok && err != nil {
+				t.Fatalf("%q 应接受: %v", tc.addr, err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatalf("%q 应拒绝", tc.addr)
+			}
+		})
+	}
+}
+
+// TestReadLoopNoSingleSinkBleed 删除「恰一条活跃流」回退:即便同时恰有两条活跃
+// 流,DATA 头 RID 无匹配也一律丢弃(旧回退在此会投给唯一流 —— 但本用例故意登记
+// 两条流,并验证未匹配帧不进任何一条);精确匹配的帧只进对应 sink。
+func TestReadLoopNoSingleSinkBleed(t *testing.T) {
+	server, client := net.Pipe()
+	s := &sess{conn: client}
+	u := newUpstream(context.Background(), s, newPending())
+	done := make(chan struct{})
+	go u.readLoop(done)
+
+	a1, b1 := net.Pipe()
+	a2, b2 := net.Pipe()
+	defer a1.Close()
+	defer b1.Close()
+	defer a2.Close()
+	defer b2.Close()
+	if !u.addSink(1, a1) || !u.addSink(2, a2) {
+		t.Fatal("上游未关闭时应接受 sink 登记")
+	}
+
+	writeData := func(rid uint32, payload string) {
+		t.Helper()
+		if err := frame.WriteFrame(server, &frame.Frame{
+			Header:  frame.Header{Ver: 1, Type: frame.TypeData, RID: rid},
+			Payload: []byte(payload),
+		}); err != nil {
+			t.Fatalf("写 DATA 帧 RID=%d: %v", rid, err)
+		}
+	}
+	// expectNoData 断言两端在 250ms 内收不到数据(EOF/连接关闭视为失败:那说明
+	// 帧被误投或被误关,不再是「丢弃」)。
+	expectNoData := func(conn net.Conn, name string) {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+		var b [16]byte
+		n, err := conn.Read(b[:])
+		if err == nil {
+			t.Fatalf("%s 不应收到数据,却读到 %q", name, b[:n])
+		}
+		if errors.Is(err, io.EOF) {
+			t.Fatalf("%s 应读超时而非 EOF(连接被误关)", name)
+		}
+	}
+
+	// 未登记的流标签 99:两条活跃流都不该收到(单流回退已删除)。
+	writeData(99, "x")
+	expectNoData(b1, "sink 1")
+	expectNoData(b2, "sink 2")
+
+	// 精确匹配流 1:只有 sink 1 收到。
+	writeData(1, "one")
+	_ = b1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 3)
+	if _, err := io.ReadFull(b1, buf); err != nil {
+		t.Fatalf("sink 1 应收到自己的 DATA: %v", err)
+	}
+	if string(buf) != "one" {
+		t.Fatalf("sink 1 数据失真: %q", buf)
+	}
+	expectNoData(b2, "sink 2")
+
+	u.shutdown()
+	_ = server.Close()
+	_ = client.Close()
+	<-done // 读循环随连接关闭退出(无 goroutine 泄漏)
+}
+
+// TestStreamSinkOverflowCloses 单流下行积压超上限:enqueue 失败、只关本流,且
+// 关闭后不再接收(读端看到 EOF)。锁外关闭不影响其它流(见上用例)。
+func TestStreamSinkOverflowCloses(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	s := newStreamSink(a)
+	if s.enqueue(make([]byte, streamSinkMaxBytes+1)) {
+		t.Fatal("超出单流上限的入队应失败")
+	}
+	if s.enqueue([]byte("x")) {
+		t.Fatal("溢出关闭后再次入队应失败")
+	}
+	_ = b.SetReadDeadline(time.Now().Add(time.Second))
+	if n, err := b.Read(make([]byte, 1)); err == nil {
+		t.Fatalf("溢出后 sink 应已关闭,却仍读到 %d 字节", n)
 	}
 }

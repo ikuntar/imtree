@@ -12,7 +12,12 @@ package files
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"log"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -83,6 +88,11 @@ func (g *GCer) Once(ctx context.Context) int {
 	if swept := g.h.blobs.sweepOrphanTmp(now); swept > 0 {
 		g.logf("files GC: 清理孤儿临时文件 %d 个", swept)
 	}
+	// 缩略图派生产物同样是孤儿来源(用户删除/GC 后残留、.tmp 半成品),
+	// 每轮顺带清理(H-8),避免 thumbs/ 目录无界增长。
+	if swept := g.sweepOrphanThumbs(ctx, now); swept > 0 {
+		g.logf("files GC: 清理孤儿缩略图 %d 个", swept)
+	}
 	ids, err := g.h.db.ListGCCandidates(ctx, now.Unix(), readyGraceS, uploadGraceS)
 	if err != nil {
 		g.logf("files GC: 列候选失败: %v", err)
@@ -114,6 +124,8 @@ func (g *GCer) Once(ctx context.Context) int {
 			g.logf("files GC: %s 清主对象失败: %v", id, err)
 			continue
 		}
+		// 主对象已是墓碑:缩略图派生产物一并清除(H-8),不留可下发的孤儿档。
+		removeAllThumbs(g.h.cfg.DataDir, id)
 		if err := markDeleted(ctx, g.h.db, id, now); err != nil {
 			g.logf("files GC: %s 置 deleted 失败: %v", id, err)
 			continue
@@ -124,4 +136,75 @@ func (g *GCer) Once(ctx context.Context) int {
 		g.logf("files GC: 本轮回收 %d 个文件(候选 %d)", n, len(ids))
 	}
 	return n
+}
+
+// sweepOrphanThumbs 清理缩略图目录中的孤儿派生产物(H-8),返回清理个数:
+//   - *.tmp 半成品:超 orphanTmpGraceS(24h)才删,避免误删进行中的 rename;
+//   - <fid>_256.jpg / <fid>_1024.jpg / <fid>.none / <fid>.failed:
+//     files 行已不存在(sql.ErrNoRows)或已 deleted → 整个文件的缩略图产物
+//     (含标记与 .tmp)一并清除。
+//
+// 目录不存在或任何读取错误一律返回 0(GC 不因缩略图侧失败而中断)。
+func (g *GCer) sweepOrphanThumbs(ctx context.Context, now time.Time) int {
+	dir := thumbDir(g.h.cfg.DataDir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	cutoff := now.Add(-time.Duration(orphanTmpGraceS) * time.Second)
+	swept := 0
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil || info.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if strings.HasSuffix(name, ".tmp") {
+			if info.ModTime().Before(cutoff) && os.Remove(filepath.Join(dir, name)) == nil {
+				swept++
+			}
+			continue
+		}
+		fid, ok := thumbFileID(name)
+		if !ok {
+			continue
+		}
+		var status string
+		err = g.h.db.QueryRow(ctx, `SELECT status FROM files WHERE id=?`, fid).Scan(&status)
+		switch {
+		case errors.Is(err, sql.ErrNoRows): // 行已物理删除 → 孤儿
+		case err == nil && status == "deleted":
+		default: // 查询失败:本轮跳过,下轮重试
+			continue
+		}
+		removeAllThumbs(g.h.cfg.DataDir, fid)
+		swept++
+	}
+	return swept
+}
+
+// thumbFileID 从缩略图产物/标记文件名反解 file_id:
+// <fid>_256.jpg / <fid>_1024.jpg / <fid>.none / <fid>.failed。
+// 非本包命名或 fid 非法(路径注入防护)返回 ok=false。
+func thumbFileID(name string) (string, bool) {
+	var fid string
+	switch {
+	case strings.HasSuffix(name, "_256.jpg"):
+		fid = strings.TrimSuffix(name, "_256.jpg")
+	case strings.HasSuffix(name, "_1024.jpg"):
+		fid = strings.TrimSuffix(name, "_1024.jpg")
+	case strings.HasSuffix(name, thumbMarkNone):
+		fid = strings.TrimSuffix(name, thumbMarkNone)
+	case strings.HasSuffix(name, thumbMarkFailed):
+		fid = strings.TrimSuffix(name, thumbMarkFailed)
+	default:
+		return "", false
+	}
+	if !validFileID(fid) {
+		return "", false
+	}
+	return fid, true
 }

@@ -609,6 +609,9 @@ func run() error {
 	if err := srv.Shutdown(shutCtx); err != nil {
 		logger.Warn("HTTP 优雅关闭超时", "err", err)
 	}
+	// 缩略图 worker 池必须先于 db.Close 停掉:Close 取消 ctx 并等 worker 退出,
+	// 保证 store 收尾(checkpoint/关连接)时不再有文件副作用后台任务在跑。
+	filesH.Close()
 
 	// ---- 5.1 关停同步屏障(顺序显式,不依赖 defer 栈隐式排序)----
 	// 停监听 → cancel()(驱动 GC/冷备随 ctx 收敛)→ 等后台任务退出(ShutdownTimeout

@@ -158,16 +158,16 @@
 - [x] C-3 `sharewebdav` 禁用 Windows `\`/`:` 路径穿越、拦截 `PUT /` 根路径临时文件写入、`RemoveAll`/`Rename` 不跟随末段符号链接
 - [x] C-4 文件分片上传/合并限制单文件最大分片数（`maxChunksPerFile = 4096`），消除 `chunk_size=1` OOM 放大
 
-### Phase 2（P1 高危风险，推进中）
+### Phase 2（P1 高危风险，已完成）
 - [x] H-1 多用户同 `device_id` 串号/互踢（`devices` 改为 `(user_id, device_id)` 复合主键与 `KickDevice(userID, deviceID)`）
 - [x] H-2 `:8444`/`:8445` `negotiateTransport` 握手/AUTH 超时与 16KiB 帧限；修复 `ratelimit.Limiter` `expired()` 条件反转、调度 `Recycle()`、`overrideRule` 保留 `Period` 及 `device_id` ≤64 校验
 - [x] H-3 `node_listen`（`:8445`）与 `listen_internal`（`:8444`）默认绑定收窄为 `127.0.0.1`
-- [ ] H-4 流平面去 `s.last`/`len(sinks)==1` 跨流串流、每流有界缓冲防卡死节点、修复 `closeStreamsForSession` 空指针/槽位泄漏、`Alive()` 判 `!IsClosed()` 与 UDP 协议校验
-- [ ] H-5 三层共享模型收口：`ListShareACLForUser` 补 `s.public=1`、`UpsertNodeShares` 写 `owner_id` 且不覆盖控制面绑定、`canConnect` 认 `share:` grant、`DissolveConv` 清理 `services.bind_conv`
+- [x] H-4 流平面去 `s.last`/`len(sinks)==1` 跨流串流、每流有界缓冲防卡死节点、修复 `closeStreamsForSession` 空指针/槽位泄漏、`Alive()` 判 `!IsClosed()` 与 UDP 协议校验
+- [x] H-5 三层共享模型收口：`ListShareACLForUser` 补 `s.public=1`、`UpsertNodeShares` 写 `owner_id` 且不覆盖控制面绑定、`canConnect` 认 `share:` grant、`DissolveConv` 清理 `services.bind_conv`
 - [x] H-6 账号与会话生命周期一致性：改密/重置/登出/TV-07 补全踢线、停用单事务原子化、`VerifyAccess` 校验 `disabled=0`、最后管理员降级/停用 TOCTOU 进事务
 - [x] H-7 Agent 体系加固：`Scope` 在帧路由层强检、`sameIdentity` 禁止混用 `user:`/`agent:`、`grants` 禁止对 `agent:*` 授予永久 `acl`
-- [ ] H-8 文件/缩略图/撤回附件防护：配额单事务扣减、缩略图改有界 worker 池、GC 清理孤儿缩略图、`RevokeMessage` 清理关联附件或阻断已撤回附件下载
-- [ ] H-9 客户端安全：`imtreeclient` `tryDirect` 校验 `node.lan` 私网 IP、`mount.go` `ServiceID` 白名单防 `.reg` 注入、`trust-ca` 确认证书指纹
+- [x] H-8 文件/缩略图/撤回附件防护：配额单事务扣减、缩略图改有界 worker 池、GC 清理孤儿缩略图、`RevokeMessage` 清理关联附件或阻断已撤回附件下载
+- [x] H-9 客户端安全：`imtreeclient` `tryDirect` 校验 `node.lan` 私网 IP、`mount.go` `ServiceID` 白名单防 `.reg` 注入、`trust-ca` 确认证书指纹
 
 ### Phase 3（P2 中危与系统缺陷，待做）
 - [ ] M-1 `dissolve` 非成员 404 抗枚举
@@ -181,4 +181,5 @@
 - [ ] D-2 审计导出改为只读连接池流式校验
 - [ ] D-3 `KeyRing` 持久化与 `Rotate` 重叠期修复、过期行定时 GC、`convChanges` `has_more` 修复、`ListAdminInvites` 过滤已过期记录
 - [ ] D-4 `bwlimit` 下行限速计在消费端而非发送入队前
+- [ ] 流级信用窗口(协议 v1.1,替代 4MiB/流有界缓冲)
 

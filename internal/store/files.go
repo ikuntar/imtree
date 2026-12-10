@@ -8,8 +8,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
+
+// ErrQuotaExceeded 用户云盘配额不足(单事务配额校验与落库原子返回)。
+var ErrQuotaExceeded = errors.New("store: 超出用户配额")
 
 // InitiateFile 写入 uploading 行(initiated_at 起算,超 24h 未 complete 归 GC,B 判据)。
 // 配额/大小预检在调用方(水位 90% 写满保护:不足一律 507,Q14;
@@ -25,6 +29,55 @@ func (d *DB) InitiateFile(ctx context.Context, id, ownerID, name, sha256, path, 
 	}
 	return d.InTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec(
+			`INSERT INTO files(id,owner_id,name,size,sha256,path,mime,chunk_size,status,initiated_at,hold_until,hold_reason,created_at)
+			 VALUES(?,?,?,?,?,?,?,?, 'uploading', ?,?,?,?)`,
+			id, ownerID, name, size, sha256, path, mime, chunkSize, now,
+			nullInt64(holdUntil), reason, now)
+		if err != nil {
+			return fmt.Errorf("store: initiate 文件: %w", err)
+		}
+		return nil
+	})
+}
+
+// InitiateFileWithQuota 在单写事务内完成配额校验与 uploading 行写入(H-8 原子配额):
+// 优先读 users.quota_bytes(NULL/空/非法/负值回落 defaultQuota);quota>=0 时按
+// 非 deleted 文件 size 求和校验,防并发 POST /files 突破配额。
+func (d *DB) InitiateFileWithQuota(ctx context.Context, id, ownerID, name, sha256, path, mime string,
+	size, chunkSize, now int64, expectMessage bool, holdUntil, defaultQuota int64) error {
+
+	reason := sql.NullString{}
+	if expectMessage {
+		reason = sql.NullString{String: "expect_message", Valid: true}
+	}
+	return d.InTx(ctx, func(tx *sql.Tx) error {
+		quota := defaultQuota
+		var rawQuota sql.NullString
+		err := tx.QueryRow(`SELECT quota_bytes FROM users WHERE id=?`, ownerID).Scan(&rawQuota)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("store: 查询用户配额: %w", err)
+		}
+		if err == nil && rawQuota.Valid {
+			if s := strings.TrimSpace(rawQuota.String); s != "" {
+				if q, perr := strconv.ParseInt(s, 10, 64); perr == nil && q >= 0 {
+					quota = q
+				}
+			}
+		}
+
+		var used int64
+		if err := tx.QueryRow(
+			`SELECT COALESCE(SUM(size), 0) FROM files WHERE owner_id=? AND status != 'deleted'`,
+			ownerID).Scan(&used); err != nil {
+			return fmt.Errorf("store: 查询已用配额: %w", err)
+		}
+		if quota >= 0 {
+			if used >= quota || size > quota-used {
+				return ErrQuotaExceeded
+			}
+		}
+
+		_, err = tx.Exec(
 			`INSERT INTO files(id,owner_id,name,size,sha256,path,mime,chunk_size,status,initiated_at,hold_until,hold_reason,created_at)
 			 VALUES(?,?,?,?,?,?,?,?, 'uploading', ?,?,?,?)`,
 			id, ownerID, name, size, sha256, path, mime, chunkSize, now,

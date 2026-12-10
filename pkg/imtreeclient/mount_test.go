@@ -35,6 +35,31 @@ func TestNormalizeDrive(t *testing.T) {
 	}
 }
 
+func TestValidateServiceID(t *testing.T) {
+	for _, in := range []string{"node:webdav", "a.b-c_d:1"} {
+		if err := ValidateServiceID(in); err != nil {
+			t.Fatalf("ValidateServiceID(%q) 应通过: %v", in, err)
+		}
+	}
+	bad := []string{
+		"",
+		strings.Repeat("a", 129),
+		"node:webdav\r\nInjected",
+		"a..b",
+		".abc",
+		"abc.",
+		":abc",
+		"abc:",
+		"a/b",
+		"a b",
+	}
+	for _, in := range bad {
+		if err := ValidateServiceID(in); err == nil {
+			t.Fatalf("ValidateServiceID(%q) 应报错", in)
+		}
+	}
+}
+
 func TestJoinWebDAVURL(t *testing.T) {
 	got, err := JoinWebDAVURL("127.0.0.1:18080", "", false)
 	if err != nil {
@@ -65,6 +90,9 @@ func TestJoinWebDAVURL(t *testing.T) {
 	}
 	if _, err := JoinWebDAVURL("ftp://x/y", "", false); err == nil {
 		t.Fatal("非 http/https 应报错")
+	}
+	if _, err := JoinWebDAVURL("gw.example.com:8443", "node:webdav\r\n[Injected]", true); err == nil {
+		t.Fatal("网关 service id 换行注入应报错")
 	}
 }
 
@@ -143,6 +171,25 @@ func TestRegFileTextSizeLimitClamp(t *testing.T) {
 	}
 }
 
+func TestRegFileTextSanitizes(t *testing.T) {
+	text := RegFileText(RegOptions{Endpoint: Endpoint{
+		ServiceID: "a\nb",
+		URL:       "http://h/\r\n[evil]",
+		UNC:       `\\h\x` + "\r\n",
+		Mode:      "relay\x01",
+		Host:      "h\r\n[evil]",
+		Drive:     "W:",
+	}})
+	if !strings.HasPrefix(text, "Windows Registry Editor Version 5.00\r\n") {
+		t.Fatalf(".reg 头被破坏:\n%q", text)
+	}
+	for _, bad := range []string{"a\nb", "\r\n[evil]", "relay\x01"} {
+		if strings.Contains(text, bad) {
+			t.Fatalf(".reg 文本仍含未净化内容 %q:\n%s", bad, text)
+		}
+	}
+}
+
 func TestBuildEndpointPrecedence(t *testing.T) {
 	ep, err := BuildEndpoint(MountOptions{
 		LocalAddr: "127.0.0.1:18080",
@@ -175,6 +222,9 @@ func TestBuildEndpointPrecedence(t *testing.T) {
 	}
 	if _, err := BuildEndpoint(MountOptions{LocalAddr: "127.0.0.1:1", Drive: "C:"}); err == nil {
 		t.Fatal("C: 应被拒")
+	}
+	if _, err := BuildEndpoint(MountOptions{LocalAddr: "127.0.0.1:1", ServiceID: "node:webdav\n[evil]"}); err == nil {
+		t.Fatal("service id 换行注入应被拒")
 	}
 }
 

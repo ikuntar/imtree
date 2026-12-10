@@ -154,8 +154,12 @@ type MessageDraft struct {
 }
 
 // RevokeMessage 撤回:原地改写**原行**为墓碑(kind='revoke'、清 body/attachments、
-// head.reply 记录),不占新 seq、禁止物理删行(PROTOCOL §4.3/Q12)。
-// 附带 files.ref_count 维护:被引用文件引用 -1(GC 判据联动,Q13)。
+// 清 head(原回复引用/附件线索随墓碑一起失效),不占新 seq、禁止物理删行
+// (PROTOCOL §4.3/Q12)。
+// 附带 files.ref_count 维护:被引用文件引用 -1(GC 判据联动,Q13)。引用来源
+// 同时包含 messages.attachments 与 head 里的可选 "attachments" 数组(同一
+// [{file_id,...}] schema,按 fid 去重,避免双计);撤回最后一条引用时文件回到
+// ready 并清 conv_id/linked_at(不再构成任何会话的挂接件,§7 不变式)。
 //
 // 变更计数(第三批需求 #2 方案 A):撤回同样不产生新 seq,离线客户端靠 rev 才能
 // 发现「这条已经被撤了」。故在同一事务内先 bump 会话 rev,再把 rev 与
@@ -165,9 +169,9 @@ type MessageDraft struct {
 func (d *DB) RevokeMessage(ctx context.Context, convID string, targetSeq int64, revokedAt int64) error {
 	return d.InTx(ctx, func(tx *sql.Tx) error {
 		var att sql.NullString
-		var kind string
-		e := tx.QueryRow(`SELECT kind, attachments FROM messages WHERE conv_id=? AND seq=?`,
-			convID, targetSeq).Scan(&kind, &att)
+		var head, kind string
+		e := tx.QueryRow(`SELECT kind, attachments, COALESCE(head,'') FROM messages WHERE conv_id=? AND seq=?`,
+			convID, targetSeq).Scan(&kind, &att, &head)
 		if errors.Is(e, sql.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -182,20 +186,38 @@ func (d *DB) RevokeMessage(ctx context.Context, convID string, targetSeq int64, 
 		if e != nil {
 			return e
 		}
-		// 墓碑改写:body/attachments 置 NULL(FTS 触发器据此摘索引,Q16「墓碑不进索引」)
+		// 墓碑改写:body/attachments/head 置 NULL(FTS 触发器据此摘索引,
+		// Q16「墓碑不进索引」;head 里的回复/附件线索不得在墓碑上残留)。
 		if _, e = tx.Exec(`UPDATE messages SET rev=?, updated_at=?, kind='revoke',
-			body=NULL, attachments=NULL
+			body=NULL, attachments=NULL, head=NULL
 			WHERE conv_id=? AND seq=?`, newRev, revokedAt, convID, targetSeq); e != nil {
 			return e
 		}
-		// 引用计数递减(GC「引用 0」判据,Q13;JSON 解析在应用层完成属二期,
-		// 此处对已挂接文件粗粒度 -1 由 attachments 携带的 file_id 列表驱动)
+		// 引用计数递减(GC「引用 0」判据,Q13):attachments 与 head.attachments
+		// 两个来源合并去重,同一文件只减一次。最后一个引用撤销时文件回 ready 并
+		// 解除会话挂接(conv_id/linked_at 置 NULL),否则会留下「linked 但引用 0」
+		// 的孤儿行——既违 §7 不变式,也让非成员鉴权按 conv_id 误放行。
+		var fids []string
 		if att.Valid && att.String != "" {
-			for _, fid := range fileIDsFromJSON(att.String) {
-				if _, e = tx.Exec(`UPDATE files SET ref_count = CASE WHEN ref_count>0 THEN ref_count-1 ELSE 0 END
-					WHERE id=?`, fid); e != nil {
-					return e
-				}
+			fids = append(fids, fileIDsFromJSON(att.String)...)
+		}
+		fids = append(fids, fileIDsFromHeadJSON(head)...)
+		seen := make(map[string]struct{}, len(fids))
+		for _, fid := range fids {
+			if fid == "" {
+				continue
+			}
+			if _, dup := seen[fid]; dup {
+				continue
+			}
+			seen[fid] = struct{}{}
+			if _, e = tx.Exec(`UPDATE files
+   SET ref_count = CASE WHEN ref_count > 1 THEN ref_count - 1 ELSE 0 END,
+       status    = CASE WHEN status = 'linked' AND ref_count <= 1 THEN 'ready' ELSE status END,
+       conv_id   = CASE WHEN ref_count <= 1 THEN NULL ELSE conv_id END,
+       linked_at = CASE WHEN status = 'linked' AND ref_count <= 1 THEN NULL ELSE linked_at END
+ WHERE id = ?`, fid); e != nil {
+				return e
 			}
 		}
 		return nil
@@ -386,6 +408,25 @@ func fileIDsFromJSON(s string) []string {
 		}
 	}
 	return ids
+}
+
+// fileIDsFromHeadJSON 从 head JSON 对象的可选 "attachments" 数组提取 file_id。
+// head 是 JSON 对象,其 attachments 与 messages.attachments 同 schema
+// ([{file_id,...}]);缺省/非法 JSON 一律 nil(引用维护降级为 no-op,不阻断撤回)。
+func fileIDsFromHeadJSON(s string) []string {
+	if s == "" {
+		return nil
+	}
+	var obj struct {
+		Attachments json.RawMessage `json:"attachments"`
+	}
+	if err := jsonUnmarshalBytes([]byte(s), &obj); err != nil {
+		return nil
+	}
+	if len(obj.Attachments) == 0 {
+		return nil
+	}
+	return fileIDsFromJSON(string(obj.Attachments))
 }
 
 // nullStr 空串 → NULL(schema 约定:body/attachments/head 等可 NULL)。

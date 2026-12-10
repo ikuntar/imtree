@@ -120,13 +120,37 @@ func TestSharesUpsertAndMemberFilter(t *testing.T) {
 	}
 
 	// bind_conv 从有到无 = 解除挂载(覆盖为 NULL → 对所有人可见)。
-	if err := db.UpsertNodeShares(ctx, "n1", []ShareSpec{
+	if err := db.UpsertNodeShares(ctx, "n1", "u-alice", []ShareSpec{
 		{Name: "team", Path: "/srv/team2"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ = db.ListSharesForUser(ctx, "u-bob"); len(got) != 2 {
 		t.Fatalf("解除挂载后非成员应见 2 条:%+v", got)
+	}
+	// owner_id 应写入且节点重注册不得覆盖控制面 bind_conv / public=0。
+	var owner string
+	if err := db.QueryRow(ctx, `SELECT COALESCE(owner_id,'') FROM shares WHERE id='share:n1:team'`).Scan(&owner); err != nil || owner != "u-alice" {
+		t.Fatalf("owner_id 应为 u-alice,实际 %q err=%v", owner, err)
+	}
+	if _, _, err := db.BindShare(ctx, "share:n1:team", "c1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertNodeShares(ctx, "n1", "u-bob", []ShareSpec{
+		{Name: "team", Path: "/srv/team3", BindConv: ""},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var bindAfter string
+	var pubAfter int
+	if err := db.QueryRow(ctx, `SELECT COALESCE(bind_conv,''), public FROM shares WHERE id='share:n1:team'`).Scan(&bindAfter, &pubAfter); err != nil {
+		t.Fatal(err)
+	}
+	if bindAfter != "c1" || pubAfter != 0 {
+		t.Fatalf("控制面绑定应不被节点重注册覆盖,实际 bind=%q public=%d", bindAfter, pubAfter)
+	}
+	if err := db.QueryRow(ctx, `SELECT COALESCE(owner_id,'') FROM shares WHERE id='share:n1:team'`).Scan(&owner); err != nil || owner != "u-alice" {
+		t.Fatalf("既有 owner_id 不得被覆盖,实际 %q err=%v", owner, err)
 	}
 
 	// 节点离线 → Online=false(挂载发现据此展示不可达)。

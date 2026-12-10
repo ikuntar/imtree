@@ -89,6 +89,7 @@ func TestUDPForwardDenied(t *testing.T) {
 func TestUDPBridgeEchoEndToEnd(t *testing.T) {
 	cloud := newFakeCloud(t)
 	node := newTestNode(cloud.addr(), map[string]string{"node:dns": "127.0.0.1:0"})
+	node.SvcProto = map[string]string{"node:dns": "udp"} // 节点侧 proto 同向校验所需
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() { _ = node.Run(ctx) }()

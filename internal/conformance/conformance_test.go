@@ -479,6 +479,7 @@ func TestDumbPipe_字节原样(t *testing.T) {
 	cli.send(frame.TypeStreamOpen, frame.StreamOpenPayload{
 		StreamID: ptrStr("p1"), ServiceID: ptrStr("node:pipe"),
 	})
+	openRID := cli.rid
 	if typ, _ := cli.recv(); typ != frame.TypeAck {
 		t.Fatalf("STREAM_OPEN 应 ACK,得 0x%02X", typ)
 	}
@@ -489,7 +490,7 @@ func TestDumbPipe_字节原样(t *testing.T) {
 		'{', '"', 'c', 'o', 'd', 'e', '"', ':', '"', 'E', 'R', 'R', '"', '}',
 		0x00, 0xFF, 0xFE, 0x7F,
 	}
-	df := &frame.Frame{Header: frame.Header{Ver: 1, Type: frame.TypeData, RID: 99}, Payload: evil}
+	df := &frame.Frame{Header: frame.Header{Ver: 1, Type: frame.TypeData, RID: openRID}, Payload: evil}
 	if err := frame.WriteFrame(cli.conn, df); err != nil { // TypeData 裸字节
 		t.Fatal(err)
 	}

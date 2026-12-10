@@ -72,7 +72,7 @@ func TestRegress_断线5s恢复(t *testing.T) {
 		}
 	}
 	writeFrame(t, s2.ctrl, &frame.Frame{
-		Header:  frame.Header{Ver: 1, Type: frame.TypeData, RID: 11},
+		Header:  frame.Header{Ver: 1, Type: frame.TypeData, RID: 10}, // = STREAM_OPEN RID(该流标签)
 		Payload: []byte("ping-after-recover"),
 	})
 	for i := 0; i < 8; i++ {

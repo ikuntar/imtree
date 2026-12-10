@@ -233,8 +233,8 @@ func (s *stubStore) UpsertNode(_ context.Context, id, name, addr string) error {
 	return nil
 }
 
-// UpsertNodeShares 共享目录批量落桩。
-func (s *stubStore) UpsertNodeShares(_ context.Context, nodeID string, shares []ShareDecl) error {
+// UpsertNodeShares 共享目录批量落桩(ownerID 仅生产存储消费,桩不校验)。
+func (s *stubStore) UpsertNodeShares(_ context.Context, nodeID, _ string, shares []ShareDecl) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nodeShares[nodeID] = append([]ShareDecl(nil), shares...)

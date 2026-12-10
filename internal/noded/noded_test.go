@@ -237,10 +237,9 @@ func TestBridgeEcho(t *testing.T) {
 	}
 
 	// 云→本地→云 回显:发 DATA,应收到内容一致的 DATA。
-	// 注:DATA 头 RID=101 ≠ 该流 prid(=STREAM_OPEN rid=100),此处刻意走
-	// 『未升级网关』回退路径(未命中 prid → 归属最近打开的桥)。
+	// DATA 头 RID 必须等于该流标签(=STREAM_OPEN rid=100);无归属回退已移除。
 	payload := []byte("hello-imtree-p1")
-	writeFrame(t, s.ctrl, frame.NewDataFrame(101, payload))
+	writeFrame(t, s.ctrl, frame.NewDataFrame(100, payload))
 	echo := readFrameTo(t, s.ctrl, 5*time.Second)
 	if echo.Type != frame.TypeData {
 		t.Fatalf("期望 DATA 回显,实际 0x%02X", echo.Type)

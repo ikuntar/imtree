@@ -32,6 +32,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -73,6 +74,19 @@ type ChunkRef struct {
 	Hash string `json:"hash"`
 }
 
+// 缩略图异步池(H-8):complete 成功后入队,固定 2 worker 消费,队列 64。
+// 有界并发防大图解码并发 OOM;队列满即丢弃并落 failed 终态,绝不阻塞 complete。
+const (
+	defaultThumbWorkers = 2
+	defaultThumbQueue   = 64
+)
+
+// thumbJob 一次缩略图生成任务(主对象路径在入队时快照)。
+type thumbJob struct {
+	fileID   string
+	mainPath string
+}
+
 // Handler 数据面 HTTP 入口。diskStat/clock/identify 均可注入(测试桩)。
 type Handler struct {
 	cfg         *config.Config
@@ -89,6 +103,14 @@ type Handler struct {
 	// storageCheck 只读;diskLogf 可注入(测试静默,默认 log.Printf)。
 	diskState *DiskState
 	diskLogf  func(format string, args ...any)
+	// 缩略图异步池(H-8):thumbCtx 取消后 worker 停止取新任务;Close 置
+	// thumbClosed 后不再入队,close(thumbJobs) 后 worker 排空退出。
+	thumbCtx    context.Context
+	thumbCancel context.CancelFunc
+	thumbMu     sync.RWMutex
+	thumbClosed bool
+	thumbJobs   chan thumbJob
+	thumbWG     sync.WaitGroup
 }
 
 // 审计动作词表扩展(注意:schema 注释约定词表由应用层枚举;audit 包只导出
@@ -164,7 +186,57 @@ func NewHandler(cfg *config.Config, db *store.DB) (*Handler, error) {
 	h := &Handler{cfg: cfg, db: db, blobs: b, diskStat: statfsDisk, clock: time.Now,
 		diskState: newDiskState(), diskLogf: log.Printf}
 	h.identify = h.bearerIdentify // 默认真鉴权(Bearer);测试可注入覆盖
+	h.thumbCtx, h.thumbCancel = context.WithCancel(context.Background())
+	h.thumbJobs = make(chan thumbJob, defaultThumbQueue)
+	for range defaultThumbWorkers {
+		h.thumbWG.Add(1)
+		go func() {
+			defer h.thumbWG.Done()
+			for job := range h.thumbJobs {
+				if h.thumbCtx.Err() != nil {
+					continue
+				}
+				if err := h.generateThumbs(job.fileID, job.mainPath); err != nil {
+					log.Printf("files: 缩略图生成失败(%s): %v", job.fileID, err)
+				}
+			}
+		}()
+	}
 	return h, nil
+}
+
+// enqueueThumb 非阻塞入队缩略图任务(H-8):队列满/已关闭即丢弃,complete 不受
+// 缩略图生成拖累;丢弃时落 failed 终态,避免前端永远停在 generating。
+func (h *Handler) enqueueThumb(fileID, mainPath string) {
+	h.thumbMu.RLock()
+	if h.thumbClosed {
+		h.thumbMu.RUnlock()
+		return
+	}
+	select {
+	case h.thumbJobs <- thumbJob{fileID: fileID, mainPath: mainPath}:
+		h.thumbMu.RUnlock()
+	default:
+		h.thumbMu.RUnlock()
+		log.Printf("files: 缩略图队列满,丢弃 %s", fileID)
+		writeThumbMarker(h.cfg.DataDir, fileID, thumbStatusFailed)
+	}
+}
+
+// Close 停掉缩略图池并等待 worker 退出(幂等)。必须早于 db.Close:
+// worker 的 generateThumbs 只碰磁盘,但 GC/complete 路径与 db 的生命周期需一致,
+// 关停顺序显式化避免 store 收尾后仍有 goroutine 在写盘。
+func (h *Handler) Close() {
+	h.thumbMu.Lock()
+	if h.thumbClosed {
+		h.thumbMu.Unlock()
+		return
+	}
+	h.thumbClosed = true
+	h.thumbCancel()
+	close(h.thumbJobs)
+	h.thumbMu.Unlock()
+	h.thumbWG.Wait()
 }
 
 // SetTokenVerifier 注入 L2 access token 校验(红线①:HTTP 数据面真鉴权;
@@ -266,7 +338,8 @@ func validFileID(id string) bool {
 // ① 字段合法 → ② 单文件默认 100MB 拒超 / 硬顶 4GB 拒(§7 无专用码→新增
 // ERR_FILE_TOO_LARGE/413,见 errors.go 注) → ③ 磁盘水位 ≥90% 或剩余 <2G
 // → ERR_STORAGE_FULL/507(Q14:按 Content-Length 即声明 size 预检,不足不落 uploading,
-// §5.1 状态机图) → ④ 用户配额(默认 2G)→ ERR_QUOTA_EXCEEDED/507(§7 区分个人 vs 全局)。
+// §5.1 状态机图) → ④ 用户配额(默认 2G)→ ERR_QUOTA_EXCEEDED/507(§7 区分个人 vs 全局;
+// H-8:配额校验与 uploading 行写入在 store 的同一事务内完成,并发 initiate 无法突破配额)。
 // expect_message=true → 自动 hold config.Files.GCHoldDuration(默认 30 天,Q13)。
 // maxChunksPerFile 单文件分片总数硬顶(C-4 防护:避免 chunk_size=1 等极小片引发上亿片 OOM)。
 // 4096 兼容 4GiB@1MiB 及常规测试分片,同时将单文件元数据数组控制在数十 KB 级。
@@ -322,17 +395,9 @@ func (h *Handler) initiate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, e)
 		return
 	}
-	// ④ 个人配额(Q14:2G/人;uploading 中的也计入,防并发白嫖)
-	used, err := usedBytes(r.Context(), h.db, uid)
-	if err != nil {
-		writeErr(w, newErr(ErrInternal, "配额查询: "+err.Error()))
-		return
-	}
-	if used+req.Size > h.cfg.Files.UserQuotaBytes {
-		writeErr(w, newErr(ErrQuotaExceeded, "用户配额不足(默认 2G/人,Q14)"))
-		return
-	}
-	// 落 uploading 行 + 自动 hold(expect_message → 30 天,§5.2)
+	// ④ 个人配额(Q14:2G/人)+ 落 uploading 行:同一事务内原子校验(H-8),
+	// 防并发 POST /files 各自读到旧水位后一起越过配额。
+	// expect_message → 自动 hold(30 天,§5.2)随行写入。
 	fileID, err := newFileID()
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "生成 file_id: "+err.Error()))
@@ -347,9 +412,14 @@ func (h *Handler) initiate(w http.ResponseWriter, r *http.Request) {
 	if mime == "" {
 		mime = "application/octet-stream"
 	}
-	if err := h.db.InitiateFile(r.Context(), fileID, uid, req.Name,
+	err = h.db.InitiateFileWithQuota(r.Context(), fileID, uid, req.Name,
 		strings.ToLower(req.SHA256), "blobs/"+fileID, mime,
-		req.Size, req.ChunkSize, now.Unix(), req.ExpectMessage, holdUntil); err != nil {
+		req.Size, req.ChunkSize, now.Unix(), req.ExpectMessage, holdUntil, h.cfg.Files.UserQuotaBytes)
+	if errors.Is(err, store.ErrQuotaExceeded) {
+		writeErr(w, newErr(ErrQuotaExceeded, "用户云盘配额不足"))
+		return
+	}
+	if err != nil {
 		writeErr(w, newErr(ErrInternal, "initiate 落库: "+err.Error()))
 		return
 	}
@@ -418,6 +488,11 @@ func (h *Handler) loadOwnFile(ctx context.Context, id, uid string) (fileRow, *AP
 		// 410+name/size(渲染「文件名 · 已删除」)而不是 404。
 		// 未挂接 / 非成员维持 404(IDOR 防护,存在性不泄露)。
 		if r.ConvID.String == "" || (r.Status != "linked" && r.Status != "deleted") {
+			return fileRow{}, newErr(ErrFileNotFound, "file_id 不存在或无权限(§7)")
+		}
+		// §7 不变式:linked 行必有引用(ref_count>0)。引用已被撤回/删除清空却
+		// 残留 conv_id 的行不构成可读授权,按不存在处理,防止越权读孤儿文件。
+		if r.Status == "linked" && r.RefCount <= 0 {
 			return fileRow{}, newErr(ErrFileNotFound, "file_id 不存在或无权限(§7)")
 		}
 		ok, err := h.db.IsMember(ctx, r.ConvID.String, uid)
@@ -690,14 +765,10 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	// Q12:complete 成功后异步生成两档缩略图(256/1024,仅 image/jpeg|png|gif)。
-	// 失败不阻塞 complete:generateThumbs 自身落终态标记(none/failed),
-	// thumb_status 由 mime+产物+标记推导,不再恒 generating。
+	// H-8:入有界 worker 池(2 并发/队列 64),失败不阻塞 complete;
+	// 生成器自身落终态标记(none/failed),thumb_status 由 mime+产物+标记推导。
 	if thumbableMIME(row.MIME.String) {
-		go func(fid string) {
-			if err := h.generateThumbs(fid, h.blobs.mainPath(fid)); err != nil {
-				log.Printf("files: 缩略图生成失败(%s): %v", fid, err)
-			}
-		}(id)
+		h.enqueueThumb(id, h.blobs.mainPath(id))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"file_id": id, "status": "ready", "size": total,
@@ -1071,10 +1142,7 @@ func (h *Handler) releaseFileBlobs(id, path string) {
 			log.Printf("files: %s 按 files.path 删盘失败: %v", id, err)
 		}
 	}
-	clearThumbs(h.cfg.DataDir, id)
-	for _, st := range []string{thumbStatusNone, thumbStatusFailed} {
-		_ = os.Remove(thumbMarkerPath(h.cfg.DataDir, id, st))
-	}
+	removeAllThumbs(h.cfg.DataDir, id)
 }
 
 // __APPEND__

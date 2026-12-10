@@ -135,12 +135,14 @@ class FrameClient:
         self.rid = 0
         self.device = device
 
-    def send(self, typ, payload=None, raw=None):
-        self.rid += 1
-        body = struct.pack(">BBHI", 1, typ, 0, self.rid)
+    def send(self, typ, payload=None, raw=None, rid=None):
+        if rid is None:
+            self.rid += 1
+            rid = self.rid
+        body = struct.pack(">BBHI", 1, typ, 0, rid)
         body += raw if raw is not None else json.dumps(payload or {}).encode()
         self.s.sendall(struct.pack(">I", len(body)) + body)
-        return self.rid
+        return rid
 
     def recv(self):
         ln = struct.unpack(">I", self.s.recv(4))[0]
@@ -276,12 +278,12 @@ def journey_service():
     ids = [x.get("id") for x in svcs]
     assert "node:webdav" in ids, "服务表缺 node:webdav: %s" % ids
     # 开流 → HTTP 字节穿云
-    c.send(0x30, {"stream_id": "j3-1", "service_id": "node:webdav"})
+    open_rid = c.send(0x30, {"stream_id": "j3-1", "service_id": "node:webdav"})
     typ, pl = c.recv()
     assert typ == 0x32, "STREAM_OPEN 应 ACK,得 %s %s" % (hex(typ), pl[:60])
 
     def http_over_stream(req):
-        c.send(0x80, raw=req)
+        c.send(0x80, raw=req, rid=open_rid)
         buf = b""
         deadline = time.time() + 6
         while time.time() < deadline:
@@ -307,10 +309,10 @@ def journey_service():
     # 新连接 GET(服务端 Connection:close 后换流;单活跃流过渡态)
     c2 = FrameClient("j3-cli2")
     c2.auth("nodeagent", "nodepw")
-    c2.send(0x30, {"stream_id": "j3-2", "service_id": "node:webdav"})
+    open_rid2 = c2.send(0x30, {"stream_id": "j3-2", "service_id": "node:webdav"})
     typ, _ = c2.recv()
     assert typ == 0x32
-    c2.send(0x80, raw=b"GET /j3.txt HTTP/1.1\r\nHost: dav\r\nConnection: close\r\n\r\n")
+    c2.send(0x80, raw=b"GET /j3.txt HTTP/1.1\r\nHost: dav\r\nConnection: close\r\n\r\n", rid=open_rid2)
     buf = b""
     deadline = time.time() + 6
     while time.time() < deadline:
@@ -334,8 +336,8 @@ def journey_service():
 # ---------------------------------------------------------------- 旅程四
 
 def journey_service_direct():
-    """直传短路:CLI 经 SVC_LIST 拿 lan 提示 → 探测 → 直连本地 WebDAV
-    (字节不进云);断言 CLI 输出含「直传」且读写正常。"""
+    """直传回落验证(H-9):本机 e2e 的 lan 候选为 127.0.0.1 回环地址,
+    按安全设计(H-9)禁止对回环/非私网地址直连探测,自动降级走云端中继,读写仍正常。"""
     st, out = rest("POST", "/v1/auth/l1", {"user_id": "u-node", "ttl_secs": 3600})
     assert st == 200 and isinstance(out, dict) and out.get("code"), "L1 签发失败 %s %s" % (st, out)
     l1 = out["code"]
@@ -375,7 +377,8 @@ def journey_service_direct():
     time.sleep(0.3)
     logf.flush()
     cli_out = open(os.path.join(BASE, "cli.log")).read()
-    assert "直传" in cli_out, "CLI 未走直传路径:\n%s" % cli_out[-300:]
+    # H-9 禁止对 127.0.0.1 回环地址发起直连探测,此处应触发降级中继并完成读写。
+    assert "自动降级云端中继" in cli_out or "ERR_DIRECT_FAILED" in cli_out, "回环直连应触发降级中继:\n%s" % cli_out[-300:]
     assert "node:webdav" in cli_out, "服务表未见 node:webdav:\n%s" % cli_out[-300:]
 
 

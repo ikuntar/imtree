@@ -106,6 +106,7 @@ grants(id,principal,resource,perm,exp,jti) · audit_log(id,ts,actor,action,targe
 | 隧道复用 | yamux v0.1.2 over TLS1.3,显式配置(KeepAlive 15-30s/流窗口分级/流 deadline);bulk 与交互分两条 TCP;Transport 接口首字节协商预留 QUIC(quic-go 二期,需 Go≥1.24,300ms 回退) |
 | 共享目录挂载 | WebDAV 仅 Class 1+Range+ETag(不宣告锁);Windows=小客户端内置挂载为主、WebClient 映射为 fallback(.reg 包);安卓=App 内 SAF DocumentsProvider;imtree 根 CA 配对时装入系统信任根 |
 | HTTP/2 | 仅网页控制面/云盘数据面,不做隧道 mux |
+| 流级缓冲与流控(H-4 裁决,2026-12-10) | 流级缓冲按字节有界(4MiB/流),溢出只关该流,不阻塞会话读循环;真正的流级信用窗口留待协议 v1.1 |
 
 ## 9. 验收标准
 1. 协议一致性测试全过(PROTOCOL.md 测试向量)

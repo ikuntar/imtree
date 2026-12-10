@@ -53,9 +53,10 @@ const (
 	proxyOpenTimeout = 10 * time.Second
 	// proxyChunk 上行 DATA 分片,与节点侧 bridgeChunk 对齐(32KiB/帧)。
 	proxyChunk = 32 << 10
-	// proxyMaxPending 单流下行缓冲上限:写满即对提供方会话读循环施加背压
-	// (阻塞而非丢字节——HTTP 响应体不可丢),读侧被取消/关闭时立刻解除。
-	proxyMaxPending = 8 << 20
+	// proxyMaxPending 单流下行缓冲上限(4MiB):溢出只收敛本流(reader 报错、
+	// 异步关流),绝不在提供方会话读循环上阻塞等待——一个慢 HTTP 客户端不得
+	// 拖住整条提供方会话的所有流。
+	proxyMaxPending = 4 << 20
 )
 
 // 代理侧错误哨兵(不进 HTTP 响应体:响应只给状态码,细节进日志)。
@@ -384,9 +385,9 @@ func errCodeOf(f *frame.Frame) string {
 // streamConn 一条服务流的 net.Conn 门面:Read 从下行缓冲取字节,Write 切成
 // 32KiB DATA 帧发给提供方,Close 通知节点关流并摘绑定。
 //
-// 背压与缓冲:下行字节进 buf(上限 proxyMaxPending),超限时 deliver 阻塞等待
-// 读侧消费——宁可让提供方会话读循环停一拍,也不丢响应字节。读侧被取消/关闭
-// 时 Close 唤醒所有等待者,goroutine 不滞留。
+// 背压与缓冲:下行字节进 buf(上限 proxyMaxPending)。超限时 deliver 立即给
+// reader 置错并异步关流,绝不阻塞提供方会话读循环——该循环为同一节点的全部
+// 流共用,阻塞一条慢流会拖死其余流。真正的流级信用窗口留待协议 v1.1。
 type streamConn struct {
 	srv      *Server
 	sid      string // stream_id(CLOSE 定位用)
@@ -538,18 +539,18 @@ func (c *streamConn) deliver(f *frame.Frame) {
 			return
 		}
 		c.mu.Lock()
-		for len(c.buf) >= proxyMaxPending && !c.eof {
-			ch := c.notify
-			c.mu.Unlock()
-			select {
-			case <-ch:
-			case <-c.done:
-				return
-			}
-			c.mu.Lock()
-		}
 		if c.eof { // 已收敛:多余字节丢弃(流已结束)
 			c.mu.Unlock()
+			return
+		}
+		if len(c.buf)+len(f.Payload) > proxyMaxPending {
+			c.rerr = errors.New("api: proxy stream backpressure overflow")
+			c.eof = true
+			c.broadcastLocked()
+			c.mu.Unlock()
+			// 异步关流:本函数运行在提供方会话读循环上,同步 Close 会发 CLOSE
+			// 帧/摘绑定,禁止在此栈内阻塞或重入路由表。
+			go func() { _ = c.Close() }()
 			return
 		}
 		c.buf = append(c.buf, f.Payload...)

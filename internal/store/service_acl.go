@@ -107,17 +107,22 @@ func (d *DB) ListUserServiceGrants(ctx context.Context, userID string, now int64
 }
 
 // ListShareACLForUser 列按 ACL 对我开放的共享目录(mode='dir'):
-//   - 未挂载(bind_conv 空)= 对全体登录用户开放;
+//   - 属主(owner_id=我)始终可见(解绑/解散后仍能在自己的列表里找到);
+//   - 从未挂载(bind_conv 空且 public=1)= 对全体登录用户开放;
 //   - bind_conv 非空 = 仅该会话成员;
 //   - share 级授权(resource='share:<id>' 或裸 <id>)perm=file:read|dav:mount,
 //     未撤销未过期,principal=user:<我> 或 conv:<我会话>。
+//
+// public=0(挂载过又解绑/会话解散)且无绑定/授权的行**不**对非属主开放——
+// 否则「解绑」会静默变成「公开」,与 grants_migrate 的 public 语义相反。
 //
 // 与 ListSharesForUser 的差异:多认 share 级授权,供 /v1/services 的 share_acl 来源。
 func (d *DB) ListShareACLForUser(ctx context.Context, userID string, now int64) ([]ShareACLRow, error) {
 	rows, err := d.Query(ctx, `SELECT s.id, COALESCE(s.node_id,''), s.name, COALESCE(s.bind_conv,'')
 		FROM shares s
 		WHERE s.mode='dir' AND s.node_id IS NOT NULL
-		  AND (COALESCE(s.bind_conv,'')=''
+		  AND (s.owner_id=?
+		    OR (COALESCE(s.bind_conv,'')='' AND s.public=1)
 		    OR EXISTS (SELECT 1 FROM conversation_members m
 				WHERE m.conv_id=s.bind_conv AND m.user_id=?)
 		    OR EXISTS (SELECT 1 FROM grants g
@@ -126,7 +131,7 @@ func (d *DB) ListShareACLForUser(ctx context.Context, userID string, now int64) 
 				  AND (g.principal IN (?,?) OR (g.principal LIKE 'conv:%' AND EXISTS (
 						SELECT 1 FROM conversation_members m2
 						 WHERE m2.user_id=? AND g.principal='conv:'||m2.conv_id)))))
-		ORDER BY s.id ASC`, userID, now, "user:"+userID, userID, userID)
+		ORDER BY s.id ASC`, userID, userID, now, "user:"+userID, userID, userID)
 	if err != nil {
 		return nil, fmt.Errorf("store: 列 ACL 可挂载共享: %w", err)
 	}

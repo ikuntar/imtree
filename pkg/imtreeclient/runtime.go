@@ -15,9 +15,96 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"imtree/internal/frame"
 )
+
+// streamSink 下行队列参数:慢本地端只在自身队列积压,读循环不受牵连。
+const (
+	streamSinkMaxBytes     = 4 << 20          // 单流下行积压上限(超限即关本流)
+	streamSinkWriteTimeout = 30 * time.Second // 单次写本地连接超时
+)
+
+// streamSink 一条流的下行落点:读循环只 enqueue(拷贝 + 有界排队),独立写
+// goroutine 串行写本地连接。读循环绝不因慢本地端阻塞 —— 慢消费者只堵自己这条
+// 流的写循环,队列超上限只关本流,不牵连其它流与会话读循环。
+type streamSink struct {
+	conn      net.Conn
+	mu        sync.Mutex
+	in        []byte        // 待写字节(有界;写循环取走后清空)
+	closed    bool          // 关闭后不再接收/写出
+	wake      chan struct{} // 写循环唤醒(容量 1,非阻塞投递)
+	closeOnce sync.Once
+}
+
+// newStreamSink 包一条本地连接并启动写循环;调用方随流结束 Close。
+func newStreamSink(cn net.Conn) *streamSink {
+	s := &streamSink{conn: cn, wake: make(chan struct{}, 1)}
+	go s.writeLoop()
+	return s
+}
+
+// writeLoop 串行把 in 写到本地连接;关闭即退出(Close 唤醒,goroutine 不泄漏)。
+func (s *streamSink) writeLoop() {
+	for {
+		s.mu.Lock()
+		for len(s.in) == 0 && !s.closed {
+			s.mu.Unlock()
+			<-s.wake
+			s.mu.Lock()
+		}
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
+		b := s.in
+		s.in = nil
+		s.mu.Unlock()
+		_ = s.conn.SetWriteDeadline(time.Now().Add(streamSinkWriteTimeout))
+		if _, err := s.conn.Write(b); err != nil {
+			s.Close() // 写失败=该连接终结(与旧行为一致:关本地连接)
+			return
+		}
+	}
+}
+
+// enqueue 把一帧下行字节拷进队列;已关闭或超上限返回 false(并关闭本流)。
+// 读循环调用,绝不阻塞。
+func (s *streamSink) enqueue(p []byte) bool {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
+	if len(s.in)+len(p) > streamSinkMaxBytes {
+		s.mu.Unlock()
+		s.Close() // 溢出只关这一条流
+		return false
+	}
+	s.in = append(s.in, p...) // 拷贝:帧载荷缓冲区会复用,不能持引用
+	s.mu.Unlock()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// Close 幂等收尾:置关闭位 → 唤醒写循环(阻塞在 wake 的 goroutine 才能退出)
+// → 关底层连接(解除写阻塞)。
+func (s *streamSink) Close() {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
+		_ = s.conn.Close()
+	})
+}
 
 // MappingStatus 一条运行期映射的可观测状态。
 type MappingStatus struct {
@@ -49,14 +136,14 @@ type upstream struct {
 	p      *pending
 
 	sinkMu sync.Mutex
-	sinks  map[uint32]net.Conn
+	sinks  map[uint32]*streamSink
 	closed bool // 关闭后不再收新 sink(防关闭后的连接被登记成泄漏)
 }
 
 // newUpstream 建一条会话句柄;ctx 为 Run 的会话 ctx,断开/换代时取消。
 func newUpstream(ctx context.Context, s *sess, p *pending) *upstream {
 	uctx, cancel := context.WithCancel(ctx)
-	return &upstream{ctx: uctx, cancel: cancel, s: s, p: p, sinks: map[uint32]net.Conn{}}
+	return &upstream{ctx: uctx, cancel: cancel, s: s, p: p, sinks: map[uint32]*streamSink{}}
 }
 
 // addSink 登记某流标签的下行落点;上游已关闭返回 false(调用方放弃该连接)。
@@ -66,15 +153,19 @@ func (u *upstream) addSink(r uint32, cn net.Conn) bool {
 	if u.closed {
 		return false
 	}
-	u.sinks[r] = cn
+	u.sinks[r] = newStreamSink(cn)
 	return true
 }
 
-// delSink 注销本流落点(只删自己,多流互不影响)。
+// delSink 注销本流落点(只删自己,多流互不影响);写循环随 sink 关闭退出。
 func (u *upstream) delSink(r uint32) {
 	u.sinkMu.Lock()
+	sink := u.sinks[r]
 	delete(u.sinks, r)
 	u.sinkMu.Unlock()
+	if sink != nil {
+		sink.Close()
+	}
 }
 
 // isClosed 上游是否已收尾(accept 循环据此把新连接当「会话未就绪」处理)。
@@ -85,17 +176,18 @@ func (u *upstream) isClosed() bool {
 }
 
 // closeSinks 关闭全部活跃本地连接并置关闭位(解除下行泵阻塞,防登记泄漏)。
+// 收集后锁外关闭:Close 可能阻塞在 conn.Close,不能占着 sinkMu。
 func (u *upstream) closeSinks() {
 	u.sinkMu.Lock()
 	u.closed = true
-	cs := make([]net.Conn, 0, len(u.sinks))
-	for r, cn := range u.sinks {
-		cs = append(cs, cn)
+	ss := make([]*streamSink, 0, len(u.sinks))
+	for r, sink := range u.sinks {
+		ss = append(ss, sink)
 		delete(u.sinks, r)
 	}
 	u.sinkMu.Unlock()
-	for _, cn := range cs {
-		_ = cn.Close()
+	for _, sink := range ss {
+		sink.Close()
 	}
 }
 
@@ -106,7 +198,9 @@ func (u *upstream) shutdown() {
 }
 
 // readLoop 读者循环(原 serveMappings 内联逻辑抽出,行为等价):DATA → 按流标签
-// 投递对应本地连接;ACK/ERR → 等待者(帧头 RID 精确匹配,载荷 rid_ref 兜底)。
+// 精确投递对应本地连接(只认 f.RID,无匹配即丢弃 —— 不做任何「猜流」回退,
+// 多流并发下才不可能串流);ACK/ERR → 等待者(帧头 RID 精确匹配,载荷 rid_ref 兜底)。
+// 投递只入队(streamSink.enqueue),慢本地端不会阻塞读循环。
 func (u *upstream) readLoop(done chan struct{}) {
 	defer close(done)
 	for {
@@ -117,20 +211,12 @@ func (u *upstream) readLoop(done chan struct{}) {
 		switch f.Type {
 		case frame.TypeData:
 			u.sinkMu.Lock()
-			cn := u.sinks[f.RID]
-			if cn == nil && len(u.sinks) == 1 {
-				// 回退:兼容尚未升级的网关(DATA 头 RID 不带流标签),
-				// 恰一条活跃流时按它投递;多条活跃无法判定,丢弃。
-				for _, only := range u.sinks {
-					cn = only
-				}
-			}
+			sink := u.sinks[f.RID]
 			u.sinkMu.Unlock()
-			if cn != nil {
-				if _, werr := cn.Write(f.Payload); werr != nil {
-					_ = cn.Close()
-				}
+			if sink == nil {
+				continue // 无该流标签的落点:丢弃(不猜流,防串流)
 			}
+			sink.enqueue(f.Payload) // 有界入队(拷贝);锁外投递,不阻塞读循环
 		case frame.TypePing:
 			// 服务端心跳(§2.3):必须回 PONG(rid/nonce 回填)。此前落到
 			// default 分支被忽略 —— 云端 3×15s 收不到入站帧即按失联拆会话,

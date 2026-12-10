@@ -69,7 +69,7 @@ func newHandler(t *testing.T, adjust func(*config.Config)) (*Handler, *store.DB)
 		}
 		return "", errors.New("无效 token")
 	})
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { h.Close(); _ = db.Close() })
 	return h, db
 }
 

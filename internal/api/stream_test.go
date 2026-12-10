@@ -58,14 +58,14 @@ func TestStreamEcho(t *testing.T) {
 		t.Fatalf("提供方应收透传 STREAM_OPEN,实际 0x%02X", f.Type)
 	}
 
-	// DATA 上行(哑管道:载荷原样)
-	cli.send(t, dataFrame(21, []byte("hello")))
+	// DATA 上行(哑管道:载荷原样;帧头 RID 必须等于该流标签=STREAM_OPEN rid=20)
+	cli.send(t, dataFrame(20, []byte("hello")))
 	f := prov.next(t)
 	if f.Type != frame.TypeData || string(f.Payload) != "hello" {
 		t.Fatalf("上行 DATA 失真: 0x%02X %q", f.Type, f.Payload)
 	}
-	// DATA 下行
-	prov.send(t, dataFrame(11, []byte("world")))
+	// DATA 下行(帧头 RID=网关分配的提供方流标签;首条提供方流 prid=1)
+	prov.send(t, dataFrame(1, []byte("world")))
 	f = cli.next(t)
 	if f.Type != frame.TypeData || string(f.Payload) != "world" {
 		t.Fatalf("下行 DATA 失真: 0x%02X %q", f.Type, f.Payload)

@@ -362,13 +362,14 @@ func (a *StoreAdapter) SetNodeOffline(ctx context.Context, id string) error {
 }
 
 // UpsertNodeShares 节点注册声明的共享目录批量 upsert(api.ShareDecl →
-// store.ShareSpec;两包类型有意分离,见 api/shares.go)。
-func (a *StoreAdapter) UpsertNodeShares(ctx context.Context, nodeID string, shares []api.ShareDecl) error {
+// store.ShareSpec;两包类型有意分离,见 api/shares.go)。ownerID=注册主体,
+// 由 store 归一为 owner_id("user:" 剥前缀,agent/空 → NULL)。
+func (a *StoreAdapter) UpsertNodeShares(ctx context.Context, nodeID, ownerID string, shares []api.ShareDecl) error {
 	specs := make([]store.ShareSpec, 0, len(shares))
 	for _, s := range shares {
 		specs = append(specs, store.ShareSpec{Name: s.Name, Path: s.Path, BindConv: s.BindConv})
 	}
-	return a.DB.UpsertNodeShares(ctx, nodeID, specs)
+	return a.DB.UpsertNodeShares(ctx, nodeID, ownerID, specs)
 }
 
 // ShareByService 按服务条目定位共享目录行(STREAM_OPEN ACL=会话第三条的取数面)。

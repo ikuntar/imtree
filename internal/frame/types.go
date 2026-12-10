@@ -340,12 +340,20 @@ type StreamOpenPayload struct {
 	WindowBytes int64   `json:"window_bytes,omitempty"` // 示意 65536
 }
 
-// Validate 必填校验。
+// Validate 必填校验 + proto_hint 白名单(空/tcp/udp;未知值属帧契约错误)。
 func (p *StreamOpenPayload) Validate() error {
 	if err := requireField("STREAM_OPEN", "stream_id", p.StreamID != nil && *p.StreamID != ""); err != nil {
 		return err
 	}
-	return requireField("STREAM_OPEN", "service_id", p.ServiceID != nil && *p.ServiceID != "")
+	if err := requireField("STREAM_OPEN", "service_id", p.ServiceID != nil && *p.ServiceID != ""); err != nil {
+		return err
+	}
+	switch p.ProtoHint {
+	case "", "tcp", "udp":
+		return nil
+	default:
+		return fmt.Errorf("%w: STREAM_OPEN proto_hint 非法 %q(仅允许 tcp|udp)", ErrBadFrame, p.ProtoHint)
+	}
 }
 
 // ClosePayload 关闭服务流(§6.2;error_code 取 §7 码)。

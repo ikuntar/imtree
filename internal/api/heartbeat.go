@@ -109,28 +109,13 @@ func (s *Session) onHeartbeatTimeout() {
 func (s *Session) lastInboundAt() int64 { return s.lastInbound.Load() }
 func (s *Session) noteInbound()         { s.lastInbound.Store(time.Now().UnixNano()) }
 
-// closeStreamsForSession 对该会话参与的全部流:向对端回 CLOSE(ERR_STREAM_TIMEOUT)
-// 并就地解绑(避免随后 Close 的 UnbindSession 二次回报 ERR_NODE_OFFLINE)。
-// 只持 streamRouter.mu;Enqueue 非阻塞,不回调注册表/服务表。
+// closeStreamsForSession 心跳失联收尾:走路由表统一解绑路径,错误码固定
+// ERR_STREAM_TIMEOUT/"session idle timeout"。解绑后随后 Close 的 UnbindSession
+// 不会二次回报 ERR_NODE_OFFLINE;内部拨号流(client==nil)交 sink、nil 会话
+// 不 Enqueue、并发槽在 r.mu 外释放(见 unbindSessionWithReason)。
 func (srv *Server) closeStreamsForSession(sess *Session) {
 	if srv.streams == nil || sess == nil {
 		return
 	}
-	r := srv.streams
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for id, b := range r.byStream {
-		if !r.owns(b, sess) {
-			continue
-		}
-		fr := closeFrameFor(id, ErrStreamTimeoutCode, "session idle timeout")
-		if b.client == sess {
-			if ps, ok := b.provider.Ref.(*Session); ok && ps != sess {
-				ps.Enqueue(fr)
-			}
-		} else {
-			b.client.Enqueue(fr)
-		}
-		r.unbindLocked(id)
-	}
+	srv.streams.unbindSessionWithReason(sess, ErrStreamTimeoutCode, "session idle timeout")
 }
