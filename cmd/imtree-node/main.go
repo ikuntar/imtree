@@ -1,5 +1,5 @@
 // imtree-node:局域网资源节点守护进程入口(PROTOCOL §6)。
-// 配置 = flag 优先、环境变量兜底;组装 NodeCore 后跑 Run,SIGINT/SIGTERM 优雅退出。
+// 配置 = flag > 环境变量 > config 文件(-config / IMTREE_NODE_CONFIG);组装 NodeCore 后跑 Run,SIGINT/SIGTERM 优雅退出。
 package main
 
 import (
@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"imtree/internal/frame"
 	"imtree/internal/noded"
 	"imtree/internal/sharewebdav"
 )
@@ -52,6 +53,7 @@ type fileConfig struct {
 	Cert      string            `json:"cert"`
 	Key       string            `json:"key"`
 	SvcBinds  map[string]string `json:"svc_binds"`
+	Shares    []frame.SvcShare  `json:"shares"`
 	WebDAV    *webdavConfig     `json:"webdav"`
 }
 
@@ -112,6 +114,40 @@ func pick(flagVal, envKey, fileVal, def string) string {
 	return def
 }
 
+// resolveShares 解析共享目录声明(SVC_REG.shares,协议只增字段)。
+// 优先级:IMTREE_NODE_SHARES(非空 JSON 数组)整体覆盖 config 文件的 shares;
+// 皆空=不声明(返回 nil → 帧里 omitempty 省字段 → 云端不落 shares 行)。
+// 非法 JSON / name 空白一律报错(指明第几项),不静默降级。
+func resolveShares(fileShares []frame.SvcShare, envRaw string) ([]frame.SvcShare, error) {
+	in, src := fileShares, "config 文件 shares"
+	if raw := strings.TrimSpace(envRaw); raw != "" {
+		if !strings.HasPrefix(raw, "[") {
+			return nil, errors.New(`解析 IMTREE_NODE_SHARES 失败(需 JSON 数组,如 [{"name":"docs","path":"/srv/docs"}])`)
+		}
+		var parsed []frame.SvcShare
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			return nil, fmt.Errorf("解析 IMTREE_NODE_SHARES 失败: %w", err)
+		}
+		in, src = parsed, "IMTREE_NODE_SHARES"
+	}
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make([]frame.SvcShare, 0, len(in))
+	for i, s := range in {
+		name := strings.TrimSpace(s.Name)
+		if name == "" {
+			return nil, fmt.Errorf("%s 第 %d 项:name 为空(挂载发现展示名必填)", src, i+1)
+		}
+		out = append(out, frame.SvcShare{
+			Name:     name,
+			Path:     strings.TrimSpace(s.Path),
+			BindConv: strings.TrimSpace(s.BindConv),
+		})
+	}
+	return out, nil
+}
+
 func run() error {
 	fs := flag.NewFlagSet("imtree-node", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "配置文件路径 JSON(或 IMTREE_NODE_CONFIG;默认 $XDG_CONFIG_HOME/imtree/node.json)")
@@ -145,6 +181,13 @@ func run() error {
 	if len(fc.SvcBinds) > 0 {
 		n.SvcBinds = fc.SvcBinds // 服务绑群:文件优先于 IMTREE_SVC_BINDS(后者在 svcBinds() 里兜底)
 	}
+	// 共享目录声明(SVC_REG.shares):IMTREE_NODE_SHARES 非空整体覆盖文件值;
+	// 非法 JSON 或 name 空白直接拒启(半残声明不得静默降级)。
+	shares, err := resolveShares(fc.Shares, os.Getenv("IMTREE_NODE_SHARES"))
+	if err != nil {
+		return err
+	}
+	n.SvcShares = shares
 	raw := pick(*svcMap, "IMTREE_SVC_MAP", fc.SvcMap, "")
 	svcs, err := parseSvcMap(raw)
 	if err != nil {
@@ -213,7 +256,8 @@ func run() error {
 	if err := validate(n); err != nil {
 		return err
 	}
-	slog.Info("imtree-node 启动", "cloud", n.CloudAddr, "node", n.NodeID, "services", len(n.Services))
+	slog.Info("imtree-node 启动", "cloud", n.CloudAddr, "node", n.NodeID,
+		"services", len(n.Services), "shares", len(n.SvcShares))
 	err = n.Run(ctx)
 	if errors.Is(err, context.Canceled) {
 		slog.Info("imtree-node 已优雅退出")
