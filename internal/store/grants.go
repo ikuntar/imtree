@@ -22,6 +22,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+
+	prin "imtree/internal/principal"
 )
 
 // GrantRow grants 表行(API 列表/回读)。
@@ -47,14 +49,15 @@ var grantPerms = map[string]bool{
 	"file:read": true, "file:write": true, "dav:mount": true,
 }
 
-// principalCandidates 判定候选:agent:<id> 保持原样(绝不合成 user:agent:...);
-// 其余主体给裸身份与规范 user: 前缀各一。
+// principalCandidates 判定候选(经 principal 型解析):agent:<id> / conv:<id>
+// 保持原样(绝不合成 user:agent:...);user 主体给「调用方原形态 + 规范
+// user:<id>」各一,兼容历史裸 uid 与已带前缀两种写法。
 func principalCandidates(p string) (string, string) {
-	if strings.HasPrefix(p, "agent:") {
+	pr, err := prin.ParseOrUser(p)
+	if err != nil || !pr.IsUser() {
 		return p, p
 	}
-	norm := "user:" + strings.TrimPrefix(p, "user:")
-	return p, norm
+	return p, pr.String()
 }
 
 // ------------------------------------------------------------ cnf 设备密钥口径
@@ -143,18 +146,18 @@ func (d *DB) InsertGrantKind(ctx context.Context, id, principal, resource, perm,
 	if principal == "" || resource == "" || id == "" {
 		return errors.New("store: grant 主键/主体/资源不能为空")
 	}
-	// conv 型主体必须带会话 id(空 id 无法做成员判定,拒绝入库)。
-	if strings.HasPrefix(principal, "conv:") && strings.TrimPrefix(principal, "conv:") == "" {
-		return errors.New("store: conv 型 principal 缺会话 id")
-	}
-	// agent 型主体必须带 agent id,且禁止写入永久 acl 授权(H-7)。
-	if strings.HasPrefix(principal, "agent:") {
-		if strings.TrimSpace(strings.TrimPrefix(principal, "agent:")) == "" {
+	// 主体形态一次型解析:conv/agent 型缺 id 拒绝入库;agent 禁止永久 acl(H-7)。
+	// 其他历史形态(裸 id / 未知前缀)保持旧口径,仅对 agent/conv 做缺 id 报错。
+	pr, perr := prin.ParseOrUser(principal)
+	if perr != nil {
+		switch {
+		case strings.HasPrefix(principal, "conv:"):
+			return errors.New("store: conv 型 principal 缺会话 id")
+		case strings.HasPrefix(principal, "agent:"):
 			return errors.New("store: agent 型 principal 缺 agent id")
 		}
-		if kind == "acl" {
-			return errors.New("store: agent 主体禁止写入 acl 永久授权")
-		}
+	} else if pr.IsAgent() && kind == "acl" {
+		return errors.New("store: agent 主体禁止写入 acl 永久授权")
 	}
 	cnf, err := NormalizeCnfPubkey(cnfPubkey)
 	if err != nil {
@@ -273,7 +276,8 @@ func (d *DB) CheckGrant(ctx context.Context, principal, resource, perm, devicePu
 		rows *sql.Rows
 		err  error
 	)
-	if strings.HasPrefix(principal, "agent:") {
+	pr, perr := prin.ParseOrUser(principal)
+	if perr == nil && pr.IsAgent() {
 		// agent 仅匹配直授非 acl 未过期行(不走 conv:% 成员匹配,也不吃 acl)。
 		rows, err = d.Query(ctx, `SELECT COALESCE(g.cnf_pubkey,'') FROM grants g
 			WHERE g.resource=? AND g.perm=? AND g.revoked=0 AND g.kind!='acl' AND g.exp>?
@@ -281,8 +285,12 @@ func (d *DB) CheckGrant(ctx context.Context, principal, resource, perm, devicePu
 			resource, perm, now, principal)
 	} else {
 		p, norm := principalCandidates(principal)
-		// 成员判定的候选 uid:规范候选去 user: 前缀(conversation_members 存裸 uid)。
-		uid := strings.TrimPrefix(norm, "user:")
+		// 成员判定的候选 uid:user 主体取裸 id(conversation_members 存裸 uid);
+		// 非 user 形态保持原样(与历史 TrimPrefix 口径一致)。
+		uid := p
+		if up, uerr := prin.ParseOrUser(p); uerr == nil && up.IsUser() {
+			uid = up.ID
+		}
 		rows, err = d.Query(ctx, `SELECT COALESCE(g.cnf_pubkey,'') FROM grants g
 			WHERE g.resource=? AND g.perm=? AND g.revoked=0 AND (g.kind='acl' OR g.exp>?)
 			  AND (g.principal IN (?,?)

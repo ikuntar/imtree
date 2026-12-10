@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 
+	"imtree/internal/principal"
 	"imtree/internal/services"
 	"imtree/internal/store"
 )
@@ -155,7 +156,7 @@ func buildServiceList(uid string, rows []store.ServiceACLRow, grants []store.Gra
 			item: serviceItem{ServiceID: r.ID, NodeID: r.NodeID, NodeOnline: r.NodeOnline,
 				Name: r.Name, Proto: r.Proto},
 			bindConv: r.BindConv, bindConvMine: r.BindConvMine,
-			owner: sameIdentity(r.RegisteredBy, uid),
+			owner: principal.Same(r.RegisteredBy, uid),
 		}
 		cands[r.ID] = c
 		order = append(order, r.ID)
@@ -180,7 +181,7 @@ func buildServiceList(uid string, rows []store.ServiceACLRow, grants []store.Gra
 		c.item.NodeOnline = l.Online // 活表会话位更权威(DB tunnel_status 可能滞后)
 		c.item.LAN = l.LAN
 		if !c.owner {
-			c.owner = sameIdentity(l.Owner, uid)
+			c.owner = principal.Same(l.Owner, uid)
 		}
 	}
 	grantBySvc := indexGrantsByService(grants)

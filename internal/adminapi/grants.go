@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"imtree/internal/audit"
+	prin "imtree/internal/principal"
 	"imtree/internal/store"
 )
 
@@ -43,11 +44,6 @@ type shareOwnerLookup interface {
 // 用于签发 conv 型授权时校验「签发者是该会话成员」。
 type convMemberStore interface {
 	IsMember(ctx context.Context, convID, userID string) (bool, error)
-}
-
-// isConvPrincipal 判定 principal 是否 conv: 形态(会议话 id 由调用方剥离)。
-func isConvPrincipal(principal string) bool {
-	return strings.HasPrefix(principal, "conv:")
 }
 
 // convMembership 会话成员判定(签发 conv 型授权前的校验):
@@ -150,11 +146,14 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 		writeErr(w, newErr(CodeBadRequest, "resource 须为 svc:<id> 或 share:<id>"))
 		return
 	}
-	isAgent := strings.HasPrefix(req.Principal, "agent:")
-	if isAgent && strings.TrimSpace(strings.TrimPrefix(req.Principal, "agent:")) == "" {
-		writeErr(w, newErr(CodeBadRequest, "agent 型 principal 须为 agent:<id>"))
+	// principal 一次型解析:user:<id> / agent:<id> / conv:<id>,历史裸用户 id
+	// 兼容为 user:<id>;未知前缀 / 空 id 一律 400(agent 不得混成 user:agent:*)。
+	pr, perr := prin.ParseOrUser(req.Principal)
+	if perr != nil {
+		writeErr(w, newErr(CodeBadRequest, "principal 须为 user:<id> / agent:<id> / conv:<id>"))
 		return
 	}
+	isAgent := pr.IsAgent()
 	// kind:目录类默认 acl(长期策略行),服务类/agent 主体保持 token(短时凭证)。
 	kind := strings.TrimSpace(req.Kind)
 	if kind == "" {
@@ -174,13 +173,8 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 	}
 	// principal 形态与时效:conv: 型=服务分享到会话(不套 2h 上限),agent 型≤1h,
 	// user 型≤2h(0/负数=上限)。
-	conv := isConvPrincipal(req.Principal)
-	convID := strings.TrimPrefix(req.Principal, "conv:")
+	conv := pr.IsConv()
 	if conv {
-		if strings.TrimSpace(convID) == "" {
-			writeErr(w, newErr(CodeBadRequest, "conv 型 principal 须为 conv:<会话 id>"))
-			return
-		}
 		if req.ExpSeconds <= 0 {
 			req.ExpSeconds = grantConvDefaultExpSeconds // 「直到我撤销」默认 3650 天
 		}
@@ -220,7 +214,7 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 	// conv 型额外校验:签发者必须是该会话成员(不能把服务分享进自己不在的群;
 	// 成员资格实时查库,授权行写入后成员变动不影响该行本身)。
 	if conv {
-		member, wired, err := h.convMembership(r.Context(), convID, uid)
+		member, wired, err := h.convMembership(r.Context(), pr.ID, uid)
 		if !wired {
 			writeErr(w, newErr(ErrInternal, "会话成员判定面未装配"))
 			return
@@ -234,10 +228,7 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 			return
 		}
 	}
-	principal := req.Principal
-	if !strings.Contains(principal, ":") {
-		principal = "user:" + principal
-	}
+	principal := pr.String() // 裸 id 已在解析时归一为 user:<id>,其余形态原样
 	// 可选 cnf 设备绑定:归一/校验先行,非法值 400(不静默降级为「不绑定」,
 	// 否则调用方以为已绑定、实际任何设备可用)。
 	cnf, cerr := store.NormalizeCnfPubkey(req.DevicePubkey)
@@ -318,25 +309,6 @@ func (h *Handler) revokeGrant(w http.ResponseWriter, r *http.Request, uid, id st
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "revoked": done})
 }
 
-// parseIdentity 解析主体类别与 id(无 ':' 按 user 处理;未知前缀视为非法)。
-func parseIdentity(s string) (kind, id string, ok bool) {
-	i := strings.IndexByte(s, ':')
-	if i < 0 {
-		if s == "" {
-			return "", "", false
-		}
-		return "user", s, true
-	}
-	kind, id = s[:i], s[i+1:]
-	if id == "" || (kind != "user" && kind != "agent") {
-		return "", "", false
-	}
-	return kind, id, true
-}
-
-// sameIdentity 身份归一比较(要求主体类别一致,禁止 agent:alice 冒充 user:alice)。
-func sameIdentity(a, b string) bool {
-	ka, ida, oka := parseIdentity(a)
-	kb, idb, okb := parseIdentity(b)
-	return oka && okb && ka == kb && ida == idb
-}
+// sameIdentity 身份归一比较(principal.Same 的薄包装:要求主体类别一致,
+// 禁止 agent:alice 冒充 user:alice;非法输入恒 false)。
+func sameIdentity(a, b string) bool { return prin.Same(a, b) }

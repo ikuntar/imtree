@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"imtree/internal/audit"
+	"imtree/internal/principal"
 	"imtree/internal/store"
 )
 
@@ -70,7 +71,7 @@ func (h *Handler) handleShareBind(w http.ResponseWriter, r *http.Request, uid, s
 		writeErr(w, newErr(ErrNotFound, "共享目录不存在"))
 		return
 	}
-	if !sameIdentity(owner, uid) && h.roleOf(r.Context(), uid) != "admin" {
+	if !principal.Same(owner, uid) && h.roleOf(r.Context(), uid) != "admin" {
 		writeErr(w, newErr(ErrScopeDenied, "仅目录属主或管理员可绑定"))
 		return
 	}

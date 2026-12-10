@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"log"
 	"runtime"
-	"strings"
 	"time"
 	"unicode/utf8"
 
 	"imtree/internal/frame"
+	"imtree/internal/principal"
 )
 
 // frameYield 写循环发帧后的调度让步(registry.drain 调用;防单连接饿死他人)。
@@ -231,7 +231,10 @@ func (srv *Server) handleRevoke(sess *Session, f *frame.Frame, p *frame.MsgPaylo
 		sess.Enqueue(errFromCode(ErrMsgNotFound, "撤回目标消息不存在(§7)", f.RID))
 		return
 	}
-	me := strings.TrimPrefix(uid, "user:")
+	me := uid
+	if up, perr := principal.ParseOrUser(uid); perr == nil && up.IsUser() {
+		me = up.ID // 仅 user 型剥前缀;agent:<id> 保留全形(与历史 TrimPrefix 语义一致)
+	}
 	isAuthor := author != "" && author == me
 	// 管理员判定**优先**:管理员给自己发的旧消息做撤回也是治理动作,
 	// 不应被作者 120s 窗口拦住(时序验证 A4 抓到:管理员超窗撤自己的消息被拒)。
@@ -479,7 +482,7 @@ func (srv *Server) handleGrpKick(sess *Session, f *frame.Frame) {
 	}
 	// 群主自踢会让群变「无主」(与 handleGrpLeave 的 W6 同一约束):明确回
 	// ERR_SCOPE_DENIED 并指出出路(解散群),而不是静默把自己从成员表删掉。
-	if strings.TrimPrefix(*p.UserID, "user:") == strings.TrimPrefix(uid, "user:") {
+	if principal.Same(*p.UserID, uid) {
 		sess.Enqueue(errFromCode(ErrScopeDenied, "群主不能踢出自己:请解散该群", f.RID))
 		return
 	}

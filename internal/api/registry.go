@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"imtree/internal/frame"
+	"imtree/internal/principal"
 )
 
 // Registry 并发安全的在线会话表。
@@ -511,18 +512,18 @@ func (s *Session) wakeUp() {
 
 // __APPEND_REGISTRY__
 
-// userKeys 生成用户键候选(裸 uid ↔ user:<id>;agent:<id> 不衍生 user:agent:*)。
+// userKeys 生成用户键候选(经 principal 型解析:裸 uid ↔ user:<id>;
+// agent:<id> 仅保留自身键,绝不衍生 user:agent:*)。
 func userKeys(userID string) []string {
 	if userID == "" {
 		return nil
 	}
-	keys := []string{userID}
-	if strings.HasPrefix(userID, "user:") {
-		keys = append(keys, strings.TrimPrefix(userID, "user:"))
-	} else if !strings.Contains(userID, ":") {
-		keys = append(keys, "user:"+userID)
+	p, err := principal.ParseOrUser(userID)
+	if err != nil {
+		// 非规范主体(历史脏值):按原样单键查询,不派生任何前缀候选。
+		return []string{userID}
 	}
-	return keys
+	return p.RegistryKeys()
 }
 
 // KickDevice 立即关闭某用户指定设备当前在线连接(管理端撤销设备/登出;满足

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"imtree/internal/auth"
+	"imtree/internal/principal"
 	"imtree/internal/ratelimit"
 	"net/http"
 	"strings"
@@ -293,10 +294,11 @@ func (h *Handler) requireAdmin(ctx context.Context, r *http.Request) (string, *A
 	if claims == nil {
 		return "", newErr(ErrNotAuthenticated, "凭证无效或已过期(§3.1)")
 	}
-	if !strings.HasPrefix(claims.Sub, "user:") || len(claims.Sub) <= len("user:") {
+	pr, perr := principal.Parse(claims.Sub)
+	if perr != nil || !pr.IsUser() {
 		return "", newErr(ErrNotAuthenticated, "凭证主体非法")
 	}
-	uid := strings.TrimPrefix(claims.Sub, "user:")
+	uid := pr.ID
 	var role string
 	err = h.users.QueryRow(ctx, `SELECT role FROM users WHERE id=?`, uid).Scan(&role)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -329,10 +331,11 @@ func (h *Handler) requireUser(r *http.Request) (uid, deviceID string, e *APIErro
 	if claims == nil {
 		return "", "", newErr(ErrNotAuthenticated, "凭证无效或已过期(§3.1)")
 	}
-	if !strings.HasPrefix(claims.Sub, "user:") || len(claims.Sub) <= len("user:") {
+	pr, perr := principal.Parse(claims.Sub)
+	if perr != nil || !pr.IsUser() {
 		return "", "", newErr(ErrNotAuthenticated, "凭证主体非 user:<id>")
 	}
-	return strings.TrimPrefix(claims.Sub, "user:"), claims.DeviceID, nil
+	return pr.ID, claims.DeviceID, nil
 }
 
 // bearerToken 解 Authorization 头 Bearer 段(大小写不敏感前缀)。
