@@ -71,7 +71,7 @@
 - [x] 协议 v1 冻结:docs/PROTOCOL.md 364 行冻结版+27 错误码+12 测试向量(2026-10-12,子代理产出经主会话验收;4 矛盾已裁决勘误:单文件上限 100MB/硬顶 4GB、多设备顶号仅限同 device_id、编辑撤回语义进 v1、双版本轴有意为之)
 - [x] 12 表 schema 定稿:db/schema.sql(14 表 25 索引)+db/schema_fts5.sql(FTS5 增量),本地 sqlite3 验证+功能自测通过
 - [ ] 上线前真机 fio 4k randwrite 重估 SQLite 阈值(Q8,云盘 IOPS 可能缩 1-2 个量级)
-- [ ] 安卓 APK 小客户端技术验证:FGS specialUse、ACCESS_LOCAL_NETWORK(targetSdk 37)、息屏 30min 存活(Q7)
+- [x] 安卓 APK 小客户端技术验证:FGS(前台服务)+固定回环(127.0.0.1:47821)+息屏 30min 存活——前端 M7 真机已验(2026-12-01,LG G8/Android 10);ACCESS_LOCAL_NETWORK 未单独验(回环路径不需要)
 - [x] 备份/恢复流水线(Q14):VACUUM INTO 后伴随 manifest(sha256/表计数/integrity)+scripts/backup/{offsite,restore-drill}.sh+docs/BACKUP.md;restic 真仓库干跑已过(offsite→restore-drill DRILL-OK,RTO=1s,2026-10-18)
 - [x] 12 表 schema 定稿复核(docs/schema-review-20261017.md):幂等索引回写 schema、grants 三形态注释、补 grants.issued_by/nodes 唯一索引;遗留=同网三段式 LAN 候选列待设计(D5)——2026-10-18
 - [x] 命名拍板(2026-10-17):正式定名 imtree,不再改
@@ -96,13 +96,14 @@
 - [x] Go 工具链:GOTOOLCHAIN=auto 已随 x/net 自动拉起 go1.26(quic-go 二期已解锁)
 - [x] 共享目录:WebDAV 网关(sharewebdav 内置,IMTREE_WEBDAV_ROOT 一键启用;HTTP-over-stream 真链贯通)
 - [x] 流式转发(STREAM 哑管道,旅程三验)+ 带宽配额(Q15 三层限速接 DATA 路径)
+- [x] 节点共享目录声明:config 文件 `shares` / `IMTREE_NODE_SHARES` → SVC_REG.shares → 云端 shares 表;开发网关 `--with-node` 实测 node:webdav 与 docs 在线(2026-12-10)
 
 ## P3 消费件(进行中)
 - [x] 小客户端 imtree-cli:L1 口令委托、服务表输出、本地端口映射(旅程一真链贯通 2026-10-13)
 - [x] 跨平台构建(make release:cli/node/certgen × linux amd64+arm64/windows/darwin 双架,15 件+SHA256SUMS,魔数验过;imtreed 留 linux/sqlite)——2026-10-22 改动后复跑:15 件全出、SHA256 15 条全过、三平台魔数(ELF/PE/Mach-O)逐个核对、linux 二进制 `--help` 与 `daemon` 子命令冒烟通过
 - [x] 2026-10-22 v0.2.0 再次复跑:15 件全出、SHA256 全过、魔数全对(Windows 版含 go-winio,5.91MB),linux daemon 冒烟正常
 - [x] 节点 LAN 通告(direct_hint 铺垫):SVC_REG 带 lan 地址,服务表透传
-- [ ] 网页临时口令流程(文本+二维码,首用绑设备;前端另立项目,后端 API 已备)
+- [x] 网页临时口令流程(文本;二维码未做,拍板项 D7):发码/关闭即抹/一键配对已由前端 M4 实现并纳入 e2e(2026-12-10 复核)
 - [x] 直传短路(§6.2 三段式,按服务 opt-in):noded 服务粒度 lan 通告+clid 探测直传/失败回落,J4 真链验字节不进云
 - [x] WireGuard 轮廓生成(internal/wgprofile + cmd/imtree-wg + docs/WIREGUARD.md;星型 hub,opt-in;未真机 wg-quick 验证)
 - [x] 挂载体验(Q1)Windows 侧:imtree-cli mount(内置 net use→UNC→.reg fallback)+trust-ca(TOFU 指纹)+docs/WINDOWS-MOUNT.md——2026-10-18;[ ] 安卓 SAF DocumentsProvider(前端项目)
