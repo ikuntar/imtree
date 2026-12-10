@@ -16,7 +16,21 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/big"
 )
+
+// MinPasswordLen 口令最小长度(按字符/runes 计,不按字节)。
+const MinPasswordLen = 8
+
+// ValidatePassword 统一口令强度下限:至少 MinPasswordLen 个字符。
+// 管理端重置(SetPassword)与自助改密(ChangePassword)共用同一口径,
+// 避免两条入口长度规则漂移。
+func ValidatePassword(password string) error {
+	if len([]rune(password)) < MinPasswordLen {
+		return newErr(ErrCodeBadRequest, "口令至少 8 个字符")
+	}
+	return nil
+}
 
 // EnsureActive 账号未停用才放行(登录/续期入口)。不存在按未认证处理,避免
 // 枚举"这个 id 存不存在"。
@@ -66,8 +80,8 @@ func (s *Service) RevokeAllForUser(ctx context.Context, userID string) (devices 
 // SetPassword 重置口令:argon2id 哈希入库,并吊销全部凭证(强制重新登录,
 // 避免旧 refresh 在改密后继续可用)。明文不入库、不入日志、不入审计。
 func (s *Service) SetPassword(ctx context.Context, userID, password string) error {
-	if len([]rune(password)) < 8 {
-		return newErr(ErrCodeBadRequest, "口令至少 8 个字符")
+	if err := ValidatePassword(password); err != nil {
+		return err
 	}
 	hash, err := HashPassword(password)
 	if err != nil {
@@ -101,15 +115,19 @@ func (s *Service) SetPassword(ctx context.Context, userID, password string) erro
 func (s *Service) NewPassword() (string, error) { return GeneratePassword() }
 
 // GeneratePassword 生成一次性临时口令(管理端重置口令用):16 位,大小写+数字,
-// 去掉了容易混淆的 0/O/1/l/I,便于用户口头转述或手抄。
+// 去掉了容易混淆的 0/O/1/l/I,便于用户口头转述或手抄。字符选择用
+// crypto/rand.Int 拒绝采样消除取模偏置(62 不整除 256,`%len` 会让前部字符
+// 出现概率更高)。
 func GeneratePassword() (string, error) {
 	const alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789"
-	buf := make([]byte, 16)
-	if _, err := cryptorand.Read(buf); err != nil {
-		return "", fmt.Errorf("auth: 生成临时口令: %w", err)
+	limit := big.NewInt(int64(len(alphabet)))
+	out := make([]byte, 16)
+	for i := range out {
+		n, err := cryptorand.Int(cryptorand.Reader, limit)
+		if err != nil {
+			return "", fmt.Errorf("auth: 生成临时口令: %w", err)
+		}
+		out[i] = alphabet[n.Int64()]
 	}
-	for i := range buf {
-		buf[i] = alphabet[int(buf[i])%len(alphabet)]
-	}
-	return string(buf), nil
+	return string(out), nil
 }

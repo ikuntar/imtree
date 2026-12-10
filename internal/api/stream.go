@@ -847,20 +847,23 @@ func (srv *Server) handleData(sess *Session, f *frame.Frame) {
 		return
 	}
 	// Q15 三层限速(流/用户/节点):整形优先;取消或超限=丢弃计数,
-	// 哑管道不回控制帧不解析载荷。
-	if srv.bw != nil {
-		if err := srv.bw.Wait(context.Background(), b.streamID, sess.UserID(), int64(len(f.Payload))); err != nil {
-			sess.countUnknown()
-			return
-		}
-	}
+	// 哑管道不回控制帧不解析载荷。D-4:限速计在**消费端**——上行走本帧
+	// 发送者的读循环(配额在此申请),下行入客户端 writer 队列时携带计费键,
+	// 由 writer 写出前消费;HTTP 拨号方的下行由 streamConn.Read 消费。
+	// 这样慢客户端/慢 HTTP 读者不会反压提供方会话的读循环。
 	switch {
 	case b.client == sess:
+		if srv.bw != nil {
+			if err := srv.bw.Wait(sess.closeCtx, b.streamID, sess.UserID(), int64(len(f.Payload))); err != nil {
+				sess.countUnknown()
+				return
+			}
+		}
 		b.provider.Send(out) // 发起端→提供方
 	case b.client != nil:
-		b.client.Enqueue(out) // 提供方→发起端
+		b.client.EnqueueStreamData(out, b.streamID, b.client.UserID()) // 提供方→发起端(writer 限速)
 	case b.sink != nil:
-		b.sink(out) // 网关内部拨号(httpproxy):提供方→拨号方 net.Conn
+		b.sink(out) // 网关内部拨号(httpproxy):提供方→拨号方 net.Conn(Read 侧限速)
 	}
 }
 

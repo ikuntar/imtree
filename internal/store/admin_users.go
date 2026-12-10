@@ -236,13 +236,19 @@ func (d *DB) ListAdminInvites(ctx context.Context, status string, limit int, cur
 	rows []AdminInviteRow, nextCursor string, err error) {
 
 	limit = clampAdminLimit(limit)
+	now := nowSeconds() // 同一请求内判定口径一致(过滤与读时回写同刻)
 	where := []string{"1=1"}
 	args := []any{}
 	switch status {
 	case "expired":
-		where = append(where, "status='pending' AND expires_at < ?")
-		args = append(args, nowSeconds())
-	case "pending", "redeemed", "revoked":
+		where = append(where, "status='pending' AND expires_at > 0 AND expires_at < ?")
+		args = append(args, now)
+	case "pending":
+		// 未过期 = 无期限(expires_at=0)或尚未到期。已过期行即使库内仍是
+		// pending 也不能混进「待核销」列表。
+		where = append(where, "status='pending' AND (expires_at = 0 OR expires_at >= ?)")
+		args = append(args, now)
+	case "redeemed", "revoked":
 		where = append(where, "status = ?")
 		args = append(args, status)
 	}
@@ -275,7 +281,7 @@ func (d *DB) ListAdminInvites(ctx context.Context, status string, limit int, cur
 			return nil, "", err
 		}
 		// 读时判定过期:库里仍是 pending,但对客户端语义已经是 expired。
-		if r.Status == "pending" && r.ExpiresAt > 0 && r.ExpiresAt < nowSeconds() {
+		if r.Status == "pending" && r.ExpiresAt > 0 && r.ExpiresAt < now {
 			r.Status = "expired"
 		}
 		rows = append(rows, r)

@@ -213,6 +213,21 @@ func (d *DB) ServiceBindConv(ctx context.Context, serviceID string) (string, err
 	return conv, nil
 }
 
+// ServiceOwner 读一条活跃服务的注册者 uid(空串=历史行未登记注册者)。
+// 离线属主判定穿透 DB 的取数面(D-1):节点/会话不在线时,grants 仍要能判
+// 「该服务是否属于此人」。found=false 仅表示服务不存在或已软摘除。
+func (d *DB) ServiceOwner(ctx context.Context, serviceID string) (owner string, found bool, err error) {
+	e := d.QueryRow(ctx, `SELECT COALESCE(registered_by,'') FROM services
+		WHERE id=? AND removed_at IS NULL`, serviceID).Scan(&owner)
+	if errors.Is(e, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if e != nil {
+		return "", false, fmt.Errorf("store: 读服务属主(%s): %w", serviceID, e)
+	}
+	return owner, true, nil
+}
+
 // svcScope required_scope 归一:白名单只有 'svc:connect'(Q11 禁 admin:*),
 // 空/未知一律落缺省最安全值。
 func svcScope(s string) string {

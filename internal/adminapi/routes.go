@@ -146,6 +146,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// G-5:我当前可用的服务清单(属主/授权/会话分享/共享 ACL)。
 			h.listServices(w, r, uid)
 		default: // rest == "password"
+			// M-2:改密按 用户 + 来源 IP 双键限速(旧口令穷举面)。KindLogin
+			// 档 10/小时;任一键命中即 429,两个键都必须放行。
+			if h.limiter != nil {
+				ok, afterMs := h.limiter.Allow(ratelimit.KindLogin, "pw:"+uid)
+				if ok {
+					ok, afterMs = h.limiter.Allow(ratelimit.KindLogin, "pwip:"+peerHost(r.RemoteAddr))
+				}
+				if !ok {
+					writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
+					return
+				}
+			}
 			h.changePassword(w, r, uid, deviceID)
 		}
 		return

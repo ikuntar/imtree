@@ -231,3 +231,56 @@ func TestReloader_ConcurrentHandshakeAndSwap(t *testing.T) {
 		t.Fatal(msg)
 	}
 }
+
+// TestReloader_BackoffRetryOnError:重载失败后即使文件指纹不再变化,到退避期后也能自动重试。
+func TestReloader_BackoffRetryOnError(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	base := time.Now().Add(-time.Hour)
+	mustPair(t, certPath, keyPath, 1, base)
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	r, err := NewReloader(certPath, keyPath)
+	if err != nil {
+		t.Fatalf("NewReloader: %v", err)
+	}
+	r.nowFn = func() time.Time { return now }
+
+	// 1. 写入损坏私钥触发失败;保留旧证书并记录 LastError。
+	if err := os.WriteFile(keyPath, []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.GetCertificate(nil); err != nil {
+		t.Fatalf("失败时应回落旧证书: %v", err)
+	}
+	if r.LastError() == nil {
+		t.Fatal("期望记录 LastError")
+	}
+
+	// 2. 用新证书覆盖但保持 mtime 不变前先退避期未到:不重试。
+	mustPair(t, certPath, keyPath, 2, base.Add(time.Minute))
+	fp, err := fileFingerprint(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := r.cur.Load()
+	st.fileFP = fp // 模拟"指纹未再变化"的场景
+	r.cur.Store(st)
+
+	if c, err := r.GetCertificate(nil); err != nil || c.Leaf.SerialNumber.Int64() != 1 {
+		t.Fatalf("退避期内不应提前重试,期望 serial=1, got=%v err=%v", c, err)
+	}
+
+	// 3. 推进时钟越过 1s 退避窗:即使指纹未变,也应自动重试并切换到 serial=2。
+	now = now.Add(2 * time.Second)
+	c, err := r.GetCertificate(nil)
+	if err != nil {
+		t.Fatalf("退避后 GetCertificate: %v", err)
+	}
+	if c.Leaf.SerialNumber.Int64() != 2 {
+		t.Fatalf("退避重试后期望 serial=2, got %d", c.Leaf.SerialNumber.Int64())
+	}
+	if r.LastError() != nil {
+		t.Fatalf("成功重载后 LastError 应清零, got %v", r.LastError())
+	}
+}

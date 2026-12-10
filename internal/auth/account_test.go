@@ -160,3 +160,98 @@ func TestAgentTokenIssueVerify(t *testing.T) {
 		t.Fatal("用户 access token 不应通过 agent 校验")
 	}
 }
+
+// TestValidatePassword —— 统一口令下限:按字符(runes)计,短于 MinPasswordLen
+// 一律 ERR_BAD_REQUEST;SetPassword/ChangePassword 两条入口同口径。
+func TestValidatePassword(t *testing.T) {
+	if MinPasswordLen != 8 {
+		t.Fatalf("MinPasswordLen=%d,契约值应为 8", MinPasswordLen)
+	}
+	if err := ValidatePassword("1234567"); errCode(err) != ErrCodeBadRequest {
+		t.Fatalf("7 字符应 ERR_BAD_REQUEST,实际 %v", err)
+	}
+	// 7 个汉字=21 字节:按字节计数会误放行,必须按字符拒。
+	if err := ValidatePassword("一二三四五六七"); errCode(err) != ErrCodeBadRequest {
+		t.Fatalf("7 个多字节字符应拒,实际 %v", err)
+	}
+	if err := ValidatePassword("12345678"); err != nil {
+		t.Fatalf("8 字符应通过,实际 %v", err)
+	}
+	if err := ValidatePassword("一二三四五六七八"); err != nil {
+		t.Fatalf("8 个多字节字符应通过,实际 %v", err)
+	}
+
+	s, db, _ := newService(t)
+	ctx := context.Background()
+
+	// ---- SetPassword:短口令拒且不改写原哈希 ----
+	if err := s.SetPassword(ctx, "u1", "1234567"); errCode(err) != ErrCodeBadRequest {
+		t.Fatalf("SetPassword 短口令应 ERR_BAD_REQUEST,实际 %v", err)
+	}
+	var hash string
+	if err := db.QueryRow(`SELECT pass_hash FROM users WHERE id='u1'`).Scan(&hash); err != nil {
+		t.Fatal(err)
+	}
+	if hash != "x" {
+		t.Fatalf("短口令不得改写 pass_hash,得到 %q", hash)
+	}
+	if err := s.SetPassword(ctx, "u1", "12345678"); err != nil {
+		t.Fatalf("SetPassword 8 字符应成功: %v", err)
+	}
+	if err := db.QueryRow(`SELECT pass_hash FROM users WHERE id='u1'`).Scan(&hash); err != nil {
+		t.Fatal(err)
+	}
+	if !VerifyPasswordHash(hash, "12345678") {
+		t.Fatal("SetPassword 未写入新哈希")
+	}
+
+	// ---- ChangePassword:新口令短同样拒,且旧哈希保持不变 ----
+	oldHash, err := HashPassword("old-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE users SET pass_hash=? WHERE id='u1'`, oldHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ChangePassword(ctx, "u1", "dev-cur", "old-secret", "1234567"); errCode(err) != ErrCodeBadRequest {
+		t.Fatalf("ChangePassword 短新口令应 ERR_BAD_REQUEST,实际 %v", err)
+	}
+	if err := db.QueryRow(`SELECT pass_hash FROM users WHERE id='u1'`).Scan(&hash); err != nil {
+		t.Fatal(err)
+	}
+	if !VerifyPasswordHash(hash, "old-secret") {
+		t.Fatal("短新口令不得改写 pass_hash")
+	}
+	if err := s.ChangePassword(ctx, "u1", "dev-cur", "old-secret", "12345678"); err != nil {
+		t.Fatalf("ChangePassword 8 字符应成功: %v", err)
+	}
+}
+
+// TestGeneratePasswordFormat —— 临时口令 16 位、字符全落在去混淆字母表内;
+// 多次生成覆盖全表,证明不是固定串或截断子集。
+func TestGeneratePasswordFormat(t *testing.T) {
+	const alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789"
+	var allowed [256]bool
+	for i := range alphabet {
+		allowed[alphabet[i]] = true
+	}
+	seen := make(map[byte]bool, len(alphabet))
+	for range 200 {
+		pwd, err := GeneratePassword()
+		if err != nil {
+			t.Fatalf("GeneratePassword: %v", err)
+		}
+		if len(pwd) != 16 {
+			t.Fatalf("临时口令长度=%d,期望 16(%q)", len(pwd), pwd)
+		}
+		for j := range pwd {
+			if !allowed[pwd[j]] {
+				t.Fatalf("临时口令含字母表外字符 %q(%q)", pwd[j], pwd)
+			}
+			seen[pwd[j]] = true
+		}
+	}
+	if len(seen) != len(alphabet) {
+		t.Fatalf("200 次生成只覆盖 %d/%d 个字符,疑似生成器退化", len(seen), len(alphabet))
+	}
+}

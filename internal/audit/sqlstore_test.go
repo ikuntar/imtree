@@ -239,4 +239,33 @@ func TestSQLStoreChainTamperDetect(t *testing.T) {
 			t.Fatalf("空表 Latest 应 ok=false,得到 ok=true row=%+v", row)
 		}
 	})
+
+	// ⑦ D-2: NewSQLStoreWithReader + VerifyStream(正常链与篡改链)。
+	t.Run("VerifyStreamWithReader", func(t *testing.T) {
+		wdb := newAuditSQLDB(t)
+		st := NewSQLStoreWithReader(wdb, wdb)
+		seedChain(t, st, 5, func(int64) bool { return false })
+
+		sv, ok := st.(StreamVerifier)
+		if !ok {
+			t.Fatal("sqlStore 应实现 StreamVerifier")
+		}
+		res, err := sv.VerifyStream(ctx)
+		if err != nil {
+			t.Fatalf("VerifyStream: %v", err)
+		}
+		if !res.OK || res.Checked != 5 {
+			t.Fatalf("期望 OK=true Checked=5,得到 %+v", res)
+		}
+		if _, err := wdb.ExecContext(ctx, `UPDATE audit_log SET target='tampered' WHERE seq=3`); err != nil {
+			t.Fatal(err)
+		}
+		res, err = sv.VerifyStream(ctx)
+		if err != nil {
+			t.Fatalf("VerifyStream(tampered): %v", err)
+		}
+		if res.OK || res.Reason != "hash_mismatch" || res.BrokenAtSeq != 3 {
+			t.Fatalf("期望在 seq=3 检出 hash_mismatch,得到 %+v", res)
+		}
+	})
 }

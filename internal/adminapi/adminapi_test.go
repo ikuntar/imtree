@@ -270,7 +270,7 @@ func TestCreateUserAndInvite(t *testing.T) {
 	h, cred, db := newTestHandler(t)
 	// 建号
 	rec := doReq(h, http.MethodPost, "/v1/admin/users",
-		`{"name":"bob","password":"pw","role":"member"}`, "u-admin")
+		`{"name":"bob","password":"pw-123456","role":"member"}`, "u-admin")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("建号应 200,得到 %d: %s", rec.Code, rec.Body.String())
 	}
@@ -367,17 +367,17 @@ func TestChangePassword(t *testing.T) {
 	h, cred, _ := newTestHandler(t)
 	// 正例:旧密正确 → 200,当前设备随载荷透传。
 	rec := doReq(h, http.MethodPost, "/v1/password",
-		`{"old_password":"oldpw","new_password":"newpw"}`, "u-member")
+		`{"old_password":"oldpw","new_password":"newpass123"}`, "u-member")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("改密应 200,得到 %d: %s", rec.Code, rec.Body.String())
 	}
-	if len(cred.passChanged) != 1 || cred.passChanged[0] != "u-member/dev-u-member/oldpw/newpw" {
+	if len(cred.passChanged) != 1 || cred.passChanged[0] != "u-member/dev-u-member/oldpw/newpass123" {
 		t.Fatalf("改密调用形态不符: %v", cred.passChanged)
 	}
 	// 负例:旧密错 → auth.ErrUserNotFound → 401(§7 同登录口径)。
 	cred.passErr = auth.ErrUserNotFound
 	rec = doReq(h, http.MethodPost, "/v1/password",
-		`{"old_password":"wrong","new_password":"newpw"}`, "u-member")
+		`{"old_password":"wrong","new_password":"newpass123"}`, "u-member")
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("旧密错应 401,得到 %d: %s", rec.Code, rec.Body.String())
 	}
@@ -395,7 +395,7 @@ func TestRedeemInvite(t *testing.T) {
 	h, cred, db := newTestHandler(t)
 	// 正例:带 username/password → 建号 + 核销,返回 user_id 与登录引导。
 	rec := doReq(h, http.MethodPost, "/v1/invites/redeem",
-		`{"invite_code":"abcdefghjk","username":"carol","password":"pw"}`, "")
+		`{"invite_code":"abcdefghjk","username":"carol","password":"pw-123456"}`, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("核销应 200,得到 %d: %s", rec.Code, rec.Body.String())
 	}
@@ -418,7 +418,7 @@ func TestRedeemInvite(t *testing.T) {
 	// 负例:重复/过期/用完 → 统一 400(不泄露细分),且回补删号。
 	cred.redeemErr = auth.ErrTokenRevoked
 	rec = doReq(h, http.MethodPost, "/v1/invites/redeem",
-		`{"invite_code":"abcdefghjk","username":"dave","password":"pw"}`, "")
+		`{"invite_code":"abcdefghjk","username":"dave","password":"pw-123456"}`, "")
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("重复核销应 400,得到 %d: %s", rec.Code, rec.Body.String())
 	}

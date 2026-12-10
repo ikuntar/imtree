@@ -109,13 +109,29 @@ func ackRIDRef(f *frame.Frame) (uint32, bool) {
 
 // ---------------------------------------------------------------- 登录/发现
 
+// accessTokenUsable 判断内存中缓存的短时 access_token 是否未临期(>30s 剩余)。
+func (c *Client) accessTokenUsable() bool {
+	if c.accessToken == "" || c.accessExpiresAt == "" {
+		return false
+	}
+	exp, err := time.Parse(time.RFC3339, c.accessExpiresAt)
+	if err != nil {
+		return false
+	}
+	return time.Until(exp) > 30*time.Second
+}
+
 // auth L1 一次性码登录(首用 Proof.Pubkey 绑 kid;重连用 refresh 续期)。
 func (c *Client) auth(s *sess) error {
 	if err := c.ensureKeys(); err != nil {
 		return err
 	}
 	method, token := "l1_token", c.L1Code
-	if c.refresh != "" {
+	usedAccess := false
+	if c.accessTokenUsable() {
+		method, token = "access_token", c.accessToken
+		usedAccess = true
+	} else if c.refresh != "" {
 		method, token = "access_token", c.refresh // 断线重连:refresh 换新对(§3.1)
 	}
 	v := 1
@@ -144,6 +160,10 @@ func (c *Client) auth(s *sess) error {
 		return err
 	}
 	if f.Type == frame.TypeErr {
+		if usedAccess && c.refresh != "" {
+			c.accessToken = ""
+			c.accessExpiresAt = ""
+		}
 		var e struct {
 			Code    string `json:"code"`
 			Message string `json:"message"`
@@ -166,11 +186,16 @@ func (c *Client) auth(s *sess) error {
 	}
 	var ok struct {
 		UserID       string `json:"user_id"`
+		AccessToken  string `json:"access_token"`
 		ExpiresAt    string `json:"expires_at"`
 		RefreshToken string `json:"refresh_token"`
 	}
 	if err := json.Unmarshal(f.Payload, &ok); err != nil {
 		return fmt.Errorf("clid: AUTH_OK 载荷非法: %w", err)
+	}
+	if ok.AccessToken != "" {
+		c.accessToken = ok.AccessToken
+		c.accessExpiresAt = ok.ExpiresAt
 	}
 	if ok.RefreshToken != "" {
 		// refresh 轮换「先落盘、后使用」(硬性):Save 未成功返回就终止本次会话,
@@ -181,6 +206,10 @@ func (c *Client) auth(s *sess) error {
 			return err
 		}
 		c.refresh = ok.RefreshToken // 保续期凭证(§3.1)
+	} else if ok.AccessToken != "" && c.Store != nil {
+		if err := c.saveMerged(c.snapshot(c.deviceID(), c.refresh)); err != nil {
+			c.logger().Warn("clid: 持久化 access_token 失败", "err", err)
+		}
 	}
 	if ok.UserID != "" {
 		s.userID = ok.UserID // 直传降级日志的 user 维度(§2.3 AUTH_OK.user_id)
@@ -438,7 +467,7 @@ func (c *Client) handleLocal(u *upstream, svcID string, local net.Conn) {
 
 	// 登记本条流的下行落点(DATA 头 RID=r 精确投递到此连接;流结束只删自己的)。
 	// 上游若已收尾(会话在开流期间断开),不登记,直接收尾本连接。
-	if !u.addSink(r, local) {
+	if !u.addStreamSink(r, sid, local) {
 		return
 	}
 	defer u.delSink(r)

@@ -84,30 +84,41 @@ func (d *DB) SetConvFrozen(ctx context.Context, convID string, frozen bool, by s
 func (d *DB) DissolveConv(ctx context.Context, convID, by string, now int64) (found, already, notOwner bool, revoked int, err error) {
 	err = d.InTx(ctx, func(tx *sql.Tx) error {
 		var disAt sql.NullInt64
+		var disBy sql.NullString
 		var typ string
 		e := tx.QueryRowContext(ctx,
-			`SELECT type, dissolved_at FROM conversations WHERE id=?`, convID).Scan(&typ, &disAt)
+			`SELECT type, dissolved_at, dissolved_by FROM conversations WHERE id=?`, convID).
+			Scan(&typ, &disAt, &disBy)
 		if errors.Is(e, sql.ErrNoRows) {
 			return nil
 		}
 		if e != nil {
 			return e
 		}
-		found = true
 		if disAt.Valid {
-			already = true
+			// 已解散:只有原解散者(群主)能拿到幂等 200;其他人一律按
+			// 「不存在」处理(404),避免用重复解散刺探会话存在性。
+			if disBy.Valid && disBy.String == by {
+				found = true
+				already = true
+			}
 			return nil
 		}
 		var role string
 		e = tx.QueryRowContext(ctx,
 			`SELECT role FROM conversation_members WHERE conv_id=? AND user_id=?`, convID, by).Scan(&role)
-		if errors.Is(e, sql.ErrNoRows) || (e == nil && role != "owner") {
-			notOwner = true
-			return nil
+		if errors.Is(e, sql.ErrNoRows) {
+			return nil // 非成员:found 保持 false,上层回 404 抗枚举(M-1)
 		}
 		if e != nil {
 			return e
 		}
+		if role != "owner" {
+			found = true
+			notOwner = true
+			return nil
+		}
+		found = true
 		if _, e := tx.ExecContext(ctx,
 			`UPDATE conversations SET dissolved_at=?, dissolved_by=? WHERE id=?`, now, by, convID); e != nil {
 			return e

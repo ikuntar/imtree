@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
+	"math/big"
 	"net"
 	"testing"
 	"time"
@@ -115,4 +116,54 @@ func TestLoadOrInit_RootChainAndFingerprint(t *testing.T) {
 func sha256Sum(b []byte) []byte {
 	s := sha256.Sum256(b)
 	return s[:]
+}
+
+// TestIssueLeafRandomSerials —— 序列号必须为正 128 位随机值:多次签发不重号、
+// 相邻不连续;CA 重载(等价进程重启)后不依赖内存计数,续签依旧随机且不重。
+func TestIssueLeafRandomSerials(t *testing.T) {
+	ca, cfg := newTestCA(t)
+	if ca.root.SerialNumber.Sign() <= 0 {
+		t.Fatalf("根序列号非正: %v", ca.root.SerialNumber)
+	}
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("生成叶密钥: %v", err)
+	}
+	seen := map[string]bool{ca.root.SerialNumber.String(): true} // 与根重号同样不可接受
+	issue := func(c *CA, n int) []*big.Int {
+		serials := make([]*big.Int, 0, n)
+		for range n {
+			_, serial, err := c.IssueLeaf(LeafRequest{CommonName: "imtree-random-serial", PublicKey: pub})
+			if err != nil {
+				t.Fatalf("IssueLeaf: %v", err)
+			}
+			if serial == nil || serial.Sign() <= 0 {
+				t.Fatalf("序列号非正: %v", serial)
+			}
+			if serial.BitLen() > 128 {
+				t.Fatalf("序列号超过 128 位: %v", serial)
+			}
+			if seen[serial.String()] {
+				t.Fatalf("序列号重复: %v", serial)
+			}
+			seen[serial.String()] = true
+			serials = append(serials, serial)
+		}
+		return serials
+	}
+
+	serials := issue(ca, 8)
+	one := big.NewInt(1)
+	for i := 1; i < len(serials); i++ {
+		delta := new(big.Int).Sub(serials[i], serials[i-1])
+		if delta.Cmp(one) == 0 || delta.Cmp(new(big.Int).Neg(one)) == 0 {
+			t.Fatalf("出现连续序列号(单调计数残留): %v → %v", serials[i-1], serials[i])
+		}
+	}
+
+	ca2, err := LoadOrInit(cfg)
+	if err != nil {
+		t.Fatalf("LoadOrInit 重载: %v", err)
+	}
+	issue(ca2, 4)
 }

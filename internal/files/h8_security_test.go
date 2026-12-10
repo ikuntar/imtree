@@ -333,3 +333,34 @@ func TestRevokeMessageReleasesFileAndBlocksNonOwner(t *testing.T) {
 		t.Fatalf("撤回后非属主缩略图应 404+ERR_FILE_NOT_FOUND,实际 %d: %s", code, resp)
 	}
 }
+
+// TestFilesResponsesNoSniff M-5:/files 下所有响应(成功/鉴权失败/参数错误)都必须
+// 带 X-Content-Type-Options: nosniff,否则浏览器可把用户上传的 text/plain 附件
+// 按内容嗅探成 HTML 执行。头必须在 ServeHTTP 入口统一设置,不能只覆盖下载分支。
+func TestFilesResponsesNoSniff(t *testing.T) {
+	h, _ := newHandler(t, nil)
+	cases := []struct {
+		name, method, path, user string
+	}{
+		{"列表成功", http.MethodGet, "/files", "u1"},
+		{"列表未鉴权", http.MethodGet, "/files", ""},
+		{"下载不存在", http.MethodGet, "/files/abcdef", "u1"},
+		{"非法 id", http.MethodGet, "/files/xyz", "u1"},
+		{"未知端点", http.MethodGet, "/files/abcdef/unknown", "u1"},
+		{"DELETE 无目标", http.MethodDelete, "/files", "u1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			if tc.user != "" {
+				req.Header.Set("Authorization", "Bearer tok-"+tc.user)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Fatalf("%s %s: X-Content-Type-Options = %q,期望 nosniff",
+					tc.method, tc.path, got)
+			}
+		})
+	}
+}

@@ -24,6 +24,11 @@ type State struct {
 	PrivKeyB64 string `json:"priv_key_b64"`  // Ed25519 私钥 seed(32B)base64url 无填充
 	PubKeyB64  string `json:"pub_key_b64"`   // 裸公钥(32B)base64url 无填充(kid 指纹口径)
 	Refresh    string `json:"refresh_token"` // 最近一次 AUTH_OK 轮换出的续期凭证
+	// AccessToken/AccessExpiresAt 最近一次 AUTH_OK 的短时访问令牌及到期时刻
+	// (RFC3339)。重连优先复用未临期 token:refresh 轮换次数最少,吊销面最小。
+	// omitempty:旧宿主读到的状态文件缺这两个字段时视为「无 access token」。
+	AccessToken     string `json:"access_token,omitempty"`
+	AccessExpiresAt string `json:"access_expires_at,omitempty"`
 }
 
 // StateStore 引擎状态持久面(宿主实现:文件/系统凭据库/Keychain 均可)。
@@ -95,8 +100,17 @@ func (s FileStore) Save(st State) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("imtreeclient: 关状态文件: %w", err)
 	}
+	// Windows:状态文件含 refresh/access token,临时文件先收 ACL 再 rename,避免
+	// 「已就位但仍继承目录宽松 ACL」的窗口;rename 后再对最终路径收紧一次
+	// (覆盖目标已存在时继承/合并的行为差异)。Unix 由 0600 + 0700 目录保证。
+	if err := restrictFileACL(tmpName); err != nil {
+		return fmt.Errorf("imtreeclient: 收紧临时状态文件 ACL: %w", err)
+	}
 	if err := os.Rename(tmpName, s.Path); err != nil {
 		return fmt.Errorf("imtreeclient: 替换状态文件: %w", err)
+	}
+	if err := restrictFileACL(s.Path); err != nil {
+		return fmt.Errorf("imtreeclient: 收紧状态文件 ACL: %w", err)
 	}
 	return nil
 }
@@ -131,10 +145,12 @@ func (c *Client) privB64() string {
 // snapshot 用内存已知值拼一份 State(空字段=未知,由 mergeState 从磁盘旧值补)。
 func (c *Client) snapshot(deviceID, refresh string) State {
 	return State{
-		DeviceID:   deviceID,
-		PrivKeyB64: c.privB64(),
-		PubKeyB64:  c.pubB64,
-		Refresh:    refresh,
+		DeviceID:        deviceID,
+		PrivKeyB64:      c.privB64(),
+		PubKeyB64:       c.pubB64,
+		Refresh:         refresh,
+		AccessToken:     c.accessToken,
+		AccessExpiresAt: c.accessExpiresAt,
 	}
 }
 
@@ -151,6 +167,12 @@ func mergeState(base, over State) State {
 	}
 	if over.Refresh != "" {
 		base.Refresh = over.Refresh
+	}
+	if over.AccessToken != "" {
+		base.AccessToken = over.AccessToken
+	}
+	if over.AccessExpiresAt != "" {
+		base.AccessExpiresAt = over.AccessExpiresAt
 	}
 	return base
 }

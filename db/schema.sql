@@ -349,7 +349,7 @@ CREATE TABLE services (
   removed_at      INTEGER                       -- NULL=活跃;软摘除保留稳定 id 位
 );
 CREATE UNIQUE INDEX ux_services_node_addr ON services(node_id, proto, local_addr)
-  WHERE removed_at IS NULL;                     -- 同节点同协议端口去重
+  WHERE removed_at IS NULL AND local_addr <> ''; -- 同节点同协议端口去重;空串=地址未知,不参与去重
 CREATE INDEX idx_services_bindconv ON services(bind_conv) WHERE removed_at IS NULL;  -- ACL 随会话
 CREATE INDEX idx_services_node ON services(node_id) WHERE removed_at IS NULL;        -- SVC_REG/发现按节点
 

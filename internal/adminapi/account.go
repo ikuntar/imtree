@@ -99,6 +99,11 @@ func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request, uid, cu
 		writeErr(w, newErr(CodeBadRequest, "old_password/new_password 必填"))
 		return
 	}
+	// M-2:新口令强度统一走 auth.ValidatePassword(min 8;与 SetPassword 同口径)。
+	if err := auth.ValidatePassword(req.NewPassword); err != nil {
+		writeErr(w, mapAuthErr(err))
+		return
+	}
 	if err := h.cred.ChangePassword(r.Context(), uid, curDevice, req.OldPassword, req.NewPassword); err != nil {
 		writeErr(w, mapAuthErr(err)) // 旧口令错 → auth.ErrUserNotFound → 401(§7 同登录口径)
 		return
@@ -141,6 +146,11 @@ func (h *Handler) redeemInvite(w http.ResponseWriter, r *http.Request) {
 		// 「只核销不建号」已移除——核销记录必须有主体(invites.redeemed_by FK),
 		// 纯核销写空串在生产库必然失败,且该模式没有任何真实用途。
 		writeErr(w, newErr(CodeBadRequest, "注册需凭邀请码建号:username/password 必填"))
+		return
+	}
+	// M-2:建号口令强度前置校验(两条注册路径共用;不再等 argon2id/核销才拒)。
+	if err := auth.ValidatePassword(req.Password); err != nil {
+		writeErr(w, mapAuthErr(err))
 		return
 	}
 

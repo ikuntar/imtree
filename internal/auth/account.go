@@ -80,6 +80,9 @@ func (s *Service) RevokeDevice(ctx context.Context, userID, deviceID string) err
 // 用户改完立即被踢、拿不到新凭证;其余设备凭证一律吊销(jti 黑名单),需重新登录。
 // 旧口令不符 → ErrUserNotFound(与登录同口径,不区分「无此人/口令错」,防枚举)。
 func (s *Service) ChangePassword(ctx context.Context, userID, currentDeviceID, oldPassword, newPassword string) error {
+	if err := ValidatePassword(newPassword); err != nil {
+		return err
+	}
 	var passHash string
 	err := s.store.QueryRow(ctx, `SELECT pass_hash FROM users WHERE id=?`, userID).Scan(&passHash)
 	if errors.Is(err, sql.ErrNoRows) {

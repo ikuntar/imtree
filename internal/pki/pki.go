@@ -27,8 +27,19 @@ type CA struct {
 	root    *x509.Certificate
 	rootKey ed25519.PrivateKey
 	cfg     *config.Config
-	// nextSerial 简单单调序列号源(单进程内递增;x509 要求正整数序列号)
-	nextSerial int64
+}
+
+// randomSerial 生成 [1, 2^128-1] 的正随机序列号。x509 只要求正整数;
+// 随机而不是单调计数:跨进程重启/同进程重签都不会重号,也不泄露签发顺序
+// (RFC 5280 §4.1.2.2 SHOULD non-sequential)。
+func randomSerial() (*big.Int, error) {
+	max := new(big.Int).Lsh(big.NewInt(1), 128)
+	max.Sub(max, big.NewInt(1)) // rand.Int 上界开区间 → [0, 2^128-2]
+	n, err := rand.Int(rand.Reader, max)
+	if err != nil {
+		return nil, fmt.Errorf("pki: 生成序列号: %w", err)
+	}
+	return n.Add(n, big.NewInt(1)), nil // [1, 2^128-1]
 }
 
 // 根证书文件名(DataDir/pki 下)。
@@ -63,9 +74,13 @@ func LoadOrInit(cfg *config.Config) (*CA, error) {
 	if err != nil {
 		return nil, fmt.Errorf("pki: 生成根密钥: %w", err)
 	}
+	serial, err := randomSerial()
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now()
 	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
+		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: "imtree Root CA", Organization: []string{"imtree"}},
 		NotBefore:             now.Add(-time.Hour),                    // 容忍时钟偏差
 		NotAfter:              now.Add(cfg.PKI.RootValidity.Duration), // 10 年(§3.3)
@@ -117,7 +132,7 @@ func loadRoot(certPEM, keyPEM []byte, cfg *config.Config) (*CA, error) {
 	if !root.IsCA {
 		return nil, fmt.Errorf("pki: 证书 CA 位缺失")
 	}
-	return &CA{root: root, rootKey: priv, cfg: cfg, nextSerial: root.SerialNumber.Int64() + 1}, nil
+	return &CA{root: root, rootKey: priv, cfg: cfg}, nil
 }
 
 // RootFingerprint 根 CA 的 SPKI SHA-256 十六进制(§3.3:客户端 pin 的是根 SPKI,
@@ -159,8 +174,8 @@ type LeafRequest struct {
 // 服务端叶=ServerAuth-only(ServerOnly)、节点客户端叶=ClientAuth-only(ClientOnly);
 // 二者均未点明时退为 ServerAuth+ClientAuth 双用(历史默认,兼容既有调用方,
 // 双用仅限确需处——新接线一律显式点明用途)。
-// 序列号取自单调计数;到期前 30 天由调用方重签(§3.3「自动换发」,不做 CRL,
-// 节点吊销=主动不续签)。
+// 序列号取 128 位正随机数(非单调,避免重号/泄露签发顺序);到期前 30 天由
+// 调用方重签(§3.3「自动换发」,不做 CRL,节点吊销=主动不续签)。
 func (c *CA) IssueLeaf(req LeafRequest) ([]byte, *big.Int, error) {
 	if len(req.PublicKey) != ed25519.PublicKeySize {
 		return nil, nil, fmt.Errorf("pki: 叶公钥长度非法(期望 Ed25519)")
@@ -174,7 +189,10 @@ func (c *CA) IssueLeaf(req LeafRequest) ([]byte, *big.Int, error) {
 		return nil, nil, fmt.Errorf("pki: 叶有效期超 397 天上限惯例(§3.3)")
 	}
 
-	c.nextSerial++
+	serial, err := randomSerial()
+	if err != nil {
+		return nil, nil, err
+	}
 	// EKU(审计 C2-F8 纵深分离):服务端叶=ServerAuth-only;节点客户端叶=
 	// ClientAuth-only;未点明用途时退为双用(历史默认)。客户端专用证书拿去当
 	// 服务端证书会被链校验拒,服务端专用证书亦不能反向冒充客户端。
@@ -186,7 +204,7 @@ func (c *CA) IssueLeaf(req LeafRequest) ([]byte, *big.Int, error) {
 		eku = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
 	}
 	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(c.nextSerial),
+		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: req.CommonName, Organization: []string{"imtree"}},
 		NotBefore:    notBefore,
 		NotAfter:     notAfter,

@@ -11,6 +11,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"log"
 	"runtime/debug"
@@ -150,7 +151,7 @@ type Session struct {
 	// 发送队列:pending + wake 自信号;writer goroutine 独占 conn.Write。
 	// pendingBytes/queueFull 支撑发送队列上限(见 maxPendingFrames/maxPendingBytes)。
 	wmu          sync.Mutex
-	pending      []*frame.Frame
+	pending      []queuedFrame
 	pendingBytes int
 	queueFull    bool
 	wake         chan struct{}
@@ -158,11 +159,26 @@ type Session struct {
 	// lastInbound 最近一次入站帧时刻(纳秒;心跳失联判定,见 heartbeat.go)。
 	lastInbound atomic.Int64
 
+	// closing 关闭流程标志(closeAfter/closeAfterFlush/Close 置位):ServeConn
+	// 读循环据此停止消费后续流水帧,关闭后不再分发新帧。
+	closing   atomic.Bool
 	closeOnce sync.Once
 	closed    chan struct{}
+	// closeCtx 在 Close 时取消:writeLoop 的带宽等待与 httpproxy 的读限速
+	// 据此立即放弃,不阻塞关闭流程。
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
 	// writerDone writer goroutine 退出信号(closeAfterFlush 等待「ERR 已写出」
 	// 用;审计 M-4 违例 ③:读循环返回即 Close 会 drain 掉队列里的 ERR)。
 	writerDone chan struct{}
+}
+
+// queuedFrame 发送队列项:f=待写帧;bwStream/bwUser 非空时,writer 在写帧前
+// 向 bwlimit 申请该帧字节配额(D-4:限速计在消费端,下行不阻塞提供方读循环)。
+type queuedFrame struct {
+	f        *frame.Frame
+	bwStream string
+	bwUser   string
 }
 
 func newSession(srv *Server, conn Conn) *Session {
@@ -170,8 +186,10 @@ func newSession(srv *Server, conn Conn) *Session {
 	if nc, ok := conn.(NodeCertConn); ok {
 		nodeCN = strings.TrimSpace(nc.VerifiedNodeCN())
 	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &Session{srv: srv, conn: conn, wake: make(chan struct{}, 1),
 		closed: make(chan struct{}), writerDone: make(chan struct{}),
+		closeCtx: closeCtx, closeCancel: closeCancel,
 		remoteIP: peerIP(conn), nodeCN: nodeCN}
 }
 
@@ -210,6 +228,11 @@ func (s *Session) IsClosed() bool {
 		return false
 	}
 }
+
+// IsClosing 非阻塞判定会话是否已进入关闭流程(closing 由 closeAfter/
+// closeAfterFlush/Close 置位)。ServeConn 读循环据此在关闭流程开始后立即
+// 停止消费后续流水帧,而不是等 writerDone/Close 才退出。
+func (s *Session) IsClosing() bool { return s.closing.Load() }
 
 // UnknownFrameCount 被忽略的未知帧型计数(观测/测试断言)。
 func (s *Session) UnknownFrameCount() int { s.mu.RLock(); defer s.mu.RUnlock(); return s.unknownFrames }
@@ -273,9 +296,24 @@ func (s *Session) Enqueue(f *frame.Frame) {
 	}
 }
 
+// EnqueueStreamData 入队一帧流数据并携带 Q15 计费键(streamID/userID):
+// 带宽配额由 writer 在真正写帧前消费(D-4 消费端限速),因此提供方会话的
+// 读循环/广播路径永不因慢客户端限速而阻塞。
+func (s *Session) EnqueueStreamData(f *frame.Frame, streamID, userID string) {
+	q := queuedFrame{f: f, bwStream: streamID, bwUser: userID}
+	if s.tryEnqueueItem(q) == errQueueFull {
+		s.queueOverflow()
+	}
+}
+
 // tryEnqueue 单次入队尝试:errQueueFull=本次入队将越限(调用方走超限收尾);
 // errSessionClosed=已关闭或超限后,静默丢弃。
 func (s *Session) tryEnqueue(f *frame.Frame) error {
+	return s.tryEnqueueItem(queuedFrame{f: f})
+}
+
+// tryEnqueueItem 带带宽归属的入队实现(Enqueue/EnqueueStreamData 共用)。
+func (s *Session) tryEnqueueItem(q queuedFrame) error {
 	select {
 	case <-s.closed:
 		return errSessionClosed
@@ -286,12 +324,13 @@ func (s *Session) tryEnqueue(f *frame.Frame) error {
 	if s.queueFull {
 		return errSessionClosed
 	}
-	if len(s.pending) >= maxPendingFrames || s.pendingBytes+frameWireSize(f) > maxPendingBytes {
+	size := frameWireSize(q.f)
+	if len(s.pending) >= maxPendingFrames || s.pendingBytes+size > maxPendingBytes {
 		s.queueFull = true // 后续 Enqueue 一律静默丢弃,防重复触发收尾
 		return errQueueFull
 	}
-	s.pending = append(s.pending, f)
-	s.pendingBytes += frameWireSize(f)
+	s.pending = append(s.pending, q)
+	s.pendingBytes += size
 	s.wakeUp()
 	return nil
 }
@@ -300,11 +339,12 @@ func (s *Session) tryEnqueue(f *frame.Frame) error {
 func (s *Session) enqueueForce(f *frame.Frame) bool {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	if len(s.pending) >= maxPendingFrames || s.pendingBytes+frameWireSize(f) > maxPendingBytes {
+	size := frameWireSize(f)
+	if len(s.pending) >= maxPendingFrames || s.pendingBytes+size > maxPendingBytes {
 		return false
 	}
-	s.pending = append(s.pending, f)
-	s.pendingBytes += frameWireSize(f)
+	s.pending = append(s.pending, queuedFrame{f: f})
+	s.pendingBytes += size
 	return true
 }
 
@@ -349,13 +389,14 @@ func (s *Session) writeLoop() {
 		}
 		for {
 			s.wmu.Lock()
-			var f *frame.Frame
+			var item queuedFrame
 			if len(s.pending) > 0 {
-				f, s.pending = s.pending[0], s.pending[1:]
-				if s.pendingBytes -= frameWireSize(f); s.pendingBytes < 0 {
+				item, s.pending = s.pending[0], s.pending[1:]
+				if s.pendingBytes -= frameWireSize(item.f); s.pendingBytes < 0 {
 					s.pendingBytes = 0
 				}
 			}
+			f := item.f
 			full := s.queueFull
 			s.wmu.Unlock()
 			if f == nil {
@@ -374,6 +415,15 @@ func (s *Session) writeLoop() {
 				s.drain()
 				return
 			default:
+			}
+			// D-4 消费端限速:流数据帧在写出前才向 bwlimit 申请配额。放在
+			// writer goroutine 上,慢客户端只阻塞本会话写循环,不阻塞广播方/
+			// 提供方读循环。closeCtx 取消 = 会话关闭,立即放弃等待。
+			if item.bwStream != "" && s.srv.bw != nil {
+				if err := s.srv.bw.Wait(s.closeCtx, item.bwStream, item.bwUser, int64(len(f.Payload))); err != nil {
+					s.Close()
+					return
+				}
 			}
 			// 每次写帧前设写 deadline(now+30s,PARAMS 拍板):半开连接不再
 			// 永久阻塞 writer;写超时/失败即 Close。连接不支持截止期则跳过。
@@ -399,7 +449,9 @@ func (s *Session) drain() {
 // Close 幂等关闭:摘注册表 → 关 conn → 唤醒读循环。ERR_SESSION_SUPERSEDED
 // 等"先回帧后断连"路径靠 Enqueue+Close 组合(队列帧先写出,见 closeAfter)。
 func (s *Session) Close() {
+	s.closing.Store(true)
 	s.closeOnce.Do(func() {
+		s.closeCancel()
 		close(s.closed)
 		// 流经平面清理必须在摘注册表之前:解绑该会话参与的全部流、注销其登记的
 		// 服务、向对端回报 CLOSE(见 stream.go cleanupSession;不持 registry 锁)。
@@ -413,6 +465,7 @@ func (s *Session) Close() {
 // closeAfter 先把帧(如顶号 ERR)入队,再排入关闭哨兵:writer 依序写完
 // 帧→哨兵→Close,保证"先回帧后断连"(§3.4/§7)在任何调度下成立。
 func (s *Session) closeAfter(f *frame.Frame) {
+	s.closing.Store(true)
 	s.Enqueue(f)
 	s.Enqueue(closeMarker)
 }
@@ -420,12 +473,25 @@ func (s *Session) closeAfter(f *frame.Frame) {
 // flushCloseTimeout 「先回 ERR 后断连」的最大等待(防慢连接拖住读循环)。
 const flushCloseTimeout = 2 * time.Second
 
+// waitWriterDone 等待 writer goroutine 真正退出(≤flushCloseTimeout);超时
+// 仅记日志并强制 Close(慢连接/写阻塞时读循环不被无限拖住)。writerDone 由
+// writeLoop 退出时关闭,closeAfterFlush/关闭后的 ServeConn 都靠它同步。
+func (s *Session) waitWriterDone() {
+	select {
+	case <-s.writerDone:
+	case <-time.After(flushCloseTimeout):
+		log.Printf("api: 等待 writer 退出超时(%s),强制关闭会话", flushCloseTimeout)
+		s.Close()
+	}
+}
+
 // closeAfterFlush 尽力写出 f 后断连,并**等待 writer 真正写完**(≤flushCloseTimeout)。
 // 与 closeAfter 的区别=调用方在此同步等 writerDone:因此不会出现「ServeConn
 // 返回 → defer Close 先关连接 → 队列里的 ERR 被 drain 丢弃」的竞态——这正是
 // 审计 M-4 违例 ③(声明 20MiB 超限帧只收到静默 EOF、ERR_FRAME_TOO_LARGE 从未
 // 送达)的根因。写不进(对端不读/写超时/队列满)时仅记日志并强制 Close。
 func (s *Session) closeAfterFlush(f *frame.Frame) {
+	s.closing.Store(true)
 	if f != nil {
 		// 用 tryEnqueue 拿到入队结果:写不进(队列满/已关闭)时记日志,继续走关闭。
 		if err := s.tryEnqueue(f); err != nil {
@@ -433,12 +499,7 @@ func (s *Session) closeAfterFlush(f *frame.Frame) {
 		}
 	}
 	s.Enqueue(closeMarker)
-	select {
-	case <-s.writerDone:
-	case <-time.After(flushCloseTimeout):
-		log.Printf("api: 先回 ERR 后断连等待写超时(%s),强制关闭会话", flushCloseTimeout)
-		s.Close()
-	}
+	s.waitWriterDone()
 }
 
 func (s *Session) wakeUp() {

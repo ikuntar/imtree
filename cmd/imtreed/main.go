@@ -178,8 +178,12 @@ func run() error {
 	logger.Info("PKI 就绪", "rootFingerprint", ca.RootFingerprint())
 
 	// ---- 3.5 鉴权/会话/云盘服务装配(adapters 接线,全链路进网) ----
-	ring := pki.NewKeyRing(24 * time.Hour) // 双密钥重叠窗(PARAMS「凭证与 PKI」)
-	if err := ring.Rotate("k1"); err != nil {
+	overlap := cfg.PKI.TokenKeyOverlap.Duration
+	if overlap <= 0 {
+		overlap = 24 * time.Hour // 双密钥重叠窗(PARAMS「凭证与 PKI」)
+	}
+	ring, err := pki.LoadOrInitKeyRing(filepath.Join(cfg.DataDir, "pki", "token_keys.json"), overlap)
+	if err != nil {
 		return err
 	}
 	authSvc := auth.NewService(db, cfg, ring.Sign, ring.Verify)
@@ -227,7 +231,7 @@ func run() error {
 			}
 		}
 	}()
-	auditor, err := audit.New(audit.NewSQLStore(db.RawDB()))
+	auditor, err := audit.New(audit.NewSQLStoreWithReader(db.RawDB(), db.ReadDB()))
 	if err != nil {
 		return err
 	}
@@ -255,6 +259,23 @@ func run() error {
 	ps, pu, _ := bwlimit.DefaultQ15()
 	const bwBurst = 64 << 10 // 统一突发上限 64KiB(PARAMS Q15 拍板值)
 	apiSrv.SetBWLimit(bwlimit.New(ps, pu, cfg.BWLimit.NodeBulkBps, bwBurst))
+	// 定期清理过期凭证行(D-3:issued_tokens 保留 30 天防 TV-07 重放误放行,l1_codes 保留 7 天)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		t := time.NewTicker(time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if _, _, perr := db.PruneExpired(ctx, time.Now().Unix()); perr != nil && !errors.Is(perr, context.Canceled) {
+					logger.Warn("过期凭证清理失败", "err", perr)
+				}
+			}
+		}
+	}()
 	// 定时冷备:VACUUM INTO 快照,滚动保留 cfg.Backup.KeepCopies 份(默认 7),
 	// 周期 cfg.Backup.EveryHours(默认 24h)。两者 E-5C 前硬编码在 main,现读 config
 	// (0=用默认,负值 Validate 已拒)。
@@ -408,11 +429,15 @@ func run() error {
 	// grants 资源属主查询=服务注册表 Entry.Owner;授权持久面=store.DB。
 	mux.Handle("/v1/", adminapi.NewHandler(authSvc, db,
 		adminapi.WithServiceOwnerLookup(func(resource string) (string, bool) {
-			ent, ok := svcReg.Lookup(strings.TrimPrefix(resource, "svc:"))
-			if !ok {
+			sid := strings.TrimPrefix(resource, "svc:")
+			if ent, ok := svcReg.Lookup(sid); ok {
+				return ent.Owner, true
+			}
+			owner, found, err := db.ServiceOwner(context.Background(), sid)
+			if err != nil || !found || owner == "" {
 				return "", false
 			}
-			return ent.Owner, true
+			return "user:" + owner, true
 		}),
 		adminapi.WithGrants(db),
 		adminapi.WithServiceRegistry(svcReg), // G-5:/v1/services 的在线态/LAN 提示/属主真相源(活表)

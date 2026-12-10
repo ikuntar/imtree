@@ -92,19 +92,26 @@ func TestKeyRingRotationAndSignVerify(t *testing.T) {
 		t.Fatal("篡改 sig 应验签失败")
 	}
 
-	// ⑦ 时钟越过 overlap 后 Rotate(k3):过期钥清扫,Verify(k1)/Verify(k2) 拒。
-	clk.advance(2 * overlap) // 越过 k1/k2 的 NotAfter(=各诞生时刻 + overlap)
-	if err := kr.Rotate("k3"); err != nil {
-		t.Fatalf("Rotate(k3): %v", err)
-	}
-	if got := kr.ActiveKeyCount(); got != 1 {
-		t.Fatalf("过期清扫后 count=%d,期望 1(仅 k3)", got)
-	}
+	// ⑦ 空闲超过 overlap:k1(已进入退役计时)被拒,k2(零期限签发钥)不因
+	// 空闲失效;Rotate(k3) 令 k2 从**本次轮换时刻**起算 overlap。
+	clk.advance(2 * overlap)
 	if err := kr.Verify(kid1, msg, sig1); err == nil {
 		t.Fatal("过期 k1 应被拒(已退役)")
 	}
-	if err := kr.Verify(kid2, msg, sig2); err == nil {
-		t.Fatal("过期 k2 应被拒(已退役)")
+	if got := kr.ActiveKeyCount(); got != 1 {
+		t.Fatalf("k1 过期后 count=%d,期望 1(仅 k2)", got)
+	}
+	if err := kr.Verify(kid2, msg, sig2); err != nil {
+		t.Fatalf("空闲超 overlap 不应使当前签发钥失效: %v", err)
+	}
+	if err := kr.Rotate("k3"); err != nil {
+		t.Fatalf("Rotate(k3): %v", err)
+	}
+	if got := kr.ActiveKeyCount(); got != 2 {
+		t.Fatalf("轮换后重叠期 count=%d,期望 2(k2/k3)", got)
+	}
+	if err := kr.Verify(kid2, msg, sig2); err != nil {
+		t.Fatalf("轮换后 overlap 内 k2 应仍可验: %v", err)
 	}
 	kid3, sig3, err := kr.Sign(msg)
 	if err != nil {
@@ -115,6 +122,21 @@ func TestKeyRingRotationAndSignVerify(t *testing.T) {
 	}
 	if err := kr.Verify(kid3, msg, sig3); err != nil {
 		t.Fatalf("k3 验签应通过: %v", err)
+	}
+
+	// ⑦b 越过轮换后 overlap:k2 立即拒(无需等下一次 Rotate 清扫)。
+	clk.advance(overlap + time.Nanosecond)
+	if err := kr.Verify(kid2, msg, sig2); err == nil {
+		t.Fatal("越过轮换后 overlap 的 k2 应被拒")
+	}
+	if got := kr.ActiveKeyCount(); got != 1 {
+		t.Fatalf("k2 过期后 count=%d,期望 1(仅 k3)", got)
+	}
+	if err := kr.Rotate("k4"); err != nil {
+		t.Fatalf("Rotate(k4): %v", err)
+	}
+	if err := kr.Verify(kid3, msg, sig3); err != nil {
+		t.Fatalf("轮换后 overlap 内 k3 应仍可验: %v", err)
 	}
 
 	// ⑧ 并发 Sign/Rotate/Verify(配合 -race 验证 RWMutex 无数据竞争)。

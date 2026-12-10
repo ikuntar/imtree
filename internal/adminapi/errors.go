@@ -87,9 +87,18 @@ type errEnvelope struct {
 	Error *APIError `json:"error"`
 }
 
-// writeErr 落 HTTP 错误响应。
+// writeErr 落 HTTP 错误响应。M-3:500 的原始 message 可能含 SQL/内部细节,
+// 只进日志;对外统一回「服务端内部错误」,码与 retryable 不变(客户端只认码)。
 func writeErr(w http.ResponseWriter, e *APIError) {
-	writeJSON(w, statusOf(e.Code), errEnvelope{Error: e})
+	status := statusOf(e.Code)
+	if status == http.StatusInternalServerError {
+		log.Printf("adminapi: 500 %s: %s", e.Code, e.Message)
+		writeJSON(w, status, errEnvelope{Error: &APIError{
+			Code: e.Code, Message: "服务端内部错误", Retry: e.Retry,
+		}})
+		return
+	}
+	writeJSON(w, status, errEnvelope{Error: e})
 }
 
 // writeJSON 统一 JSON 应答。

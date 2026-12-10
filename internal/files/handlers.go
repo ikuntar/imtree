@@ -283,6 +283,10 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 // ServeHTTP 手解路径(不依赖 Go 1.22 模式语法;§5.1 端点全部落在 /files 下)。
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// M-5:所有 /files 响应统一禁内容嗅探。下载端点允许客户端上传任意 MIME,
+	// 缺此头时浏览器可能把 text/plain 附件当 HTML 执行(XSS 面);必须早于任何
+	// 写出(含错误响应),否则部分分支已提交头。
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/files"), "/")
 	segs := strings.Split(rest, "/")
 	switch {

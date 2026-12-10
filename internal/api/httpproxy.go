@@ -144,9 +144,21 @@ func NewHTTPProxy(srv *Server) *HTTPProxy {
 			// 网关凭证不进上游服务:Authorization 是网关侧的 L2 access token,
 			// 服务侧不该看到,更不能被它拿去冒用。
 			pr.Out.Header.Del("Authorization")
+			// Cookie 也不下发:网关是跨用户共享的出口,浏览器的站点 Cookie
+			// 必须按 Host 隔离,不能让上游服务(或越权服务)读到其他站点的凭证。
+			pr.Out.Header.Del("Cookie")
 			// 统一 UA:别把浏览器 UA 当网关身份传给下游服务(也不泄露客户端指纹)。
 			pr.Out.Header.Set("User-Agent", "imtree-gateway/1")
 			pr.SetXForwarded()
+		},
+		// 响应侧安全隔离:上游服务不能替浏览器种 Cookie(网关 Host 是共享的),
+		// 且统一加防嗅探/防嵌套/防 Referer 泄露头。
+		ModifyResponse: func(resp *http.Response) error {
+			resp.Header.Del("Set-Cookie")
+			resp.Header.Set("X-Content-Type-Options", "nosniff")
+			resp.Header.Set("Referrer-Policy", "no-referrer")
+			resp.Header.Set("X-Frame-Options", "DENY")
+			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			status := http.StatusBadGateway
@@ -229,8 +241,9 @@ func (p *HTTPProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeProxyStatus(w, http.StatusNotFound)
 		return
 	}
-	// UDP 服务流是伪连接桥,不是 HTTP 传输:明确 502(而不是让浏览器等超时)。
-	if ent.Proto == "udp" {
+	// 只有 http/ws 服务流能承载七层 HTTP 转发;UDP 伪连接桥/其他协议类型
+	// 明确 502(而不是让浏览器等超时)。
+	if ent.Proto != "http" && ent.Proto != "ws" {
 		writeProxyStatus(w, http.StatusBadGateway)
 		return
 	}
@@ -334,8 +347,10 @@ func (srv *Server) DialStream(ctx context.Context, serviceID, principal string) 
 	}
 
 	sid := fmt.Sprintf("gw-%d", gwStreamSeq.Add(1))
+	readCtx, readCancel := context.WithCancel(context.Background())
 	c := &streamConn{
 		srv: srv, sid: sid, prid: prid, provider: ent.Provider,
+		principal: principal, readCtx: readCtx, readCancel: readCancel,
 		notify: make(chan struct{}), done: make(chan struct{}),
 	}
 	ack := make(chan *frame.Frame, 1)
@@ -389,10 +404,15 @@ func errCodeOf(f *frame.Frame) string {
 // reader 置错并异步关流,绝不阻塞提供方会话读循环——该循环为同一节点的全部
 // 流共用,阻塞一条慢流会拖死其余流。真正的流级信用窗口留待协议 v1.1。
 type streamConn struct {
-	srv      *Server
-	sid      string // stream_id(CLOSE 定位用)
-	prid     uint32 // 提供方腿流标签(STREAM_OPEN/CLOSE 帧头 RID)
-	provider services.Provider
+	srv       *Server
+	sid       string // stream_id(CLOSE 定位用)
+	prid      uint32 // 提供方腿流标签(STREAM_OPEN/CLOSE 帧头 RID)
+	provider  services.Provider
+	principal string // 带宽计费主体(user:<id>；HTTP 面由 Bearer 校验给出)
+	// readCtx 随 Close 取消:Read 里向 bwlimit 申请配额时据此立即退出,
+	// 不让已关闭的 HTTP 流继续占用令牌/goroutine(D-4 消费端限速)。
+	readCtx    context.Context
+	readCancel context.CancelFunc
 
 	mu     sync.Mutex
 	buf    []byte
@@ -419,6 +439,13 @@ func (c *streamConn) Read(p []byte) (int, error) {
 			}
 			c.broadcastLocked() // 唤醒可能因缓冲上限阻塞的 deliver
 			c.mu.Unlock()
+			// D-4 消费端限速:下行字节在这里(HTTP 客户端读取侧)付费,不在
+			// 提供方会话读循环(deliver)上阻塞。Close 取消 readCtx 立即返回。
+			if n > 0 && c.srv != nil && c.srv.bw != nil {
+				if err := c.srv.bw.Wait(c.readCtx, c.sid, c.principal, int64(n)); err != nil {
+					return 0, err
+				}
+			}
 			return n, nil
 		}
 		if c.eof {
@@ -479,6 +506,9 @@ func (c *streamConn) Close() error {
 		c.eof = true
 		c.broadcastLocked()
 		c.mu.Unlock()
+		if c.readCancel != nil {
+			c.readCancel()
+		}
 		close(c.done)
 
 		if c.srv == nil || c.srv.streams == nil {

@@ -135,25 +135,41 @@ type upstream struct {
 	s      *sess
 	p      *pending
 
-	sinkMu sync.Mutex
-	sinks  map[uint32]*streamSink
-	closed bool // 关闭后不再收新 sink(防关闭后的连接被登记成泄漏)
+	sinkMu    sync.Mutex
+	sinks     map[uint32]*streamSink
+	byStream  map[string]uint32
+	ridStream map[uint32]string
+	closed    bool // 关闭后不再收新 sink(防关闭后的连接被登记成泄漏)
 }
 
 // newUpstream 建一条会话句柄;ctx 为 Run 的会话 ctx,断开/换代时取消。
 func newUpstream(ctx context.Context, s *sess, p *pending) *upstream {
 	uctx, cancel := context.WithCancel(ctx)
-	return &upstream{ctx: uctx, cancel: cancel, s: s, p: p, sinks: map[uint32]*streamSink{}}
+	return &upstream{
+		ctx: uctx, cancel: cancel, s: s, p: p,
+		sinks:     map[uint32]*streamSink{},
+		byStream:  map[string]uint32{},
+		ridStream: map[uint32]string{},
+	}
 }
 
 // addSink 登记某流标签的下行落点;上游已关闭返回 false(调用方放弃该连接)。
 func (u *upstream) addSink(r uint32, cn net.Conn) bool {
+	return u.addStreamSink(r, "", cn)
+}
+
+// addStreamSink 登记某流标签及 stream_id 的下行落点,使服务端/对端下发 TypeClose 时可按 stream_id 精确拆流。
+func (u *upstream) addStreamSink(r uint32, streamID string, cn net.Conn) bool {
 	u.sinkMu.Lock()
 	defer u.sinkMu.Unlock()
 	if u.closed {
 		return false
 	}
 	u.sinks[r] = newStreamSink(cn)
+	if streamID != "" {
+		u.byStream[streamID] = r
+		u.ridStream[r] = streamID
+	}
 	return true
 }
 
@@ -162,9 +178,30 @@ func (u *upstream) delSink(r uint32) {
 	u.sinkMu.Lock()
 	sink := u.sinks[r]
 	delete(u.sinks, r)
+	if sid, ok := u.ridStream[r]; ok {
+		delete(u.ridStream, r)
+		if u.byStream[sid] == r {
+			delete(u.byStream, sid)
+		}
+	}
 	u.sinkMu.Unlock()
 	if sink != nil {
 		sink.Close()
+	}
+}
+
+// delStreamByID 按 stream_id 关闭对应下行落点(收到 TypeClose 时调用)。
+func (u *upstream) delStreamByID(streamID string, fallbackRID uint32) {
+	u.sinkMu.Lock()
+	r := fallbackRID
+	if streamID != "" {
+		if mapped, ok := u.byStream[streamID]; ok {
+			r = mapped
+		}
+	}
+	u.sinkMu.Unlock()
+	if r != 0 {
+		u.delSink(r)
 	}
 }
 
@@ -185,6 +222,8 @@ func (u *upstream) closeSinks() {
 		ss = append(ss, sink)
 		delete(u.sinks, r)
 	}
+	u.byStream = map[string]uint32{}
+	u.ridStream = map[uint32]string{}
 	u.sinkMu.Unlock()
 	for _, sink := range ss {
 		sink.Close()
@@ -227,6 +266,13 @@ func (u *upstream) readLoop(done chan struct{}) {
 			}
 			if err := u.s.send(frame.MustJSONFrame(frame.TypePong, f.RID, frame.PongPayload{Nonce: p.Nonce})); err != nil {
 				return
+			}
+		case frame.TypeClose:
+			var cp frame.ClosePayload
+			if err := f.DecodeJSON(&cp); err == nil && cp.StreamID != nil {
+				u.delStreamByID(*cp.StreamID, f.RID)
+			} else if f.RID != 0 {
+				u.delSink(f.RID)
 			}
 		case frame.TypePong:
 			// 对端对本地心跳的应答:读循环本身已是活动证据,无需额外处理。

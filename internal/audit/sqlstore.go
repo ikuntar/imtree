@@ -9,11 +9,21 @@ import (
 // sqlStore 是 Store 的 *sql.DB 适配(生产路径;表 = db/schema.sql audit_log)。
 // 列序:id,seq,ts,actor,action,target,detail,is_security_event,
 // prev_hash,entry_hash,deleted。prev_hash 空串 <-> SQL NULL 互转(首条)。
-type sqlStore struct{ db *sql.DB }
+type sqlStore struct {
+	db     *sql.DB
+	readDB *sql.DB
+}
 
-// NewSQLStore 以 *sql.DB 构造 Store(依赖注入:main 传 store.DB 的底层句柄或
-// 独立句柄;审计写入建议经 store 单写队列串行化,待主会话接线时裁决)。
-func NewSQLStore(db *sql.DB) Store { return &sqlStore{db: db} }
+// NewSQLStore 以 *sql.DB 构造 Store(单库读写共用;生产建议用 NewSQLStoreWithReader 分离只读池)。
+func NewSQLStore(db *sql.DB) Store { return NewSQLStoreWithReader(db, db) }
+
+// NewSQLStoreWithReader 以分离的写连接与只读连接池构造 Store(D-2:导出/全链校验走只读池)。
+func NewSQLStoreWithReader(writeDB, readDB *sql.DB) Store {
+	if readDB == nil {
+		readDB = writeDB
+	}
+	return &sqlStore{db: writeDB, readDB: readDB}
+}
 
 // 编译期断言:SQL 后端同时满足写入链(Store)与查询面(Querier)。
 var _ Querier = (*sqlStore)(nil)
@@ -62,7 +72,7 @@ const chainQuery = `SELECT seq,ts,actor,action,target,detail,is_security_event,p
  FROM audit_log ORDER BY seq ASC`
 
 func (s *sqlStore) Chain(ctx context.Context) ([]ChainRow, error) {
-	rows, err := s.db.QueryContext(ctx, chainQuery)
+	rows, err := s.readDB.QueryContext(ctx, chainQuery)
 	if err != nil {
 		return nil, fmt.Errorf("audit/sql: 读链: %w", err)
 	}
@@ -81,6 +91,34 @@ func (s *sqlStore) Chain(ctx context.Context) ([]ChainRow, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// VerifyStream 在只读连接池上流式扫描并校验全链(D-2:O(1) 内存,不阻塞写事务)。
+func (s *sqlStore) VerifyStream(ctx context.Context) (VerifyResult, error) {
+	rows, err := s.readDB.QueryContext(ctx, chainQuery)
+	if err != nil {
+		return VerifyResult{}, fmt.Errorf("audit/sql: 流式读链: %w", err)
+	}
+	defer rows.Close()
+	v := NewChainVerifier()
+	for rows.Next() {
+		var r ChainRow
+		var target, detail, prev sql.NullString
+		var sec, del int
+		if err := rows.Scan(&r.Seq, &r.Ts, &r.Actor, &r.Action, &target, &detail,
+			&sec, &prev, &r.EntryHash, &del); err != nil {
+			return VerifyResult{}, fmt.Errorf("audit/sql: 流式扫描: %w", err)
+		}
+		r.Target, r.Detail, r.PrevHash = target.String, detail.String, prev.String
+		r.IsSecurity, r.Deleted = sec != 0, del != 0
+		if !v.Feed(r) {
+			return v.Result(), nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return VerifyResult{}, fmt.Errorf("audit/sql: 流式迭代: %w", err)
+	}
+	return v.Result(), nil
 }
 
 // queryEntriesQuery 查询面 SQL(deleted=0 过滤:软删行是轮转后的墓碑,只参与链
@@ -107,7 +145,7 @@ func (s *sqlStore) QueryEntries(ctx context.Context, f QueryFilter) ([]Entry, er
 	q += ` ORDER BY seq DESC LIMIT ?`
 	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.readDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("audit/sql: 查询: %w", err)
 	}

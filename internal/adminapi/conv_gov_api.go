@@ -9,11 +9,9 @@
 package adminapi
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"net/http"
-	"strings"
 
 	"imtree/internal/audit"
 )
@@ -70,8 +68,40 @@ func (h *Handler) dissolveConv(w http.ResponseWriter, r *http.Request, uid, conv
 		writeErr(w, e)
 		return
 	}
-	// p2p 先挡:非群单位没有"解散"可言(且成员只有两人,退群即可)。
-	if typ, terr := h.convType(r.Context(), convID); terr == nil && typ != "" && typ != "grp" {
+	// M-1:先做**不泄露存在性**的授权闸。非成员对 grp/p2p/不存在一律 404
+	// (不能先查 type 再判成员——那会让非成员按 400/404 的差异探出 p2p 与否)。
+	// 已解散会话只对解散人本人保持幂等 200,其他人同样 404。
+	var (
+		typ         string
+		dissolvedAt sql.NullInt64
+		dissolvedBy string
+		role        string
+	)
+	err := h.users.QueryRow(r.Context(),
+		`SELECT c.type, c.dissolved_at, COALESCE(c.dissolved_by,''), COALESCE(m.role,'')
+		   FROM conversations c
+		   LEFT JOIN conversation_members m ON m.conv_id=c.id AND m.user_id=?
+		  WHERE c.id=?`, uid, convID).
+		Scan(&typ, &dissolvedAt, &dissolvedBy, &role)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		writeErr(w, newErr(ErrNotFound, "会话 %q 不存在或你不是成员", convID))
+		return
+	case err != nil:
+		writeErr(w, newErr(ErrInternal, "查会话: %v", err))
+		return
+	}
+	if !dissolvedAt.Valid && role == "" {
+		writeErr(w, newErr(ErrNotFound, "会话 %q 不存在或你不是成员", convID))
+		return
+	}
+	if dissolvedAt.Valid && dissolvedBy != uid {
+		writeErr(w, newErr(ErrNotFound, "会话 %q 不存在或你不是成员", convID))
+		return
+	}
+	// p2p 不是可解散的组织单位(成员只有两人,退群即可);此处调用者已是成员,
+	// 可以安全告知是 p2p。
+	if !dissolvedAt.Valid && typ != "grp" {
 		writeErr(w, newErr(CodeBadRequest, "p2p 会话不支持解散(退群即可)"))
 		return
 	}
@@ -99,17 +129,4 @@ func (h *Handler) dissolveConv(w http.ResponseWriter, r *http.Request, uid, conv
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"conv_id": convID, "dissolved": true,
 		"already": already, "revoked_grants": revoked})
-}
-
-// convType 取会话类型(用于 p2p 判定;不存在/出错时返回空串,由后续逻辑兜底)。
-func (h *Handler) convType(ctx context.Context, convID string) (string, error) {
-	var typ string
-	e := h.users.QueryRow(ctx, `SELECT type FROM conversations WHERE id=?`, convID).Scan(&typ)
-	if e != nil {
-		if errors.Is(e, sql.ErrNoRows) {
-			return "", nil
-		}
-		return "", e
-	}
-	return strings.TrimSpace(typ), nil
 }

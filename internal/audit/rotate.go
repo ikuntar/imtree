@@ -17,10 +17,22 @@ func (l *Logger) Verify() (ok bool, brokenAtSeq int64) {
 	return res.OK, res.BrokenAtSeq
 }
 
+// StreamVerifier 可选流式全链校验接口(D-2:O(1) 内存扫只读池)。
+type StreamVerifier interface {
+	VerifyStream(ctx context.Context) (VerifyResult, error)
+}
+
 // VerifyDetail 同 Verify 但返回完整结论(原因/已校验行数)与读取错误。
 func (l *Logger) VerifyDetail() (VerifyResult, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if sv, ok := l.st.(StreamVerifier); ok {
+		res, err := sv.VerifyStream(context.Background())
+		if err != nil {
+			return VerifyResult{}, fmt.Errorf("audit: 流式校验: %w", err)
+		}
+		return res, nil
+	}
 	rows, err := l.st.Chain(context.Background())
 	if err != nil {
 		return VerifyResult{}, fmt.Errorf("audit: 读链: %w", err)

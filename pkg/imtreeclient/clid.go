@@ -69,10 +69,15 @@ type Client struct {
 	// (映射连接的直传降级在每连接 goroutine 里);回调 panic 会被引擎 recover 忽略。
 	OnEvent func(Event)
 
-	refresh  string // L1 换取后保留 refresh_token,断线重连再认证用(§3.1)
-	pubB64   string // Ed25519 裸公钥 base64url(kid 首用绑定,跨会话恒定)
-	priv     ed25519.PrivateKey
-	testDial func(ctx context.Context) (net.Conn, error) // 仅供包内测试(假云端裸 TCP)
+	refresh string // L1 换取后保留 refresh_token,断线重连再认证用(§3.1)
+	// accessToken/accessExpiresAt 最近一次 AUTH_OK 的短时 access token 与到期
+	// 时刻(RFC3339)。重连优先复用未临期 token;被服务端拒绝时清空回退 refresh
+	// (见 ops.go auth)。跨重启由 State 恢复(session.go ensureKeys)。
+	accessToken     string
+	accessExpiresAt string
+	pubB64          string // Ed25519 裸公钥 base64url(kid 首用绑定,跨会话恒定)
+	priv            ed25519.PrivateKey
+	testDial        func(ctx context.Context) (net.Conn, error) // 仅供包内测试(假云端裸 TCP)
 	// testAllowLoopbackDirect 仅供包内测试:允许直传拨号回环地址(生产拒绝,
 	// 见 validateLANAddr)。假 LAN 回显服务起在 127.0.0.1。
 	testAllowLoopbackDirect bool

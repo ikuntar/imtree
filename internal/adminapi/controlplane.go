@@ -234,6 +234,11 @@ func (h *Handler) convChanges(w http.ResponseWriter, r *http.Request, uid, convI
 		}
 		limit = n
 	}
+	// D-3:先夹到硬上限再查——has_more 以实际页长计算,若把客户端给的
+	// 大 limit 原样传下去,store 内部夹取会让 has_more 永远算成 false。
+	if limit > store.ChangesMaxLimit {
+		limit = store.ChangesMaxLimit
+	}
 	rows, rev, err := cs.ListChangesSince(r.Context(), convID, sinceRev, limit)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -254,7 +259,9 @@ func (h *Handler) convChanges(w http.ResponseWriter, r *http.Request, uid, convI
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"conv_id": convID, "rev": rev, "changes": out,
-		"has_more": len(rows) >= limit,
+		// has_more:页满**且**末行 rev 落后于当前 rev 才说明还有下一批;
+		// 页满但末行已到当前 rev(或零行)时必须为 false,否则客户端会空转。
+		"has_more": len(rows) >= limit && len(rows) > 0 && rows[len(rows)-1].Rev < rev,
 	})
 }
 
@@ -386,16 +393,32 @@ func (h *Handler) renameConv(w http.ResponseWriter, r *http.Request, uid, convID
 		writeErr(w, newErr(CodeBadRequest, "群名长度需在 1~64 字符"))
 		return
 	}
-	var role, convType string
+	var (
+		role, convType string
+		frozen         int
+		dissolvedAt    sql.NullInt64
+	)
 	err := h.users.QueryRow(r.Context(),
-		`SELECT m.role, c.type FROM conversation_members m JOIN conversations c ON c.id=m.conv_id
-		  WHERE m.conv_id=? AND m.user_id=?`, convID, uid).Scan(&role, &convType)
+		`SELECT m.role, c.type, c.frozen, c.dissolved_at
+		   FROM conversation_members m JOIN conversations c ON c.id=m.conv_id
+		  WHERE m.conv_id=? AND m.user_id=?`, convID, uid).
+		Scan(&role, &convType, &frozen, &dissolvedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, newErr(ErrNotFound, "会话不存在"))
 		return
 	}
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "查会话成员: %v", err))
+		return
+	}
+	// M-4:解散即只读墓碑;冻结=管理员只读治理态。两者都必须在写库前挡住,
+	// 且不能依赖 h.admin 是否装配(DB 列就是权威事实源,fail-closed)。
+	if dissolvedAt.Valid {
+		writeErr(w, newErr(ErrNotFound, "会话不存在"))
+		return
+	}
+	if frozen == 1 {
+		writeErr(w, newErr(ErrConvFrozen, "会话已被管理员冻结,暂不能改名"))
 		return
 	}
 	if convType != "grp" {
@@ -406,9 +429,19 @@ func (h *Handler) renameConv(w http.ResponseWriter, r *http.Request, uid, convID
 		writeErr(w, newErr(ErrScopeDenied, "仅群主或群管理员可改群名"))
 		return
 	}
-	// 冻结闸:冻结=只读,改名也属写操作(与帧面加人/踢人同口径)。
+	// 冻结闸复查:h.admin 读的是同一事实源;出错必须 fail-closed(500),
+	// 不能把「查不到状态」当成「未冻结」放行。
 	if h.admin != nil {
-		if st, found, e := h.admin.ConvState(r.Context(), convID); e == nil && found && st.Frozen {
+		st, found, e := h.admin.ConvState(r.Context(), convID)
+		if e != nil {
+			writeErr(w, newErr(ErrInternal, "查会话状态: %v", e))
+			return
+		}
+		if !found || st.Dissolved {
+			writeErr(w, newErr(ErrNotFound, "会话不存在"))
+			return
+		}
+		if st.Frozen {
 			writeErr(w, newErr(ErrConvFrozen, "会话已被管理员冻结,暂不能改名"))
 			return
 		}

@@ -239,14 +239,21 @@ func (c *Client) newDeviceID() string {
 //  2. 无状态/私钥解析失败 → 生成新密钥,Store 非空时落盘初始状态(含设备号);
 //  3. Store 为空 → 保持纯内存行为(每次进程生成新密钥)。
 func (c *Client) ensureKeys() error {
+	st := c.loadState()
+	if st != nil {
+		if c.refresh == "" && st.Refresh != "" {
+			c.refresh = st.Refresh // 重启即恢复续期凭证:不再需要新 L1
+		}
+		// 恢复短时 access token(重连优先复用,refresh 轮换次数最少)。内存已有
+		// 值时以内存为准:磁盘只在 Save 成功后才会更新,不会比内存新。
+		if c.accessToken == "" {
+			c.accessToken, c.accessExpiresAt = st.AccessToken, st.AccessExpiresAt
+		}
+	}
 	if c.priv != nil {
 		return nil
 	}
-	st := c.loadState()
 	if st != nil {
-		if st.Refresh != "" {
-			c.refresh = st.Refresh // 重启即恢复续期凭证:不再需要新 L1
-		}
 		if st.PrivKeyB64 != "" {
 			priv, err := decodePrivKey(st.PrivKeyB64)
 			if err == nil {
@@ -278,7 +285,10 @@ func (c *Client) ensureKeys() error {
 		if id == "" {
 			id = c.newDeviceID()
 		}
-		next := State{DeviceID: id, PrivKeyB64: c.privB64(), PubKeyB64: c.pubB64, Refresh: c.refresh}
+		next := State{
+			DeviceID: id, PrivKeyB64: c.privB64(), PubKeyB64: c.pubB64,
+			Refresh: c.refresh, AccessToken: c.accessToken, AccessExpiresAt: c.accessExpiresAt,
+		}
 		if st != nil {
 			next = mergeState(*st, next)
 		}

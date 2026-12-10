@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -120,6 +121,14 @@ func Open(ctx context.Context, cfg *config.Config) (*DB, error) {
 		_ = r.Close()
 		return nil, err
 	}
+	// services 唯一索引收窄(D-1):空 local_addr 表达「地址未知」,不参与
+	// (node_id,proto,local_addr) 去重;否则同节点同协议的多条未知地址服务会
+	// 在空串上互撞,整批 SVC_REG 落库回滚。
+	if err := migrateServicesNodeAddrIndex(w); err != nil {
+		_ = w.Close()
+		_ = r.Close()
+		return nil, err
+	}
 	if err := migrateInviteRedeemedAt(w); err != nil {
 		_ = w.Close()
 		_ = r.Close()
@@ -207,6 +216,10 @@ func (d *DB) ExecRaw(ctx context.Context, query string, args ...any) (sql.Result
 // RawDB 暴露底层单写连接池(审计等旁路面用;调用方仅限轻量写/只读,
 // 业务写一律走 InTx 保单写队列语义)。
 func (d *DB) RawDB() *sql.DB { return d.writer }
+
+// ReadDB 暴露只读连接池(审计导出/全链校验等旁路面用;不承载业务写)。
+// 写路径仍必须走 InTx,以保单写队列语义。
+func (d *DB) ReadDB() *sql.DB { return d.reader }
 
 // initSchema 启动时执行 db/schema.sql + db/schema_fts5.sql(两文件必须配套,
 // schema.sql 头约定 8:messages rowid 是 FTS external-content 的联接键)。
@@ -451,6 +464,37 @@ func migrateInviteRedeemedAt(w *sql.DB) error {
 	}
 	if _, err := w.Exec(`ALTER TABLE invites ADD COLUMN redeemed_at INTEGER`); err != nil {
 		return fmt.Errorf("store: 迁移 invites.redeemed_at: %w", err)
+	}
+	return nil
+}
+
+// migrateServicesNodeAddrIndex 收窄 ux_services_node_addr(D-1)。
+//
+// 背景:services.local_addr 允许空串表达「节点未上报地址」。旧索引
+// (node_id, proto, local_addr) WHERE removed_at IS NULL 会让同节点同协议的
+// 多个「地址未知」服务在空串上互撞 → 整批 SVC_REG 落库回滚(一条残缺条目
+// 拖垮全部)。收窄为 local_addr <> ” 后空串行永不去重,已知地址仍按端口去重。
+//
+// 幂等:读 sqlite_master 判当前 DDL 是否已含谓词;已含则空操作,否则重建。
+// 新库由 schema.sql 直接建新索引,此处为一次读 + 早退。
+func migrateServicesNodeAddrIndex(w *sql.DB) error {
+	var ddl sql.NullString
+	err := w.QueryRow(
+		`SELECT sql FROM sqlite_master WHERE type='index' AND name='ux_services_node_addr'`).Scan(&ddl)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("store: 查服务唯一索引: %w", err)
+	}
+	if err == nil && strings.Contains(ddl.String, "local_addr <> ''") {
+		return nil
+	}
+	for _, s := range []string{
+		`DROP INDEX IF EXISTS ux_services_node_addr`,
+		`CREATE UNIQUE INDEX ux_services_node_addr ON services(node_id, proto, local_addr)
+		   WHERE removed_at IS NULL AND local_addr <> ''`,
+	} {
+		if _, e := w.Exec(s); e != nil {
+			return fmt.Errorf("store: 迁移服务唯一索引(ux_services_node_addr): %w", e)
+		}
 	}
 	return nil
 }

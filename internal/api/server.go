@@ -117,6 +117,13 @@ func (srv *Server) ServeConn(conn Conn) *Session {
 
 	authDeadline := time.Now().Add(authTimeout)
 	for {
+		// 关闭流程已开始(closeAfter/closeAfterFlush/Close):不再读后续帧,
+		// 等 writer 把已入队的 ERR 等帧写完后退出。缺此检查时,流水线上紧跟
+		// 触发帧的请求仍会被读入并分发(审计 M-4)。
+		if sess.IsClosing() {
+			sess.waitWriterDone()
+			return sess
+		}
 		authed := sess.IsAuthenticated()
 		if !authed && time.Now().After(authDeadline) {
 			return sess
@@ -151,6 +158,13 @@ func (srv *Server) ServeConn(conn Conn) *Session {
 		// 单帧分发隔离(三层修复之 c):任一 handler panic 不得杀进程,
 		// 返回 false=该帧触发 panic(panic 分支已调度 ERR_INTERNAL+断开)。
 		if !srv.dispatchSafe(sess, f) {
+			sess.waitWriterDone()
+			return sess
+		}
+		// 本帧 handler 调了 closeAfter/closeAfterFlush(如坏帧/顶号):立即
+		// 停止读循环,不再读同一 TCP 段里已排队的后续帧。
+		if sess.IsClosing() {
+			sess.waitWriterDone()
 			return sess
 		}
 	}

@@ -256,7 +256,8 @@ func (srv *Server) handleRevoke(sess *Session, f *frame.Frame, p *frame.MsgPaylo
 			return
 		}
 	}
-	origSeq, err := srv.store.RevokeTarget(conv, target, time.Now().Unix())
+	// now 与 msg_ts 同一时间轴:撤回时刻按 epoch 毫秒落库(§2.3/§4.3)。
+	origSeq, err := srv.store.RevokeTarget(conv, target, time.Now().UnixMilli())
 	if err != nil {
 		if errors.Is(err, errConvMissing) {
 			sess.Enqueue(errFromCode(ErrConvNotFound, "撤回目标不存在(§7)", f.RID))
@@ -474,6 +475,12 @@ func (srv *Server) handleGrpKick(sess *Session, f *frame.Frame) {
 	}
 	conv, uid := *p.ConvID, sess.UserID()
 	if !srv.grpPrecheck(sess, f, conv, uid, true) {
+		return
+	}
+	// 群主自踢会让群变「无主」(与 handleGrpLeave 的 W6 同一约束):明确回
+	// ERR_SCOPE_DENIED 并指出出路(解散群),而不是静默把自己从成员表删掉。
+	if strings.TrimPrefix(*p.UserID, "user:") == strings.TrimPrefix(uid, "user:") {
+		sess.Enqueue(errFromCode(ErrScopeDenied, "群主不能踢出自己:请解散该群", f.RID))
 		return
 	}
 	if err := srv.store.RemoveMember(conv, *p.UserID); err != nil {

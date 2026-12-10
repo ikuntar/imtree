@@ -21,6 +21,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
+)
+
+const (
+	reloadBackoffBase = time.Second
+	reloadBackoffMax  = 30 * time.Second
 )
 
 // Reloader 持有当前可用的外部证书,并在证书文件变化时原子替换。
@@ -28,6 +34,7 @@ import (
 type Reloader struct {
 	certFile string
 	keyFile  string
+	nowFn    func() time.Time
 
 	// cur 指向不可变的 certificateState;握手热路径只做一次原子读,
 	// 永不读到「半份证书」(证书与指纹同属一个快照,整体替换)。
@@ -38,10 +45,12 @@ type Reloader struct {
 
 // certificateState 一份「证书 + 产生它的文件指纹」快照,整体原子替换。
 type certificateState struct {
-	cert    *tls.Certificate // 当前服务的证书(加载后不再修改,可安全并发共享)
-	fileFP  string           // 证书/私钥文件指纹(mtime+size),判断是否需要重载
-	certFP  string           // 叶证书 DER 的 SHA-256 hex(日志/healthz 用)
-	lastErr error            // 最近一次重载失败原因(nil=上次重载成功)
+	cert      *tls.Certificate // 当前服务的证书(加载后不再修改,可安全并发共享)
+	fileFP    string           // 证书/私钥文件指纹(mtime+size),判断是否需要重载
+	certFP    string           // 叶证书 DER 的 SHA-256 hex(日志/healthz 用)
+	lastErr   error            // 最近一次重载失败原因(nil=上次重载成功)
+	failCount int              // 连续失败次数(退避重试用)
+	retryAt   time.Time        // 下次允许退避重试时刻
 }
 
 // NewReloader 构造外部证书加载器并**立即加载一次**:文件缺失、PEM 非法、
@@ -52,7 +61,7 @@ func NewReloader(certFile, keyFile string) (*Reloader, error) {
 	if certFile == "" || keyFile == "" {
 		return nil, fmt.Errorf("tlsx: 外部证书须同时配置证书与私钥(cert=%q, key=%q)", certFile, keyFile)
 	}
-	r := &Reloader{certFile: certFile, keyFile: keyFile}
+	r := &Reloader{certFile: certFile, keyFile: keyFile, nowFn: time.Now}
 	fp, err := fileFingerprint(certFile, keyFile)
 	if err != nil {
 		return nil, err
@@ -75,8 +84,11 @@ func (r *Reloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error
 	}
 	// stat 失败(文件被删/无权限)按「继续用旧证书」处理,不刷日志:
 	// 文件恢复后指纹必然不同,下一次握手自然会重试。
-	if fp, err := fileFingerprint(r.certFile, r.keyFile); err == nil && fp != st.fileFP {
-		st = r.reload(fp)
+	now := r.now()
+	if fp, err := fileFingerprint(r.certFile, r.keyFile); err == nil {
+		if fp != st.fileFP || (st.lastErr != nil && !now.Before(st.retryAt)) {
+			st = r.reload(fp)
+		}
 	}
 	if st.cert == nil {
 		return nil, fmt.Errorf("tlsx: 无可用外部证书")
@@ -84,26 +96,43 @@ func (r *Reloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error
 	return st.cert, nil
 }
 
+func (r *Reloader) now() time.Time {
+	if r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
+}
+
 // reload 读盘重载并在成功后原子替换;失败保留旧证书并记日志。
-// 失败时同样把新指纹写进快照,避免每来一个连接就重复读盘 + 刷日志;
-// 文件再变(例如 certbot 先写 cert 后写 key 的中间态结束)会换指纹重试。
+// 失败时记录退避时间 retryAt = now + min(1s << (failCount-1), 30s),
+// 指纹不变也能在退避窗口过后自动重试(例如 certbot 分两步写盘、或权限瞬时抖动)。
 func (r *Reloader) reload(fp string) *certificateState {
 	r.reloadMu.Lock()
 	defer r.reloadMu.Unlock()
 
+	now := r.now()
 	st := r.cur.Load()
 	if st == nil {
 		return &certificateState{fileFP: fp}
 	}
-	if st.fileFP == fp {
-		return st // 另一 goroutine 已完成本次重载
+	if st.fileFP == fp && (st.lastErr == nil || now.Before(st.retryAt)) {
+		return st // 另一 goroutine 已完成本次重载,或尚在失败退避期内
 	}
 	cert, certFP, err := loadPair(r.certFile, r.keyFile)
 	if err != nil {
-		kept := &certificateState{cert: st.cert, fileFP: fp, certFP: st.certFP, lastErr: err}
+		fails := st.failCount + 1
+		backoff := reloadBackoffBase << min(fails-1, 10)
+		if backoff > reloadBackoffMax {
+			backoff = reloadBackoffMax
+		}
+		kept := &certificateState{
+			cert: st.cert, fileFP: fp, certFP: st.certFP,
+			lastErr: err, failCount: fails, retryAt: now.Add(backoff),
+		}
 		r.cur.Store(kept)
 		slog.Warn("外部证书重载失败,继续使用上一份可用证书",
-			"cert", r.certFile, "key", r.keyFile, "fingerprint", st.certFP, "err", err)
+			"cert", r.certFile, "key", r.keyFile, "fingerprint", st.certFP,
+			"retry_in", backoff, "err", err)
 		return kept
 	}
 	next := &certificateState{cert: cert, fileFP: fp, certFP: certFP}

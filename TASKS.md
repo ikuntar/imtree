@@ -169,17 +169,17 @@
 - [x] H-8 文件/缩略图/撤回附件防护：配额单事务扣减、缩略图改有界 worker 池、GC 清理孤儿缩略图、`RevokeMessage` 清理关联附件或阻断已撤回附件下载
 - [x] H-9 客户端安全：`imtreeclient` `tryDirect` 校验 `node.lan` 私网 IP、`mount.go` `ServiceID` 白名单防 `.reg` 注入、`trust-ca` 确认证书指纹
 
-### Phase 3（P2 中危与系统缺陷，待做）
-- [ ] M-1 `dissolve` 非成员 404 抗枚举
-- [ ] M-2 改密接口限速、口令长度阈值统一、`GeneratePassword` 去模偏置
-- [ ] M-3 `/v1` 与 `/admin` 500 响应集中脱敏
-- [ ] M-4 `GRP_KICK` 禁止自踢、`renameConv` 冻结判空 fail-closed、撤回时间写毫秒、`closeAfterFlush` 停止读循环
-- [ ] M-5 `/proxy/` 仅放行 `http`/`ws` 协议并做安全隔离、`/files` 响应补 `X-Content-Type-Options: nosniff`
-- [ ] M-6 PKI 改为随机 serial、`tlsx.Reloader` 增加退避重试
-- [ ] M-7 `imtreeclient` 处理 `TypeClose`、状态文件保存 `access_token` 及 Windows 状态文件收紧 ACL
-- [ ] D-1 收窄 `ux_services_node_addr` 至 `local_addr <> ''`、离线属主检查穿透 DB
-- [ ] D-2 审计导出改为只读连接池流式校验
-- [ ] D-3 `KeyRing` 持久化与 `Rotate` 重叠期修复、过期行定时 GC、`convChanges` `has_more` 修复、`ListAdminInvites` 过滤已过期记录
-- [ ] D-4 `bwlimit` 下行限速计在消费端而非发送入队前
+### Phase 3（P2 中危与系统缺陷，已完成）
+- [x] M-1 `dissolve` 非成员 404 抗枚举
+- [x] M-2 改密接口限速、口令长度阈值统一、`GeneratePassword` 去模偏置
+- [x] M-3 `/v1` 与 `/admin` 500 响应集中脱敏
+- [x] M-4 `GRP_KICK` 禁止自踢、`renameConv` 冻结判空 fail-closed、撤回时间写毫秒、`closeAfterFlush` 停止读循环
+- [x] M-5 `/proxy/` 仅放行 `http`/`ws` 协议并做安全隔离、`/files` 响应补 `X-Content-Type-Options: nosniff`
+- [x] M-6 PKI 改为随机 serial、`tlsx.Reloader` 增加退避重试
+- [x] M-7 `imtreeclient` 处理 `TypeClose`、状态文件保存 `access_token` 及 Windows 状态文件收紧 ACL
+- [x] D-1 收窄 `ux_services_node_addr` 至 `local_addr <> ''`、离线属主检查穿透 DB
+- [x] D-2 审计导出改为只读连接池流式校验
+- [x] D-3 `KeyRing` 持久化与 `Rotate` 重叠期修复、过期行定时 GC、`convChanges` `has_more` 修复、`ListAdminInvites` 过滤已过期记录
+- [x] D-4 `bwlimit` 下行限速计在消费端而非发送入队前
 - [ ] 流级信用窗口(协议 v1.1,替代 4MiB/流有界缓冲)
 

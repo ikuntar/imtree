@@ -180,6 +180,11 @@ func (h *Handler) createUser(w http.ResponseWriter, r *http.Request, uid string)
 		writeErr(w, newErr(CodeBadRequest, "role 必须为 admin|member"))
 		return
 	}
+	// 口令强度与登录/改密同口径(min 8;auth.ValidatePassword 返回类型化 §7 错误)。
+	if err := auth.ValidatePassword(req.Password); err != nil {
+		writeErr(w, mapAuthErr(err))
+		return
+	}
 	encoded, err := auth.HashPassword(req.Password)
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "口令哈希: %v", err))
