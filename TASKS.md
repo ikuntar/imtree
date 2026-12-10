@@ -187,6 +187,7 @@
 
 ## 后续架构清债与真机验收（2026-12-10）
 - [ ] 协议 v1 保持冻结（当前无破坏性改动必要）；v1.1 流级信用窗口与轻量群/会话事件推送按需演进
-- [ ] 后端 `Principal` 类型收口（消除跨层 `user:`/`agent:` 前缀手工剥离与拼接）
-- [ ] SQLite 迁移版本表统一收口（将 `db/schema.sql`、`auth.go` 运行时建表与 `store.go` 多处 `migrate*` 收敛为版本化迁移）
-- [ ] 真机与生产路径验收：ECS 公网 IP 证书（S1）热加载、Windows 命名管道实测、48h 长稳 soak
+- [x] 后端 `Principal` 类型收口:新增 internal/principal(Parse/ParseOrUser/Same/RegistryKeys),收口 api/store/adminapi 全部非测试调用点(2026-12-10)
+- [x] SQLite 迁移版本表统一收口:12 个 `migrate*` 收口到 `schema_migrations`(版本 1..12,重建类带结构 Verify 与外键闸门;2026-12-10)
+- [x] 按会话列附件接口 `GET /v1/convs/{id}/files`(成员鉴权、已删文件/已撤回消息过滤、kind/q 过滤、seq 游标分页;2026-12-10)
+- [ ] 真机与生产路径验收:ECS 公网 IP 证书(S1)热加载、Windows 命名管道实测、48h 长稳 soak
