@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -376,4 +377,238 @@ func nullInt64(v int64) any {
 		return nil
 	}
 	return v
+}
+
+// ---------------------------------------------------- 会话附件(GET /v1/convs/{id}/files)
+
+// ConvFileRow 会话附件列表行;JSON 字段与 GET /v1/convs/{id}/files 响应逐字一致。
+// MsgTs 是消息时间的 epoch 毫秒(库内 messages.created_at 为秒,出口换算)。
+type ConvFileRow struct {
+	FileID      string `json:"file_id"`
+	Name        string `json:"name"`
+	Mime        string `json:"mime"`
+	Size        int64  `json:"size"`
+	Kind        string `json:"kind"`
+	ThumbStatus string `json:"thumb_status"`
+	Seq         int64  `json:"seq"`
+	SenderID    string `json:"sender_id"`
+	MsgTs       int64  `json:"msg_ts"`
+}
+
+// convFilesMsgBatch 每批扫描的消息数:已删文件/kind/q 过滤可能丢弃大量消息,
+// 固定小批多轮比一次全量扫更省内存(查询走 messages 主键 (conv_id,seq) 倒序)。
+const convFilesMsgBatch = 200
+
+// convMsgRow 扫描 attachments 所需的 messages 列。
+type convMsgRow struct {
+	seq         int64
+	senderID    string
+	kind        string
+	attachments string
+	createdAt   int64
+}
+
+// ListConvFiles 按消息 seq 倒序列出会话附件,游标为消息 seq(只返回 seq <
+// beforeSeq 的行;beforeSeq<=0 表示从头)。
+//
+// 过滤口径(全部在 Go 侧完成,不把用户输入拼进 SQL):
+//   - 所属消息 kind='revoke'(墓碑,attachments 已清空)不返回;
+//   - files.status='deleted' 或 files 行不存在(悬空 file_id)不返回;
+//   - kind=image|file 按附件元素的 kind 过滤(元素缺 kind 时回退消息 kind);
+//   - q 为 files.name 的大小写不敏感子串(空串不过滤)。
+//
+// 分页:同一消息的附件作为整体返回,绝不拆到两页(否则 next_cursor 是消息 seq、
+// 下一页 seq<cursor 会永久跳过同消息剩余附件)。页长通常恰为 limit;仅当单条
+// 消息的附件数本身超过 limit 且它是本页第一条时才超出(消息附件上限 8)。
+// nextCursor=0 表示没有更多;否则为已返回最后一条的 seq。
+//
+// 读快照:消息扫描与逐消息 files 查询共用一个只读事务(与 ListChangesSince
+// 同口径),避免翻页时引用与文件状态跨快照错配。
+func (d *DB) ListConvFiles(ctx context.Context, convID, kind, q string, limit int, beforeSeq int64) (rows []ConvFileRow, nextCursor int64, err error) {
+	// kind 只认 image|file;all/空/非法值一律不过滤(与 ListFilesByOwner 的
+	// status 过滤同口径:store 不制造额外错误面,参数校验在 HTTP 层)。
+	switch kind {
+	case "image", "file":
+	default:
+		kind = ""
+	}
+	if limit <= 0 {
+		limit = defaultFileListLimit
+	}
+	if limit > maxFileListLimit {
+		limit = maxFileListLimit
+	}
+	if beforeSeq < 0 {
+		beforeSeq = 0
+	}
+	qFold := strings.ToLower(strings.TrimSpace(q))
+
+	conn, err := d.reader.Conn(ctx)
+	if err != nil {
+		return nil, 0, fmt.Errorf("store: 取读连接: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	// SQLite 驱动不支持 ReadOnly TxOptions(changes.go 已注明),用普通事务
+	// 只读使用并必回滚。
+	rtx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, 0, fmt.Errorf("store: 开会话附件读快照: %w", err)
+	}
+	defer func() { _ = rtx.Rollback() }()
+
+	out := make([]ConvFileRow, 0, limit)
+	scanBefore := beforeSeq
+	for {
+		msgs, err := convMessagesBatch(ctx, rtx, convID, scanBefore)
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(msgs) == 0 {
+			break
+		}
+		for i, m := range msgs {
+			got, err := convFileRowsForMessage(ctx, rtx, m, kind, qFold)
+			if err != nil {
+				return nil, 0, err
+			}
+			if len(got) == 0 {
+				continue
+			}
+			if len(out) > 0 && len(out)+len(got) > limit {
+				// 当前消息整体留给下一页(同消息附件不拆页);游标 = 已返回的
+				// 最后一条消息 seq,下一页 seq<cursor 会重新读到这条消息。
+				return out, out[len(out)-1].Seq, nil
+			}
+			out = append(out, got...)
+			if len(out) >= limit {
+				// 本批还有后续消息,或本批已满(可能还有下一批)→ 有下一页;
+				// 否则就是最后一批的最后一页,next_cursor 必须为空。
+				if i < len(msgs)-1 || len(msgs) == convFilesMsgBatch {
+					return out, out[len(out)-1].Seq, nil
+				}
+				return out, 0, nil
+			}
+		}
+		if len(msgs) < convFilesMsgBatch {
+			break
+		}
+		scanBefore = msgs[len(msgs)-1].seq
+	}
+	return out, 0, nil
+}
+
+// convMessagesBatch 倒序取一批带 attachments 的非墓碑消息(seq < before;
+// before<=0 无上界)。条件字符串只由常量拼接,用户输入全部走绑定参数。
+func convMessagesBatch(ctx context.Context, tx *sql.Tx, convID string, before int64) ([]convMsgRow, error) {
+	where := "conv_id=? AND kind<>'revoke' AND attachments IS NOT NULL AND attachments<>'[]'"
+	args := []any{convID}
+	if before > 0 {
+		where += " AND seq<?"
+		args = append(args, before)
+	}
+	args = append(args, convFilesMsgBatch)
+	rs, err := tx.QueryContext(ctx,
+		`SELECT seq, COALESCE(sender_id,''), kind, attachments, created_at
+		   FROM messages WHERE `+where+` ORDER BY seq DESC LIMIT ?`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: 扫描会话消息附件: %w", err)
+	}
+	defer rs.Close()
+	var out []convMsgRow
+	for rs.Next() {
+		var m convMsgRow
+		var att sql.NullString
+		if err := rs.Scan(&m.seq, &m.senderID, &m.kind, &att, &m.createdAt); err != nil {
+			return nil, fmt.Errorf("store: 读消息附件行: %w", err)
+		}
+		m.attachments = att.String
+		out = append(out, m)
+	}
+	if err := rs.Err(); err != nil {
+		return nil, fmt.Errorf("store: 遍历消息附件行: %w", err)
+	}
+	return out, nil
+}
+
+// convFileRowsForMessage 解析一条消息的 attachments,批量查 files(deleted/悬空
+// 跳过),再按附件 kind 与文件名子串过滤。qFold 已转小写(空=不过滤)。
+func convFileRowsForMessage(ctx context.Context, tx *sql.Tx, m convMsgRow, kind, qFold string) ([]ConvFileRow, error) {
+	var atts []struct {
+		FileID string `json:"file_id"`
+		Kind   string `json:"kind"`
+	}
+	if err := json.Unmarshal([]byte(m.attachments), &atts); err != nil || len(atts) == 0 {
+		// 脏 JSON 不阻断整页:该消息没有可用附件,跳过(引用维护同样降级)。
+		return nil, nil
+	}
+	ids := make([]string, 0, len(atts))
+	seen := make(map[string]struct{}, len(atts))
+	for _, a := range atts {
+		if a.FileID == "" {
+			continue
+		}
+		if _, dup := seen[a.FileID]; dup {
+			continue
+		}
+		seen[a.FileID] = struct{}{}
+		ids = append(ids, a.FileID)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	// 占位符由 ids 长度生成(只有 '?'),值全部绑定;无注入面。
+	rs, err := tx.QueryContext(ctx,
+		`SELECT id, status, name, COALESCE(mime,''), size, COALESCE(thumb_status,'')
+		   FROM files WHERE id IN (`+ph+`)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: 查会话附件文件行: %w", err)
+	}
+	type fileMeta struct {
+		status, name, mime, thumb string
+		size                      int64
+	}
+	metas := make(map[string]fileMeta, len(ids))
+	for rs.Next() {
+		var id string
+		var fm fileMeta
+		if err := rs.Scan(&id, &fm.status, &fm.name, &fm.mime, &fm.size, &fm.thumb); err != nil {
+			rs.Close()
+			return nil, fmt.Errorf("store: 读会话附件文件行: %w", err)
+		}
+		metas[id] = fm
+	}
+	if err := rs.Err(); err != nil {
+		rs.Close()
+		return nil, fmt.Errorf("store: 遍历会话附件文件行: %w", err)
+	}
+	rs.Close()
+
+	out := make([]ConvFileRow, 0, len(atts))
+	for _, a := range atts {
+		fm, ok := metas[a.FileID]
+		if !ok || fm.status == "deleted" {
+			continue // 已删墓碑 / 悬空 file_id:严格不返回
+		}
+		attKind := a.Kind
+		if attKind == "" {
+			attKind = m.kind // Q12 元素应带 kind;缺省回退消息 kind(不臆造 image/file)
+		}
+		if kind != "" && attKind != kind {
+			continue
+		}
+		if qFold != "" && !strings.Contains(strings.ToLower(fm.name), qFold) {
+			continue
+		}
+		out = append(out, ConvFileRow{
+			FileID: a.FileID, Name: fm.name, Mime: fm.mime, Size: fm.size,
+			Kind: attKind, ThumbStatus: fm.thumb, Seq: m.seq,
+			SenderID: m.senderID, MsgTs: m.createdAt * 1000,
+		})
+	}
+	return out, nil
 }

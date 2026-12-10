@@ -82,6 +82,7 @@
 | DELETE | `/v1/grants/{id}` | L2(须签发者) | [P§3.5] |
 | GET | `/v1/convs` | L2 | [EXT] |
 | POST | `/v1/convs/{id}/name` | L2(群 owner/群 admin) | [EXT] |
+| GET | `/v1/convs/{id}/files` | L2(会话成员) | [EXT] |
 | GET | `/v1/services` | L2 | [EXT] |
 | POST | `/v1/convs` | L2 | [EXT] |
 | GET | `/v1/me` | L2 | [EXT] |
@@ -107,6 +108,7 @@
 | `users.last_seen` / `devices.last_seen` | unix **秒** | DB / `GET /v1/devices` |
 | `grants.exp` | unix **秒** | `POST/GET /v1/grants` |
 | `messages.msg_ts` / `messages.edited_at` | epoch **毫秒** | 帧面 MSG / PULL_RESP |
+| `/v1/convs/{id}/files` 的 `msg_ts` | epoch **毫秒** | `GET /v1/convs/{id}/files` |
 | `/v1/convs` 的 `updated_ts` | epoch **毫秒** | `GET /v1/convs` |
 | L1 的 `expires_at` | RFC3339 UTC 字符串 | `POST /v1/auth/l1` |
 | 审计 `entries[].ts` / `since_ts` | unix **秒** | `GET /v1/admin/audit` |
@@ -1038,3 +1040,51 @@ Query:`type=p2p|grp`(可省)、`limit`、`cursor`。
 响应 `200`:`{"conv_id":"c-1","frozen":true,"changed":true}`(重复动作 `changed=false`,幂等)。不存在 → 404。
 
 授权轴刻意分开:**管理员冻结、群主解散**。管理员不解散别人的群,群主也不能冻结自己的群。
+
+### 1.36 GET `/v1/convs/{id}/files` — 会话附件列表 [EXT]
+
+鉴权:必须是该会话成员。非成员、会话不存在、已解散会话一律 **404 `ERR_NOT_FOUND`**
+(不区分原因,抗枚举;管理员不是成员也一样)。`requireUser`(Bearer L2)在路由层完成。
+
+Query 参数:
+
+| 参数 | 规则 |
+|---|---|
+| `kind` | `all`(默认)/ `image` / `file`;其它值 → 400。按附件元素的 `kind` 过滤(元素缺 `kind` 时回退消息 `kind`)。 |
+| `q` | 可选;`files.name` 的**大小写不敏感子串**。空串/省略 = 不过滤。 |
+| `limit` | 默认 50,取值 **1~200**;非整数/越界 → 400(不静默夹取)。 |
+| `cursor` | 可选;上一页 `next_cursor`(消息 `seq`)。只返回 `seq < cursor` 的附件;非正整数 → 400。 |
+
+过滤与排序(服务端保证):
+
+- 按消息 `seq` **倒序**;同一消息的多个附件相邻返回、**不拆页**(页长通常恰为
+  `limit`;仅当单条消息附件数本身超过 `limit` 且它是本页第一条时才略超,消息附件上限 8)。
+- 所属消息 `kind='revoke'`(已撤回墓碑)不返回。
+- `files.status='deleted'`(已删文件)或 `files` 行不存在(悬空 `file_id`)不返回。
+- `next_cursor`:有更多页时为**最后一条的消息 `seq`(十进制字符串)**;无更多为空串。
+  下一页把该值原样传给 `cursor` 即可,不会重复或跳过同消息附件。
+
+响应 `200`:
+
+```json
+{
+  "files": [
+    { "file_id": "f2", "name": "cat.jpg", "mime": "image/jpeg", "size": 20480,
+      "kind": "image", "thumb_status": "", "seq": 7,
+      "sender_id": "u-alice", "msg_ts": 1792664199000 }
+  ],
+  "next_cursor": "7"
+}
+```
+
+字段说明:
+
+- `name`/`mime`/`size`/`thumb_status` 取自 `files` 表(`mime`/`thumb_status` 为 NULL 时输出空串;
+  `thumb_status` 目前是 schema 预留列,通常为空,运行期缩略图状态仍由 `/files/{id}/thumb` 推导)。
+- `kind` 为附件元素 kind(缺省回退消息 kind)。
+- `seq` 是所属消息的消息序号;`sender_id` 为裸用户 id(系统消息为空串)。
+- `msg_ts` 为消息时间的 epoch **毫秒**。
+- 无结果时 `files` 为 `[]`,不是 `null`。
+
+错误:400(参数非法);401(缺/无效 Bearer);404(非成员/会话不存在/已解散);
+405(非 GET);429;500。审计:本端点只读,不落审计。

@@ -104,9 +104,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// POST /v1/convs/{id}/name(G-4:群名)
 			path := strings.TrimPrefix(rest, "convs/")
 			id, action, ok := strings.Cut(path, "/")
-			if !ok || !validID(id) || (action != "name" && action != "changes" && action != "dissolve" && action != "resources") {
+			if !ok || !validID(id) || (action != "name" && action != "changes" && action != "dissolve" && action != "resources" && action != "files") {
 				writeJSON(w, http.StatusNotFound,
 					errEnvelope{Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})
+				return
+			}
+			if action == "files" {
+				h.convFiles(w, r, uid, id) // 会话附件列表(按消息 seq 倒序)
 				return
 			}
 			if action == "changes" {
