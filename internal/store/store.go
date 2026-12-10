@@ -73,78 +73,13 @@ func Open(ctx context.Context, cfg *config.Config) (*DB, error) {
 		_ = r.Close()
 		return nil, err
 	}
-	// 幂等窗迁移(Q12)必须对新库与存量库都执行:initSchema 对已有库(user_version>0)
-	// 早退,而旧库仍带永久 UNIQUE 索引,窗口外同 cmid 的插入会被误拒。
-	if err := migrateIdempotencyWindow(w); err != nil {
-		_ = w.Close()
-		_ = r.Close()
-		return nil, err
-	}
-	// files.chunk_size 列迁移(审计 H-2):同样对新库/存量库都执行——新库 schema.sql
-	// 已带该列(此处为幂等空操作),存量库靠它补列,否则自定义片长上传永久越界。
-	if err := migrateFilesChunkSize(w); err != nil {
-		_ = w.Close()
-		_ = r.Close()
-		return nil, err
-	}
-	// users.name 唯一索引(G-17,2026-10-21 拍板):新库在 schema.sql 建,存量库
-	// 由此补建;存在重名账号时拒绝启动(登录按 name 查会有歧义,不能静默放过)。
-	if err := migrateUsersNameUnique(w); err != nil {
-		_ = w.Close()
-		_ = r.Close()
-		return nil, err
-	}
-	// conversations.name 列(G-4,2026-10-21 拍板):群名。新库 schema 已带,存量库补列。
-	if err := migrateConvName(w); err != nil {
-		_ = w.Close()
-		_ = r.Close()
-		return nil, err
-	}
-	// 会话级 rev 变更同步(第三批需求 #2 方案 A):conversations.rev /
-	// messages.rev / messages.updated_at + ix_messages_rev。存量库必须补,
-	// 否则按 rev 补拉的查询直接 no such column。
-	if err := migrateConvGovernance(w); err != nil {
-		_ = w.Close()
-		_ = r.Close()
-		return nil, err
-	}
-	// grants 策略列(kind/revoked_reason,2026-11-15):只增列,旧行落 token。
-	if err := migrateGrantsPolicyCols(w); err != nil {
-		_ = w.Close()
-		_ = r.Close()
-		return nil, err
-	}
-	// services/shares.bind_conv 外键动作 CASCADE→SET NULL(2026-11-12):删会话
-	// 只清 ACL 绑定,不再连带删服务/共享行。
-	if err := migrateBindConvSetNull(w); err != nil {
-		_ = w.Close()
-		_ = r.Close()
-		return nil, err
-	}
-	// services 唯一索引收窄(D-1):空 local_addr 表达「地址未知」,不参与
-	// (node_id,proto,local_addr) 去重;否则同节点同协议的多条未知地址服务会
-	// 在空串上互撞,整批 SVC_REG 落库回滚。
-	if err := migrateServicesNodeAddrIndex(w); err != nil {
-		_ = w.Close()
-		_ = r.Close()
-		return nil, err
-	}
-	if err := migrateInviteRedeemedAt(w); err != nil {
-		_ = w.Close()
-		_ = r.Close()
-		return nil, err
-	}
-	if err := migrateUserDisabled(w); err != nil {
-		_ = w.Close()
-		_ = r.Close()
-		return nil, err
-	}
-	if err := migrateChangeRev(w); err != nil {
-		_ = w.Close()
-		_ = r.Close()
-		return nil, err
-	}
-	if err := migrateDevicesCompositePK(w); err != nil {
+	// 存量迁移统一走显式版本表(migrations.go):12 个 migrate* 按版本 1..12 有序
+	// 收口,未记录版本执行、已记录跳过。它们原本就对新库/存量库都执行(initSchema
+	// 对 user_version>0 早退):幂等窗索引(Q12)、files.chunk_size(H-2)、users.name
+	// 唯一(G-17)、会话治理/rev 列、grants 策略列、bind_conv SET NULL、服务唯一索引
+	// 收窄(D-1)、邀请/停用列、devices 复合主键(H-1)。整表重建类在迁移层关闭外键
+	// 执行,结束后 foreign_key_check 兜底。
+	if err := applyMigrations(w); err != nil {
 		_ = w.Close()
 		_ = r.Close()
 		return nil, err
@@ -226,7 +161,8 @@ func (d *DB) ReadDB() *sql.DB { return d.reader }
 // 整文件一次性 Exec:驱动内部逐条 prepare,能正确处理 CREATE TRIGGER 里的
 // BEGIN…END;分号(禁止在 Go 侧按 ';' 切句,会切碎触发器)。
 func initSchema(w *sql.DB, cfg *config.Config) error {
-	// 已有库(存在 user_version 标记)跳过建表;P1 无迁移器,只记版本供后续用。
+	// 已有库(存在 user_version 标记)跳过建表;结构增量由随后的
+	// applyMigrations(migrations.go 的 schema_migrations 版本表)补齐。
 	var uv int64
 	if err := w.QueryRow("PRAGMA user_version").Scan(&uv); err != nil {
 		return fmt.Errorf("store: 读 user_version: %w", err)

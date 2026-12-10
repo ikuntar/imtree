@@ -569,3 +569,14 @@ CREATE TABLE IF NOT EXISTS l1_codes (
   expires_at  INTEGER NOT NULL,
   bound_at    INTEGER
 );
+
+-- ------------------------------------------------------------------ 迁移簿
+-- store.Open 的显式版本迁移表(internal/store/migrations.go):每应用一条迁移记录
+-- 一行,version 从 1 连续;未记录版本按序执行 Up,已记录跳过。新建库由本段直接
+-- 建表(保证新库也有表),存量库由 applyMigrations 以 IF NOT EXISTS 补建。
+-- 与上方历史占位 schema_version 并存(后者无运行期读写,保留不动)。
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version    INTEGER PRIMARY KEY,   -- 迁移版本号(从 1 连续递增)
+  name       TEXT NOT NULL,         -- 迁移名(与 internal/store 的 migrate* 同名)
+  applied_at INTEGER NOT NULL       -- 应用时刻(unixepoch 秒)
+);
