@@ -34,6 +34,9 @@
 - [x] 需求追溯矩阵 250 行(docs/TRACEABILITY.md),缺口清单与修订记录在内
 - [x] 压测(2C1.6G 画像):100 连接/20 msg/s p95≈26ms;发现并修复 argon2 并发内存爆炸 —— docs/VERIFY-LOAD.md
 - [ ] 长稳 48h soak(需占用机器,单独安排)
+  - 2026-12-12 第一轮(ECS 2C1.6G,40 常连/20 msg/s)跑至 25h:发现 p95 随会话消息数线性恶化(2ms→3.2s),根因为 `InsertMessage` 幂等探测未走 `ix_messages_client_msg`,按 conv_id 主键扫描 7 万行/单条 45k 页读;已改为 `INDEXED BY` 并补 EXPLAIN 回归,705MB 库复测单条 2.5s→3.6ms、10 客户端 p95 3.3ms
+  - 同日 24h 备份后 `file_cycle` 超时未捕获 → soak 退出/systemd 重启循环;每轮启动 `VACUUM INTO` 鉴权超时,失败半截备份累积 281 个/35G 撑满磁盘。已补备份失败清理、soak 云盘/续期/节点异常捕获与启动登录重试;证据在 ECS `data/evidence-attempt1/`
+  - 2026-12-12 16:56 已用修复后二进制/脚本重新起跑 48h(40 常连/20 msg/s),结束约 12-14 16:56
 - [x] 心跳 PING→PONG 回归测试:节点 `internal/noded/heartbeat_test.go`、引擎 `pkg/imtreeclient/heartbeat_test.go`(2026-11-12;此前两端都漏,会话每 45 秒被拆)
 - [x] `imtree-node` 读 JSON 配置文件(`-config` / `IMTREE_NODE_CONFIG` / `$XDG_CONFIG_HOME/imtree/node.json`),优先级 flag > env > 文件
 - [ ] 真机验证:Windows 命名管道、Android 产物、浏览器端联调
