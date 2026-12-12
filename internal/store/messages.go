@@ -40,8 +40,12 @@ func (d *DB) InsertMessage(ctx context.Context, convID, senderID, clientMsgID,
 		// → 返回原 seq,不占新号(§4.2);窗口外的同 cmid 走正常插入(新 seq)。
 		if clientMsgID != "" {
 			var dup int64
+			// 强制走 (conv_id, client_msg_id) 幂等索引:仅按 conv_id 的
+			// 主键扫描会在长会话里退化为 7 万行全扫(实测单条消息 45k
+			// 页读、2.5s);索引命中通常 0~1 行,ORDER BY 只对命中行排序。
 			e := tx.QueryRow(
-				`SELECT seq FROM messages WHERE conv_id=? AND client_msg_id=? AND created_at>=?
+				`SELECT seq FROM messages INDEXED BY ix_messages_client_msg
+				 WHERE conv_id=? AND client_msg_id=? AND created_at>=?
 				 ORDER BY seq DESC LIMIT 1`,
 				convID, clientMsgID, createdAt-IdempotencyWindowSecs).Scan(&dup)
 			switch {
@@ -78,7 +82,8 @@ func (d *DB) InsertMessage(ctx context.Context, convID, senderID, clientMsgID,
 			// 绕过单写队列,窗口内同 cmid 冲突按幂等命中处理。
 			if isUniqueViolation(e) && clientMsgID != "" {
 				var dup int64
-				if e2 := tx.QueryRow(`SELECT seq FROM messages WHERE conv_id=? AND client_msg_id=? AND created_at>=?`,
+				if e2 := tx.QueryRow(`SELECT seq FROM messages INDEXED BY ix_messages_client_msg
+					WHERE conv_id=? AND client_msg_id=? AND created_at>=?`,
 					convID, clientMsgID, createdAt-IdempotencyWindowSecs).Scan(&dup); e2 == nil {
 					seq, duplicate = dup, true
 					return nil
