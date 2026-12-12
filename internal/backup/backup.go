@@ -25,6 +25,9 @@ func Do(ctx context.Context, exec func(context.Context, string, ...any) error, d
 	path := filepath.Join(destDir, name)
 	// VACUUM INTO 参数化路径(sqlite 支持 ? 占位)
 	if err := exec(ctx, "VACUUM INTO ?", path); err != nil {
+		// 失败会留下半截目标文件(尤其磁盘满),不清理会随每次启动/重启
+		// 累积并把磁盘吃满;失败即删,保持「备份目录只有完整快照」。
+		_ = os.Remove(path)
 		return "", fmt.Errorf("backup: VACUUM INTO: %w", err)
 	}
 	// VACUUM INTO 产物权限受进程 umask 影响(默认可能 0644);冷备是全库明文,

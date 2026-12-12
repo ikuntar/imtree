@@ -4,6 +4,7 @@ package backup
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -112,5 +113,30 @@ func TestBackupFilePerm(t *testing.T) {
 	}
 	if di.Mode().Perm()&0o077 != 0 {
 		t.Fatalf("备份目录权限应 0700,实际 %v", di.Mode().Perm())
+	}
+}
+
+// TestDoRemovesPartialOnFailure 钉住:VACUUM INTO 失败留下的半截文件必须删除,
+// 否则磁盘满→重启循环会不断累积 200~700MB 垃圾,进一步吃满磁盘。
+func TestDoRemovesPartialOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "backups")
+	exec := func(ctx context.Context, q string, args ...any) error {
+		// 模拟 VACUUM INTO 已写出半截目标后失败
+		p := args[0].(string)
+		if err := os.WriteFile(p, []byte("partial"), 0o600); err != nil {
+			return err
+		}
+		return errors.New("simulated VACUUM INTO failure")
+	}
+	if _, err := Do(context.Background(), exec, dest, time.Now()); err == nil {
+		t.Fatal("期望 Do 返回错误")
+	}
+	ents, err := os.ReadDir(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ents) != 0 {
+		t.Fatalf("失败后备份目录应无残留,实际 %d 个文件", len(ents))
 	}
 }
