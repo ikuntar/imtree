@@ -162,6 +162,36 @@ func waitReady(t *testing.T, c *Client) Status {
 
 // TestRuntimeMapAndStatus 运行期 Map:回真实回环地址、进 Status、重复 Map 幂等、
 // 每条 Map 发一条 mapping 事件(LocalAddr=实际地址)。
+// TestRuntimeMapBindLAN 验证显式局域网绑定的 opt-in 语义:0.0.0.0 可经回环访问,
+// 之后改回默认绑定必须显式 Unmap,非法 host 被拒。
+func TestRuntimeMapBindLAN(t *testing.T) {
+	fc := newFakeCloud(t)
+	c := newTestClient(fc, nil)
+	runClient(t, c)
+	waitReady(t, c)
+
+	addr, err := c.MapBind("node:echo", 0, BindLAN)
+	if err != nil {
+		t.Fatalf("MapBind LAN: %v", err)
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host != BindLAN || port == "" || port == "0" {
+		t.Fatalf("LAN 地址应为 0.0.0.0:<非0端口>,实际 %q(%v)", addr, err)
+	}
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:"+port, 2*time.Second)
+	if err != nil {
+		t.Fatalf("LAN 监听应能经回环访问: %v", err)
+	}
+	conn.Close()
+
+	if _, err := c.Map("node:echo", 0); err == nil {
+		t.Fatal("LAN 映射后改用默认回环绑定应要求先 Unmap")
+	}
+	if _, err := c.MapBind("node:echo", 0, "192.168.1.1"); err == nil {
+		t.Fatal("非 loopback/0.0.0.0 的绑定应被拒绝")
+	}
+}
+
 func TestRuntimeMapAndStatus(t *testing.T) {
 	fc := newFakeCloud(t)
 	c := newTestClient(fc, nil) // 无启动期映射:只走运行期 API

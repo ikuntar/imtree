@@ -124,7 +124,8 @@ type Status struct {
 type mapping struct {
 	serviceID string
 	ln        net.Listener
-	addr      string // 实际监听地址(127.0.0.1:<真实端口>)
+	addr      string // 实际监听地址(host:真实端口)
+	bind      string // 监听绑定:127.0.0.1(默认)或 0.0.0.0(显式局域网)
 }
 
 // upstream 一次云端会话的上游句柄:帧收发 + 应答等待表 + 下行落点表。
@@ -325,28 +326,51 @@ func (c *Client) upstream() *upstream {
 
 // ------------------------------------------------------------------- 映射 API
 
+// 映射监听绑定地址。默认只有本机可用;0.0.0.0 是显式的局域网共享,
+// 调用方必须先向用户取得确认(Android 界面里是「允许局域网访问」开关)。
+const (
+	BindLoopback = "127.0.0.1"
+	BindLAN      = "0.0.0.0"
+)
+
 // Map 为 serviceID 起一条本地回环监听并立即返回真实地址(127.0.0.1:<端口>)。
 //
 //   - 服务须在最近一次 SVC_LIST 里,否则返回含「服务不可用」的错误;
 //   - port=0 自动分配(与原行为一致),1-65535 指定端口(冲突时返回监听错误,不动已有映射);
-//   - 幂等:同一服务 + 同一端口重复 Map 返回既有地址,不新建监听、不重复发事件;
+//   - 幂等:同一服务 + 同一端口 + 同一绑定重复 Map 返回既有地址,不新建监听、不重复发事件;
 //   - 监听属于宿主:会话断开/重连不影响它,只是暂无上游(新连接会被关)。
 func (c *Client) Map(serviceID string, port int) (string, error) {
+	return c.MapBind(serviceID, port, BindLoopback)
+}
+
+// MapBind 与 Map 相同,但可指定监听绑定:BindLoopback(默认,仅本机)或
+// BindLAN(0.0.0.0,同网段设备可访问)。局域网是显式 opt-in,服务自身的鉴权
+// 仍由上游负责;宿主必须在 UI 上给出风险提示。
+func (c *Client) MapBind(serviceID string, port int, host string) (string, error) {
+	if host != BindLoopback && host != BindLAN {
+		return "", fmt.Errorf("监听地址只支持 %s 或 %s,收到 %q", BindLoopback, BindLAN, host)
+	}
 	if port < 0 || port > 65535 {
 		return "", fmt.Errorf("本地端口非法: %d(0=自动分配,1-65535=指定)", port)
 	}
-	if addr, ok := c.mappingAddr(serviceID); ok {
-		// 幂等:同一服务重复 Map 返回既有地址;但若这次要求了不同端口,静默返回旧
-		// 地址会让宿主以为换端口成功了 —— 明确报错,由宿主先 Unmap 再 Map。
-		if port != 0 && !strings.HasSuffix(addr, ":"+strconv.Itoa(port)) {
-			return "", fmt.Errorf("%s 已映射到 %s,与请求端口 %d 不同;先 Unmap 再 Map", serviceID, addr, port)
+	c.mpMu.Lock()
+	old := c.maps[serviceID]
+	c.mpMu.Unlock()
+	if old != nil {
+		// 幂等:同一服务重复 Map 返回既有地址;换端口或换绑定必须显式 Unmap,
+		// 否则宿主会以为新设置生效而实际仍是旧监听。
+		if old.bind != host {
+			return "", fmt.Errorf("%s 已映射到 %s(绑定 %s),与请求绑定 %s 不同;先 Unmap 再 Map", serviceID, old.addr, old.bind, host)
 		}
-		return addr, nil
+		if port != 0 && !strings.HasSuffix(old.addr, ":"+strconv.Itoa(port)) {
+			return "", fmt.Errorf("%s 已映射到 %s,与请求端口 %d 不同;先 Unmap 再 Map", serviceID, old.addr, port)
+		}
+		return old.addr, nil
 	}
 	if !c.serviceAvailable(serviceID) {
 		return "", fmt.Errorf("服务不可用: %s 不在最近一次 SVC_LIST 内", serviceID)
 	}
-	return c.startMapping(serviceID, strconv.Itoa(port))
+	return c.startMapping(serviceID, strconv.Itoa(port), host)
 }
 
 // Unmap 关闭该服务的本地监听并从映射表摘除;端口 0 由内核分配的地址随即释放,
@@ -401,19 +425,23 @@ func (c *Client) Status() Status {
 // startMapping 建监听并登记(port="0"=内核分配)。已映射则直接回既有地址:
 // 启动期配置与运行期 Map 共走此路径,重连重放不会重复监听/重复事件。
 // 监听在锁内完成,并发 Map 同一服务只会成功一次。
-func (c *Client) startMapping(serviceID, port string) (string, error) {
-	addr := "127.0.0.1:" + port
+func (c *Client) startMapping(serviceID, port, host string) (string, error) {
+	addr := host + ":" + port
 	c.mpMu.Lock()
 	if m, ok := c.maps[serviceID]; ok {
 		c.mpMu.Unlock()
 		return m.addr, nil
 	}
-	ln, err := net.Listen("tcp", addr)
+	network := "tcp"
+	if host == BindLAN {
+		network = "tcp4" // 局域网共享固定 IPv4 通配,地址回显稳定为 0.0.0.0:<port>
+	}
+	ln, err := net.Listen(network, addr)
 	if err != nil {
 		c.mpMu.Unlock()
 		return "", fmt.Errorf("clid: 监听 %s 失败: %w", addr, err)
 	}
-	m := &mapping{serviceID: serviceID, ln: ln, addr: ln.Addr().String()}
+	m := &mapping{serviceID: serviceID, ln: ln, addr: ln.Addr().String(), bind: host}
 	if c.maps == nil {
 		c.maps = map[string]*mapping{}
 	}
@@ -443,7 +471,7 @@ func (c *Client) autoMap() error {
 	}
 	sort.Strings(keys) // 端口分配顺序稳定(便于排查/断言)
 	for _, k := range keys {
-		if _, err := c.startMapping(k, c.Mappings[k]); err != nil {
+		if _, err := c.startMapping(k, c.Mappings[k], BindLoopback); err != nil {
 			return err
 		}
 	}
