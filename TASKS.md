@@ -41,7 +41,8 @@
   - 完整记录:`docs/SOAK-48H-RESULT-2026-12-14.md`;首轮事故/证据:`docs/INCIDENT-2026-12-12-SOAK.md`
 - [x] 冷备执行面改造(2026-12-14):`store.OpenReadOnly()` + `VACUUM INTO` 不再走 writer;`BuildManifest`/`integrity_check` 由独立 worker 异步处理,备份完成先发布快照。单测 `TestOpenReadOnlyCanVacuum` 通过;空库启动集成已验证 backup→manifest 顺序
   - 2026-12-14 实测(1.6GB,10 客户端/20 msg/s):只读连接 `VACUUM INTO` 4m16s,p95 14.8ms/max 55.8ms/AUTH max 195ms(不含目标库校验);同步做目标库 integrity_check 时 max 7.42s/AUTH 7.27s。SQLite backup API 尾延迟最好(max 138ms/AUTH 268ms)但 389s 仅 75MB/1.6GB,持续写负载下不可用。结论:选只读 VACUUM,manifest/integrity 异步化;详见 `docs/BACKUP-ONLINE-EXPERIMENT-2026-12-14.md`
-- [ ] 冷备长库产品级验收:用新 imtreed 在 1.6GB 库启动并覆盖一次 24h 备份窗口,实测 AUTH/MSG p95/max、manifest 延迟与 offsite/restore 对账;原型已测,产品镜像尚未重复
+- [x] 冷备长库产品级验收(启动/备份窗口,2026-12-14):新 imtreed 在 1.6GB 库副本上备份 3m57s、manifest 在其后 4m14s 完成;期间 300 次 AUTH 循环 p95 159ms/max 198ms(5 个启动期 CONN 错误,备份中无阻塞)
+- [ ] 冷备 offsite/restore 与收尾快照验收:48h 复跑的 48h 末尾快照 `imtree-20261214-165654.db` 已生成 1.5G,但 manifest 未落(进程收尾时被终止;`imtreed.log` 无该次“备份完成”),offsite.sh 会因缺 manifest 拒绝;需修收尾等待逻辑并用 1.6GB 快照跑 offsite+restore-drill
 - [x] SQLite 调优评估(2026-12-14):当前 Q8 PRAGMA(WAL/NORMAL/64MB journal/4K page)已覆盖关键项;48h p95 1.2~1.4ms、0 重启,不做全局 cache/mmap/checkpoint 调优;候选与复评估条件见 `docs/SQLITE-TUNING.md`
 - [ ] 资源转发测试补齐(2026-12-14 审计):核心链路已有 `journeys.py` J3(WebDAV 穿云)/J4(LAN 直传)/J5(8 流交错)、`resource_lifecycle.py` 17/17、`daemon_smoke.py` 15/15 和 api/noded/sharewebdav 单测;但 48h soak 只探 `/v1/services` 与文件云盘,没有持续 STREAM/WebDAV 数据面负载;`redteam_black` 的 `/proxy/*` 三轴鉴权因未起 node 只覆盖 B12;也缺真实跨机 LAN 验收。补:长负载转发、起 node 的代理鉴权攻击、跨机 LAN/ECS 路径
 - [x] 审计新 48h 的 24h 备份窗口:file_cycle 47/47 `ok=true`、p95 平稳、备份完成未触发 AUTH 失败;仍需产品侧修冷备阻塞,并复核 `INDEXED BY` vs `(conv_id,client_msg_id,seq)` 复合索引
