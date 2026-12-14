@@ -305,3 +305,12 @@ ECS(已保留):
   PING/后台线程的少量读;查询计划和单条 2.5s 的客户端耗时相互印证。
 - **未做 pprof/heap**:没有给 `/healthz` 加 pprof;RSS 摆动的原因(Go GC/
   SQLite 页缓存)未做堆剖析,但本次 p95 根因不需要它。
+
+## 10. 复跑结果(2026-12-14)
+
+复跑已于 2026-12-14 17:06 完成,主测试通过:48.16h、3,455,837 条 ACK、
+0 duplicate、0 数据丢失、0 imtreed 重启、p95 1.2~1.4ms(最大 4.4ms)、
+`integrity_check=ok`、外键 0 违规;终检 audit 首次 401 是启动 admin token
+过期,重新登录复检 `chain_ok=true`(278 条),已修 `scripts/soak/soak.py`
+终检重登。详见 `docs/SOAK-48H-RESULT-2026-12-14.md`;遗留项仍以 §9 为准,
+其中冷备阻塞产品路径仍未修。

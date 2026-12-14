@@ -33,13 +33,14 @@
 - [x] 取证 23 项 → 全 PASS(审计链可验/可定位篡改、删除残留、配额守恒)
 - [x] 需求追溯矩阵 250 行(docs/TRACEABILITY.md),缺口清单与修订记录在内
 - [x] 压测(2C1.6G 画像):100 连接/20 msg/s p95≈26ms;发现并修复 argon2 并发内存爆炸 —— docs/VERIFY-LOAD.md
-- [ ] 长稳 48h soak(需占用机器,单独安排)
-  - 2026-12-12 第一轮(ECS 2C1.6G,40 常连/20 msg/s)跑至 25h:发现 p95 随会话消息数线性恶化(2ms→3.2s),根因为 `InsertMessage` 幂等探测未走 `ix_messages_client_msg`,按 conv_id 主键扫描 7 万行/单条 45k 页读;已改为 `INDEXED BY` 并补 EXPLAIN 回归,705MB 库复测单条 2.5s→3.6ms、10 客户端 p95 3.3ms
-  - 同日 24h 备份后 `file_cycle` 超时未捕获 → soak 退出/systemd 重启循环;每轮启动 `VACUUM INTO` 鉴权超时,失败半截备份累积 281 个/35G 撑满磁盘。已补备份失败清理、soak 云盘/续期/节点异常捕获与启动登录重试;证据在 ECS `data/evidence-attempt1/`
-  - 2026-12-12 16:56 已用修复后二进制/脚本重新起跑 48h(40 常连/20 msg/s),结束约 12-14 16:56
-  - 完整现象/证据/未修复项见 `docs/INCIDENT-2026-12-12-SOAK.md`(供后续强模型审计)
+- [x] 长稳 48h soak(ECS 2C1.6G,40 常连/20 msg/s;2026-12-14 完成,主测试通过)
+  - 2026-12-12 第一轮跑至 25h 发现 p95 随会话消息数线性恶化(2ms→3.2s),根因是幂等探测按 conv_id 全扫;修复后 705MB 库单条 2.5s→3.6ms、10 客户端 p95 3.3ms
+  - 同日 24h 备份期间 `file_cycle` 超时未捕获 → soak 退出/systemd 重启循环,失败半截备份累积 281 个/35G 撑满磁盘;已补备份失败清理、异常捕获与启动登录重试
+  - 2026-12-14 复跑 48.16h:发送/ACK 3,455,837、dups 0、0 数据丢失、0 imtreed 重启;p95 1.2~1.4ms(最大 4.4ms);integrity ok、FK 0;24h/48h 冷备完成,file cycle 47/47 成功
+  - 终检 audit 首次 401 是启动 token 过期(2h TTL),重新登录复检 `chain_ok=true`;已修终检重登;原始摘要与新复检见 `workspace/soak48/`
+  - 完整记录:`docs/SOAK-48H-RESULT-2026-12-14.md`;首轮事故/证据:`docs/INCIDENT-2026-12-12-SOAK.md`
 - [ ] 冷备不阻塞写/鉴权:当前 `VACUUM INTO` 走写连接,大库启动/24h 备份期间 AUTH/HTTP 可超时;soak 已用重试兜底,产品侧待评估只读连接、SQLite backup API 或延后启动备份
-- [ ] 审计新 48h 的 24h 备份窗口:file_cycle 是否仍 `ok=false`、AUTH 是否超时、p95 是否平稳;并复核 `INDEXED BY` vs `(conv_id,client_msg_id,seq)` 复合索引
+- [x] 审计新 48h 的 24h 备份窗口:file_cycle 47/47 `ok=true`、p95 平稳、备份完成未触发 AUTH 失败;仍需产品侧修冷备阻塞,并复核 `INDEXED BY` vs `(conv_id,client_msg_id,seq)` 复合索引
 - [x] 心跳 PING→PONG 回归测试:节点 `internal/noded/heartbeat_test.go`、引擎 `pkg/imtreeclient/heartbeat_test.go`(2026-11-12;此前两端都漏,会话每 45 秒被拆)
 - [x] `imtree-node` 读 JSON 配置文件(`-config` / `IMTREE_NODE_CONFIG` / `$XDG_CONFIG_HOME/imtree/node.json`),优先级 flag > env > 文件
 - [ ] 真机验证:Windows 命名管道、Android 产物、浏览器端联调
@@ -196,4 +197,4 @@
 - [x] 后端 `Principal` 类型收口:新增 internal/principal(Parse/ParseOrUser/Same/RegistryKeys),收口 api/store/adminapi 全部非测试调用点(2026-12-10)
 - [x] SQLite 迁移版本表统一收口:12 个 `migrate*` 收口到 `schema_migrations`(版本 1..12,重建类带结构 Verify 与外键闸门;2026-12-10)
 - [x] 按会话列附件接口 `GET /v1/convs/{id}/files`(成员鉴权、已删文件/已撤回消息过滤、kind/q 过滤、seq 游标分页;2026-12-10)
-- [ ] 真机与生产路径验收:ECS 公网 IP 证书(S1)热加载、Windows 命名管道实测、48h 长稳 soak
+- [ ] 真机与生产路径验收:ECS 公网 IP 证书(S1)热加载、Windows 命名管道实测(48h 长稳 soak 已通过 2026-12-14)
