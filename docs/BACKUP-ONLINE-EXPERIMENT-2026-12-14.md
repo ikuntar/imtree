@@ -97,3 +97,14 @@ ECS:
 - 测试库副本/目标文件已清理;原始 48h 数据仍在 `/opt/imtree-soak/data/`
 
 测试工具:`workspace/backupbench/main.go`(临时实验,未提交)。
+
+## 6. 已落地(2026-12-14)
+
+- `internal/store/store.go`:新增 `OpenReadOnly()`(`mode=ro`,独立 1 连接)。
+- `cmd/imtreed/main.go`:冷备 `VACUUM INTO` 走该只读连接,不再用 `db.ExecRaw`;
+  `BuildManifest`/`integrity_check` 移入独立 worker,备份完成先发布快照。
+- `internal/store/readonly_test.go`:覆盖只读连接可 VACUUM、不可写源库、
+  目标可独立打开。
+- 空库启动集成:日志顺序为 `备份完成` → `manifest 完成`;待补 1.6GB
+  产品镜像启动/24h 窗口验收(见 TASKS)。
+
