@@ -40,6 +40,7 @@
   - 终检 audit 首次 401 是启动 token 过期(2h TTL),重新登录复检 `chain_ok=true`;已修终检重登;原始摘要与新复检见 `workspace/soak48/`
   - 完整记录:`docs/SOAK-48H-RESULT-2026-12-14.md`;首轮事故/证据:`docs/INCIDENT-2026-12-12-SOAK.md`
 - [ ] 冷备不阻塞写/鉴权:当前 `VACUUM INTO` 走写连接,大库启动/24h 备份期间 AUTH/HTTP 可超时;soak 已用重试兜底,产品侧待评估只读连接、SQLite backup API 或延后启动备份
+- [ ] 资源转发测试补齐(2026-12-14 审计):核心链路已有 `journeys.py` J3(WebDAV 穿云)/J4(LAN 直传)/J5(8 流交错)、`resource_lifecycle.py` 17/17、`daemon_smoke.py` 15/15 和 api/noded/sharewebdav 单测;但 48h soak 只探 `/v1/services` 与文件云盘,没有持续 STREAM/WebDAV 数据面负载;`redteam_black` 的 `/proxy/*` 三轴鉴权因未起 node 只覆盖 B12;也缺真实跨机 LAN 验收。补:长负载转发、起 node 的代理鉴权攻击、跨机 LAN/ECS 路径
 - [x] 审计新 48h 的 24h 备份窗口:file_cycle 47/47 `ok=true`、p95 平稳、备份完成未触发 AUTH 失败;仍需产品侧修冷备阻塞,并复核 `INDEXED BY` vs `(conv_id,client_msg_id,seq)` 复合索引
 - [x] 心跳 PING→PONG 回归测试:节点 `internal/noded/heartbeat_test.go`、引擎 `pkg/imtreeclient/heartbeat_test.go`(2026-11-12;此前两端都漏,会话每 45 秒被拆)
 - [x] `imtree-node` 读 JSON 配置文件(`-config` / `IMTREE_NODE_CONFIG` / `$XDG_CONFIG_HOME/imtree/node.json`),优先级 flag > env > 文件
