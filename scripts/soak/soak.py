@@ -826,7 +826,14 @@ def main() -> None:
 
     log("运行结束,执行终检")
     counts = load.counts()
-    final = final_checks(admin["access_token"], counts["acked"], counts["sent"])
+    # admin token 最初是在启动时取得的,48h 后 access TTL(2h)必然过期;
+    # 终检前重新登录,否则 audit 会误报 401/chain_ok=false(本次首轮复跑即如此)。
+    final_admin = admin
+    try:
+        final_admin = http_login_retry(ADMIN[1], ADMIN[2], "soak-admin-final")
+    except Exception as e:
+        log(f"!! 终检管理员登录失败,沿用旧 token: {e}")
+    final = final_checks(final_admin["access_token"], counts["acked"], counts["sent"])
     final["sent"] = counts["sent"]
     summary = {"start_ts": int(start_ts), "end_ts": int(now()),
                "duration_h": round((now() - start_ts) / 3600, 2),
