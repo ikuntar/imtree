@@ -152,6 +152,24 @@ func (d *DB) ExecRaw(ctx context.Context, query string, args ...any) (sql.Result
 // 业务写一律走 InTx 保单写队列语义)。
 func (d *DB) RawDB() *sql.DB { return d.writer }
 
+// OpenReadOnly 打开一条独立的只读连接(mode=ro),专供在线冷备
+// VACUUM INTO 使用。它不占 writer 的单写队列;VACUUM INTO 只写目标文件,
+// 源库只读即可(2026-12-14 1.6GB 实测)。
+func (d *DB) OpenReadOnly() (*sql.DB, error) {
+	dbPath := filepath.Join(d.cfg.DataDir, d.cfg.DB.Filename)
+	dsn := fmt.Sprintf("file:%s?mode=ro&_busy_timeout=%d", dbPath, d.cfg.DB.BusyTimeoutMs)
+	ro, err := sql.Open(driverName, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: 打开冷备只读连接: %w", err)
+	}
+	ro.SetMaxOpenConns(1)
+	if err := ro.Ping(); err != nil {
+		_ = ro.Close()
+		return nil, fmt.Errorf("store: 冷备只读连接不可用: %w", err)
+	}
+	return ro, nil
+}
+
 // ReadDB 暴露只读连接池(审计导出/全链校验等旁路面用;不承载业务写)。
 // 写路径仍必须走 InTx,以保单写队列语义。
 func (d *DB) ReadDB() *sql.DB { return d.reader }

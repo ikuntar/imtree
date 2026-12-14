@@ -279,14 +279,31 @@ func run() error {
 	// 定时冷备:VACUUM INTO 快照,滚动保留 cfg.Backup.KeepCopies 份(默认 7),
 	// 周期 cfg.Backup.EveryHours(默认 24h)。两者 E-5C 前硬编码在 main,现读 config
 	// (0=用默认,负值 Validate 已拒)。
+	// VACUUM 走独立只读连接,不占业务 writer;manifest/integrity 由单独 worker
+	// 异步处理,避免 1.6GB 备份的完整性校验拖住 AUTH/消息(2026-12-14 实测)。
+	manifestCh := make(chan string, 2)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		for {
+			select {
+			case p := <-manifestCh:
+				if m, merr := backup.BuildManifest(p); merr != nil {
+					logger.Warn("manifest 生成失败", "path", p, "err", merr)
+				} else if werr := backup.WriteManifest(p+".manifest.json", m); werr != nil {
+					logger.Warn("manifest 写入失败", "path", p, "err", werr)
+				} else {
+					logger.Info("manifest 完成", "path", p)
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 	// 经 bgWG 纳管,关停时同 GC 一起被同步等待。
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
-		exec := func(c context.Context, q string, args ...any) error {
-			_, err := db.ExecRaw(c, q, args...) // VACUUM INTO 须裸执行(store.ExecRaw)
-			return err
-		}
 		dest := filepath.Join(cfg.DataDir, "backups")
 		every := time.Duration(cfg.Backup.EveryHours) * time.Hour
 		if every <= 0 {
@@ -297,19 +314,30 @@ func run() error {
 			keep = 7 // PARAMS 默认保留 7 份
 		}
 		run := func() {
+			ro, err := db.OpenReadOnly()
+			if err != nil {
+				logger.Warn("冷备只读连接失败", "err", err)
+				return
+			}
+			exec := func(c context.Context, q string, args ...any) error {
+				_, e := ro.ExecContext(c, q, args...)
+				return e
+			}
 			p, err := backup.Do(ctx, exec, dest, time.Now())
+			_ = ro.Close()
 			if err != nil {
 				logger.Warn("备份失败", "err", err)
 				return
 			}
-			// 伴随 manifest(sha256+表行数+integrity_check),供 offsite.sh/恢复演练对账
-			if m, merr := backup.BuildManifest(p); merr != nil {
-				logger.Warn("manifest 生成失败", "err", merr)
-			} else if werr := backup.WriteManifest(p+".manifest.json", m); werr != nil {
-				logger.Warn("manifest 写入失败", "err", werr)
-			}
 			n, _ := backup.Prune(dest, keep)
 			logger.Info("备份完成", "path", p, "pruned", n)
+			// manifest 是旁路对账件,不阻塞备份 goroutine;队列满时跳过本轮,
+			// 下一轮会生成最新快照的 manifest。
+			select {
+			case manifestCh <- p:
+			default:
+				logger.Warn("manifest 队列满,本轮跳过", "path", p)
+			}
 		}
 		run() // 启动即首备
 		t := time.NewTicker(every)
