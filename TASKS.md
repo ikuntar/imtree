@@ -203,3 +203,4 @@
 - [x] SQLite 迁移版本表统一收口:12 个 `migrate*` 收口到 `schema_migrations`(版本 1..12,重建类带结构 Verify 与外键闸门;2026-12-10)
 - [x] 按会话列附件接口 `GET /v1/convs/{id}/files`(成员鉴权、已删文件/已撤回消息过滤、kind/q 过滤、seq 游标分页;2026-12-10)
 - [ ] 真机与生产路径验收:ECS 公网 IP 证书(S1)热加载、Windows 命名管道实测(48h 长稳 soak 已通过 2026-12-14)
+- [ ] 服务扫码临时访问(设计完成,未实现):一次性 `qr_tickets`(只存 hash、短 TTL、原子核销、审计),login ticket 换 L2 会话;HTTP/WebDAV 用 `/proxy` 服务 cookie,TCP/SSH 只走 Android 深链。契约见前端 `docs/QR-TEMPORARY-ACCESS-2026-12-15.md`
