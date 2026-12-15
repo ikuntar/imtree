@@ -45,7 +45,7 @@ type GrantRow struct {
 
 // grantPerms grants.perm 白名单(与 DDL CHECK 一致)。
 var grantPerms = map[string]bool{
-	"svc:connect": true, "msg:send": true,
+	"svc:connect": true, "svc:forward": true, "msg:send": true,
 	"file:read": true, "file:write": true, "dav:mount": true,
 }
 

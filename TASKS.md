@@ -203,4 +203,4 @@
 - [x] SQLite 迁移版本表统一收口:12 个 `migrate*` 收口到 `schema_migrations`(版本 1..12,重建类带结构 Verify 与外键闸门;2026-12-10)
 - [x] 按会话列附件接口 `GET /v1/convs/{id}/files`(成员鉴权、已删文件/已撤回消息过滤、kind/q 过滤、seq 游标分页;2026-12-10)
 - [ ] 真机与生产路径验收:ECS 公网 IP 证书(S1)热加载、Windows 命名管道实测(48h 长稳 soak 已通过 2026-12-14)
-- [ ] 服务扫码临时访问(设计完成,未实现):完整方案见前端 `docs/TEMP-FORWARD-DESIGN-2026-12-15.md`——`svc:forward` 迁移、`temp_shares`/`temp_sessions`、agent 凭证、`/s` 落地页、`/proxy` cookie、活跃流撤销、审计 `temp_forward_*`;登录二维码另见 `docs/QR-TEMPORARY-ACCESS-2026-12-15.md`
+- [ ] 服务扫码临时访问（**后端第一阶段已落地**：v13 `svc:forward` 迁移、v14 `temp_shares`/`temp_sessions`、`POST/GET/DELETE /v1/temp-shares`、`inspect`/`redeem`、agent token、`/s` 落地页、`/proxy` 唯一 cookie + 严格路径校验、内存授权缓存、`CloseByShare` + grant 级联、审计；**剩余**：前端二维码/临时分享管理 UI、Android `imtree://share` 仅转发模式、接收方 stop、conv/用户停用级联、真实服务端到端验收）——完整方案见前端 `docs/TEMP-FORWARD-DESIGN-2026-12-15.md`；登录二维码见 `docs/QR-TEMPORARY-ACCESS-2026-12-15.md`

@@ -377,7 +377,7 @@ CREATE TABLE grants (
   principal  TEXT NOT NULL,                     -- user:<id> / agent:<id> / conv:<id>(三形态,见上)
   resource   TEXT NOT NULL,                     -- 资源标识(svc:/share:/file:/conv:)
   perm       TEXT NOT NULL
-             CHECK (perm IN ('svc:connect','msg:send','file:read','file:write','dav:mount')),
+             CHECK (perm IN ('svc:connect','svc:forward','msg:send','file:read','file:write','dav:mount')),
              -- Q11 scope 白名单,DDL 级硬约束,拒未知
   exp        INTEGER NOT NULL,                  --  unixepoch;L1 15min~2h,agent≤1h
   jti        TEXT NOT NULL,                     -- 凭证唯一 id(撤销黑名单键)
@@ -397,6 +397,46 @@ CREATE INDEX idx_grants_resource ON grants(resource, perm);          -- 资源�
 -- 「我签发的」视图(GET /v1/grants,含 conv: 行以支持签发者撤销)此前无支撑索引,
 -- 走全表扫 + 排序(2026-10-17 复核补,只增)。
 CREATE INDEX idx_grants_issued_by ON grants(issued_by, exp);
+
+-- ----------------------------------------------------------------------------
+-- temp_shares / temp_sessions —— 临时服务转发（独立于 grants，访客不写 grants）
+-- 一次性 ticket 只存 hash；一次分享可签发一个短时会话（浏览器 cookie 或 App
+-- agent 身份）。授权由 TempForwardAuthorizer 校验，访问 `/proxy` 走内存缓存。
+-- ----------------------------------------------------------------------------
+CREATE TABLE temp_shares (
+  id                    TEXT PRIMARY KEY,
+  issuer_user_id        TEXT NOT NULL,
+  service_owner_user_id TEXT NOT NULL,
+  service_id            TEXT NOT NULL,
+  ticket_hash           TEXT NOT NULL UNIQUE,
+  mode                  TEXT NOT NULL CHECK (mode IN ('browser','app','both')),
+  forward_grant_id      TEXT,
+  expires_at            INTEGER NOT NULL,
+  max_uses              INTEGER NOT NULL DEFAULT 1,
+  used_count            INTEGER NOT NULL DEFAULT 0,
+  revoked               INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1)),
+  revoked_at            INTEGER,
+  revoked_by            TEXT,
+  revoked_reason        TEXT,
+  created_at            INTEGER NOT NULL,
+  last_used_at          INTEGER
+);
+CREATE INDEX ix_temp_shares_issuer ON temp_shares(issuer_user_id, expires_at);
+CREATE INDEX ix_temp_shares_service ON temp_shares(service_id, expires_at);
+CREATE INDEX ix_temp_shares_grant ON temp_shares(forward_grant_id);
+CREATE TABLE temp_sessions (
+  id           TEXT PRIMARY KEY,
+  share_id     TEXT NOT NULL REFERENCES temp_shares(id) ON DELETE CASCADE,
+  kind         TEXT NOT NULL CHECK (kind IN ('browser','app')),
+  token_hash   TEXT UNIQUE,
+  agent_id     TEXT UNIQUE,
+  expires_at   INTEGER NOT NULL,
+  revoked      INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1)),
+  revoked_at   INTEGER,
+  created_at   INTEGER NOT NULL,
+  last_seen_at INTEGER
+);
+CREATE INDEX ix_temp_sessions_share ON temp_sessions(share_id);
 
 -- ----------------------------------------------------------------------------
 -- invites —— PARAMS Q10 逐字段(DESIGN §7 未列;§8"管理员发邀请码":

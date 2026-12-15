@@ -251,6 +251,7 @@ func run() error {
 	svcReg := services.NewRegistry()
 	apiSrv.SetServices(svcReg)
 	apiSrv.SetStreams(api.NewStreamRouter())
+	apiSrv.SetTempShares(db) // 临时转发会话缓存（访客不写 grants）
 	apiSrv.SetRequireNodeMTLS(true)
 	// Q15 三层字节限速:单流 1MB/s、用户 2MB/s 取 bwlimit 默认;节点档(L3)速率
 	// 改读配置 cfg.BWLimit.NodeBulkBps(= 出口标称 × 80%,PARAMS Q15),不再用包内
@@ -455,7 +456,7 @@ func run() error {
 	mux.Handle("/ws", wsSrv.Handler())
 	// 管理/口令 REST(L1/建号/邀请/账号自助/grants,§8/§3.5)。
 	// grants 资源属主查询=服务注册表 Entry.Owner;授权持久面=store.DB。
-	mux.Handle("/v1/", adminapi.NewHandler(authSvc, db,
+	adminH := adminapi.NewHandler(authSvc, db,
 		adminapi.WithServiceOwnerLookup(func(resource string) (string, bool) {
 			sid := strings.TrimPrefix(resource, "svc:")
 			if ent, ok := svcReg.Lookup(sid); ok {
@@ -477,7 +478,12 @@ func run() error {
 		adminapi.WithSessionKicker(apiSrv.Registry()), // 管理端停用/踢线立即断连(§3.4)
 		adminapi.WithAudit(auditor),                   // Q9:管理面操作落审计 + GET /v1/admin/audit 查询面
 		adminapi.WithLimiter(lim),                     // 补线:/v1/* 端点防刷(KindHTTP,按操作者)
-	))
+		adminapi.WithTempShareStore(db),
+		adminapi.WithTempAgentIssuer(authSvc),
+		adminapi.WithTempShareCloser(apiSrv),
+	)
+	mux.Handle("/v1/", adminH)
+	mux.HandleFunc("GET /s", adminH.LandingPage) // 临时分享落地页(服务器地址 /s#ticket)
 
 	// 超时策略(审计 L-4):此前只有 ReadHeaderTimeout,慢速 body/坏客户端可长期
 	// 占用连接与 goroutine。ReadTimeout 覆盖「头+body」总读取时长(客户端上传

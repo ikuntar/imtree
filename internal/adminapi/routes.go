@@ -61,11 +61,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// ①c 临时转发访客入口：ticket 即一次性凭证，无需登录（严格按来源 IP 限速）。
+	if rest == "temp-shares/inspect" {
+		h.inspectTempShare(w, r)
+		return
+	}
+	if rest == "temp-shares/redeem" {
+		h.redeemTempShare(w, r)
+		return
+	}
+
 	// ② 用户自助面:自己的 L2 token 即可,不要求 admin 角色。
 	if rest == "devices" || strings.HasPrefix(rest, "devices/") || rest == "password" ||
 		rest == "grants" || strings.HasPrefix(rest, "grants/") || rest == "shares" ||
 		strings.HasPrefix(rest, "shares/") ||
 		rest == "convs" || strings.HasPrefix(rest, "convs/") ||
+		rest == "temp-shares" || strings.HasPrefix(rest, "temp-shares/") ||
 		rest == "me" || rest == "users" || rest == "logout" || rest == "auth/l1" ||
 		rest == "services" {
 		uid, deviceID, e := h.requireUser(r)
@@ -89,6 +100,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.revokeDevice(w, r, uid, deviceID, id)
 		case rest == "grants" || strings.HasPrefix(rest, "grants/"):
 			h.handleGrants(w, r, uid, strings.TrimPrefix(rest, "grants"))
+		case rest == "temp-shares":
+			switch r.Method {
+			case http.MethodGet:
+				h.listTempShares(w, r, uid)
+			case http.MethodPost:
+				h.createTempShare(w, r, uid)
+			default:
+				writeJSON(w, http.StatusMethodNotAllowed, errEnvelope{
+					Error: newErr(ErrMethodNotAllowed, "method must be GET|POST, got %s", r.Method)})
+			}
+		case strings.HasPrefix(rest, "temp-shares/"):
+			id := strings.TrimPrefix(rest, "temp-shares/")
+			if !validID(id) || strings.Contains(id, "/") {
+				writeErr(w, newErr(CodeBadRequest, "temp share id 非法"))
+				return
+			}
+			if r.Method != http.MethodDelete {
+				writeJSON(w, http.StatusMethodNotAllowed, errEnvelope{
+					Error: newErr(ErrMethodNotAllowed, "method must be DELETE, got %s", r.Method)})
+				return
+			}
+			h.revokeTempShare(w, r, uid, id)
 		case rest == "shares":
 			h.listShares(w, r, uid)
 		case strings.HasPrefix(rest, "shares/"):

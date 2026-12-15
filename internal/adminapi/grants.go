@@ -130,8 +130,8 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 		if req.Perm == "" {
 			req.Perm = "svc:connect"
 		}
-		if req.Perm != "svc:connect" {
-			writeErr(w, newErr(CodeBadRequest, "服务授权 perm 仅支持 svc:connect"))
+		if req.Perm != "svc:connect" && req.Perm != "svc:forward" {
+			writeErr(w, newErr(CodeBadRequest, "服务授权 perm 仅支持 svc:connect / svc:forward"))
 			return
 		}
 	case isShare:
@@ -294,10 +294,29 @@ func (h *Handler) revokeGrant(w http.ResponseWriter, r *http.Request, uid, id st
 		writeErr(w, newErr(ErrInternal, "grants 面未装配"))
 		return
 	}
-	done, found, err := gs.RevokeGrant(r.Context(), id, uid)
+	var (
+		done, found bool
+		shareIDs    []string
+		err         error
+	)
+	if c, ok := gs.(interface {
+		RevokeGrantCascade(ctx context.Context, id, issuedBy string, now int64) (bool, bool, []string, error)
+	}); ok {
+		done, found, shareIDs, err = c.RevokeGrantCascade(r.Context(), id, uid, h.now().Unix())
+	} else {
+		done, found, err = gs.RevokeGrant(r.Context(), id, uid)
+	}
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "撤销授权: %v", err))
 		return
+	}
+	for _, sid := range shareIDs {
+		if h.tempCloser != nil {
+			h.tempCloser.CloseByShare(sid)
+		}
+		h.auditOpDetail(uid, audit.ActionTempForwardRevoke, "temp_share:"+sid, map[string]any{
+			"share_id": sid, "by_role": "owner", "reason": "forward_grant_revoked", "grant_id": id,
+		}, true)
 	}
 	// 审计(Q9:撤销授权=权限回收,安全事件必录)。幂等未命中(revoked=false)也记:
 	// 「谁尝试撤了哪个 id」本身是安全观测面,不因目标已不存在而丢失。

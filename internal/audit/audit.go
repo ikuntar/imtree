@@ -55,6 +55,11 @@ const (
 	ActionConvFreeze     = "conv_freeze"
 	ActionConvUnfreeze   = "conv_unfreeze"
 	ActionConvDissolve   = "conv_dissolve"
+	// 临时服务转发（独立于 grants；访客不写 grants）：签发/打开/拒绝/撤销。
+	ActionTempForwardIssue  = "temp_forward_issue"
+	ActionTempForwardOpen   = "temp_forward_open"
+	ActionTempForwardDenied = "temp_forward_denied"
+	ActionTempForwardRevoke = "temp_forward_revoke"
 )
 
 // ErrNotSecurity 拒绝删除安全事件(Q9:绝不静默删安全事件)。

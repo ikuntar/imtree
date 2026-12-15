@@ -19,6 +19,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"time"
 
@@ -68,6 +69,7 @@ type streamBinding struct {
 	provider  services.Provider
 	cliRID    uint32
 	provRID   uint32
+	shareID   string // 临时转发来源(空=普通流；撤销时 CloseByShare 据此断流)
 	// ---- 网关内部拨号的附加落点(client==nil 时启用,见 httpproxy.go)----
 	// 网关自己作为发起端(HTTP 七层代理)时没有客户端会话可投递:提供方腿的
 	// DATA/CLOSE 交 sink,STREAM_OPEN 的 ACK/ERR 交 openAck。client!=nil 的
@@ -168,6 +170,13 @@ func (s *Server) SetStreamAuthorizer(a StreamAuthorizer) {
 // Authenticator 填 AuthResult.DevicePubkey(见 doc.go):auth 适配器提供后本路径
 // 自动启用,当前 auth_adapter 未填=空,故 cnf 绑定授权暂按「拒」处理(明示降级)。
 func (s *Server) canConnect(userID, devicePubkey string, ent *services.Entry) bool {
+	// 临时访客(App agent token)：只按 temp_sessions 授权，不查 grants；
+	// 命中缓存为 O(1)，未命中才读一次 temp 表。
+	if s.temp != nil && strings.HasPrefix(userID, "agent:") && ent != nil {
+		if s.temp.allowAgent(context.Background(), userID, ent.ID, ownerBare(ent.Owner)) {
+			return true
+		}
+	}
 	if s.streams != nil && s.streams.authz != nil {
 		// 显式授权器(ACL/上层实现)自行决定策略;其接口不含设备维度,
 		// 故 cnf 绑定语义不在此分支生效(需上层自行扩展)。
@@ -744,6 +753,7 @@ func (srv *Server) bindStreamOpen(sess *Session, f *frame.Frame, p frame.StreamO
 	srv.streams.bind(&streamBinding{
 		streamID: *p.StreamID, serviceID: *p.ServiceID, client: sess, provider: ent.Provider,
 		cliRID: f.RID, provRID: prid,
+		shareID: srv.tempShareFor(sess.UserID(), *p.ServiceID),
 	})
 	// 转发 STREAM_OPEN 给提供方:帧头 RID 改写为 prid(载荷一字节不动);
 	// 帧被多处共享 → 拷贝帧,严禁原地改。

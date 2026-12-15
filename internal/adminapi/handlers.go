@@ -72,6 +72,11 @@ type Handler struct {
 	acct     AccountAdmin       // 账号治理面(nil=回退 h.cred 类型断言)
 	ukicker  UserKicker         // 按用户踢线面(nil=不即时断连)
 	uekicker UserExceptKicker   // 按用户踢线(保留指定设备)
+	// 临时服务转发（独立于 grants；见 temp_options.go）
+	tempShares    TempShareStore  // 持久面(nil=端点 503)
+	tempCloser    TempShareCloser // 活跃流关闭钩子(nil=只撤库)
+	tempAgent     TempAgentIssuer // App 临时 agent 凭证签发器
+	tempPublicURL TempPublicURLFunc
 }
 
 // NewHandler 装配;cred 为 *auth.Service(或其方法子集实现),users 为 *store.DB;

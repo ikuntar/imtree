@@ -67,6 +67,9 @@ var migrations = []migration{
 	{Version: 11, Name: "migrateChangeRev", Up: migrateChangeRev},
 	{Version: 12, Name: "migrateDevicesCompositePK", Up: migrateDevicesCompositePK,
 		Verify: devicesCompositePKApplied, DisableForeignKeys: true},
+	{Version: 13, Name: "migrateGrantsSvcForward", Up: migrateGrantsSvcForward,
+		Verify: grantsSvcForwardApplied, DisableForeignKeys: true},
+	{Version: 14, Name: "migrateTempForwardTables", Up: migrateTempForwardTables},
 }
 
 // applyMigrations 建簿记表并按序补齐未记录版本(详见文件头)。

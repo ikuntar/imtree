@@ -83,6 +83,7 @@ const (
 	ctxKeyService ctxKey = iota
 	ctxKeyPath
 	ctxKeyPrincipal
+	ctxKeyTempShare
 )
 
 // HTTPProxy 网关侧 HTTP 七层代理(§5.2)。零值不可用,用 NewHTTPProxy 构造。
@@ -200,14 +201,48 @@ func (p *HTTPProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeProxyStatus(w, http.StatusServiceUnavailable)
 		return
 	}
-	if p.verify == nil { // 未装配凭证校验:拒绝服务而不是裸奔
+	if p.verify == nil && (p.srv == nil || p.srv.temp == nil) { // 未装配凭证校验:拒绝服务而不是裸奔
 		log.Printf("httpproxy: 未注入 VerifyAccess 接线,拒绝 %s %s", r.Method, r.URL.Path)
 		writeProxyStatus(w, http.StatusServiceUnavailable)
 		return
 	}
 
-	principal, err := p.principal(r)
-	if err != nil {
+	// 临时访客 cookie 分支：无 Authorization 时按每 share 唯一 cookie 名查
+	// temp_sessions；cookie 值只是不透明 token，服务端按值查，绝不按名字推断服务。
+	svc, rest, ok := splitProxyPath(r.URL.Path)
+	if !ok || !validProxyRawPath(r) {
+		writeProxyStatus(w, http.StatusNotFound)
+		return
+	}
+	var (
+		principal  string
+		tempShare  string
+		authErr    error
+		isTempAuth bool
+	)
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		principal, authErr = p.principal(r)
+	} else if p.srv.temp != nil {
+		for _, c := range r.Cookies() {
+			sid, ok := tempCookieShareID(c.Name)
+			if !ok || c.Value == "" {
+				continue
+			}
+			e, ok := p.srv.LookupBrowserSession(r.Context(), c.Value, svc)
+			if ok && e.ShareID == sid {
+				principal = "agent:tmp-browser-" + e.ShareID
+				tempShare = e.ShareID
+				isTempAuth = true
+				break
+			}
+		}
+		if !isTempAuth {
+			authErr = errProxyNoToken
+		}
+	} else {
+		authErr = errProxyNoToken
+	}
+	if authErr != nil || principal == "" {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="imtree"`)
 		writeProxyStatus(w, http.StatusUnauthorized)
 		return
@@ -228,22 +263,20 @@ func (p *HTTPProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	svc, rest, ok := splitProxyPath(r.URL.Path)
-	if !ok {
-		writeProxyStatus(w, http.StatusNotFound)
-		return
-	}
-
 	// 服务存在性 + 连接授权:与 STREAM_OPEN 同一判定(owner / grant / 成员)。
 	// 两者失败一律 404,响应体同为 "Not Found"——不泄露服务是否存在。
 	ent, found := p.srv.services.Lookup(svc)
-	if !found || !p.srv.canConnect(principal, "", ent) {
+	if !found || (!isTempAuth && !p.srv.canConnect(principal, "", ent)) {
 		writeProxyStatus(w, http.StatusNotFound)
 		return
 	}
-	// 只有 http/ws 服务流能承载七层 HTTP 转发;UDP 伪连接桥/其他协议类型
-	// 明确 502(而不是让浏览器等超时)。
+	// 只有 http/ws 服务流能承载七层 HTTP 转发; UDP 伪连接桥/其他协议类型
+	// 明确 502(而不是让浏览器等超时)。临时分享只允许 http（WebDAV 即 http）。
 	if ent.Proto != "http" && ent.Proto != "ws" {
+		writeProxyStatus(w, http.StatusBadGateway)
+		return
+	}
+	if isTempAuth && ent.Proto != "http" {
 		writeProxyStatus(w, http.StatusBadGateway)
 		return
 	}
@@ -257,6 +290,9 @@ func (p *HTTPProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx = context.WithValue(ctx, ctxKeyService, svc)
 	ctx = context.WithValue(ctx, ctxKeyPath, rest)
 	ctx = context.WithValue(ctx, ctxKeyPrincipal, principal)
+	if tempShare != "" {
+		ctx = context.WithValue(ctx, ctxKeyTempShare, tempShare)
+	}
 	p.rp.ServeHTTP(w, r.WithContext(ctx))
 }
 
@@ -282,10 +318,30 @@ func (p *HTTPProxy) principal(r *http.Request) (string, error) {
 	return principal, nil
 }
 
+// validProxyRawPath 拒绝编码分隔符/点段等非规范形态（根路径逃逸防护）。
+func validProxyRawPath(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	esc := r.URL.EscapedPath()
+	low := strings.ToLower(esc)
+	for _, bad := range []string{"%2f", "%5c", "%2e", "\\", "\x00"} {
+		if strings.Contains(low, bad) {
+			return false
+		}
+	}
+	return true
+}
+
 // splitProxyPath 把 /proxy/<service_id>/<path> 拆成 (service_id, "/path")。
-// service_id 允许含 ':'(如 node:web);缺 service_id 或前缀不符 → ok=false(404)。
+// 严格规范：service_id 只允许 [A-Za-z0-9][A-Za-z0-9:._-]*；禁止 '.'/'..' 段、
+// 空段（//）、反斜杠、NUL、控制字符；不接受越出服务根的路径。
 func splitProxyPath(p string) (svc, rest string, ok bool) {
-	if !strings.HasPrefix(p, proxyPrefix) {
+	if !strings.HasPrefix(p, proxyPrefix) || strings.ContainsAny(p, "\\\x00") {
+		return "", "", false
+	}
+	low := strings.ToLower(p)
+	if strings.Contains(low, "%2e") || strings.Contains(low, "%2f") || strings.Contains(low, "%5c") {
 		return "", "", false
 	}
 	tail := strings.TrimPrefix(p, proxyPrefix)
@@ -296,10 +352,53 @@ func splitProxyPath(p string) (svc, rest string, ok bool) {
 	if i := strings.IndexByte(tail, '/'); i >= 0 {
 		svc, rest = tail[:i], tail[i:]
 	}
-	if svc == "" {
+	if !validProxyServiceID(svc) {
 		return "", "", false
 	}
+	if rest == "" {
+		rest = "/"
+	}
+	if !strings.HasPrefix(rest, "/") {
+		return "", "", false
+	}
+	// 逐段检查：禁止 . / ..、空段（//）；允许末尾单个 '/'。
+	body := strings.TrimPrefix(rest, "/")
+	if strings.Contains(body, "//") {
+		return "", "", false
+	}
+	if body != "" {
+		trimmed := strings.TrimSuffix(body, "/")
+		for _, seg := range strings.Split(trimmed, "/") {
+			if seg == "" || seg == "." || seg == ".." {
+				return "", "", false
+			}
+			for _, c := range seg {
+				if c < 0x20 || c == 0x7f {
+					return "", "", false
+				}
+			}
+		}
+	}
 	return svc, rest, true
+}
+
+func validProxyServiceID(s string) bool {
+	if s == "" || len(s) > 200 || s == "." || s == ".." || strings.Contains(s, "..") {
+		return false
+	}
+	for i, c := range s {
+		if i == 0 {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+				return false
+			}
+			continue
+		}
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == ':' || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // writeProxyStatus 写状态码(响应体只给标准短语,不泄露内部原因)。
@@ -328,7 +427,10 @@ func (srv *Server) DialStream(ctx context.Context, serviceID, principal string) 
 		return nil, errProxySvcMissing
 	}
 	// devicePubkey 空:HTTP 数据面无设备维度,cnf 绑定类 grant 因此不放行。
-	if !srv.canConnect(principal, "", ent) {
+	// 临时 cookie 会话已由 LookupBrowserSession 校验，ctxKeyTempShare 非空时
+	// 不再走 grants/owner 判定（访客不写 grants）。
+	tempShare, _ := ctx.Value(ctxKeyTempShare).(string)
+	if tempShare == "" && !srv.canConnect(principal, "", ent) {
 		return nil, errProxySvcMissing
 	}
 	if !provAlive(ent) {
@@ -347,6 +449,7 @@ func (srv *Server) DialStream(ctx context.Context, serviceID, principal string) 
 	}
 
 	sid := fmt.Sprintf("gw-%d", gwStreamSeq.Add(1))
+	shareID := tempShare
 	readCtx, readCancel := context.WithCancel(context.Background())
 	c := &streamConn{
 		srv: srv, sid: sid, prid: prid, provider: ent.Provider,
@@ -356,7 +459,7 @@ func (srv *Server) DialStream(ctx context.Context, serviceID, principal string) 
 	ack := make(chan *frame.Frame, 1)
 	srv.streams.bind(&streamBinding{
 		streamID: sid, serviceID: serviceID, client: nil, provider: ent.Provider,
-		cliRID: prid, provRID: prid, sink: c.deliver, openAck: ack,
+		cliRID: prid, provRID: prid, sink: c.deliver, openAck: ack, shareID: shareID,
 	})
 	svc := serviceID
 	ent.Provider.Send(frame.MustJSONFrame(frame.TypeStreamOpen, prid, frame.StreamOpenPayload{
@@ -372,9 +475,12 @@ func (srv *Server) DialStream(ctx context.Context, serviceID, principal string) 
 			return nil, fmt.Errorf("httpproxy: 节点拒绝开流 %s(%s)", errCodeOf(f), serviceID)
 		}
 		// 审计(Q9:stream_open 属必录集)。HTTP 七层代理每请求开一条流,与帧面
-		// STREAM_OPEN 共用词表;detail 标注 via=http_proxy 便于区分来源(不含
-		// 请求路径/载荷,避免把浏览内容写进审计)。
-		srv.auditEvent(principal, audit.ActionStreamOpen, serviceID, `{"via":"http_proxy"}`, true)
+		// STREAM_OPEN 共用词表;detail 标注来源便于区分(不含请求路径/载荷)。
+		detail := `{"via":"http_proxy"}`
+		if shareID != "" {
+			detail = fmt.Sprintf(`{"via":"temp_forward","share_id":%q}`, shareID)
+		}
+		srv.auditEvent(principal, audit.ActionStreamOpen, serviceID, detail, true)
 		return c, nil
 	case <-ctx.Done():
 		c.Close()

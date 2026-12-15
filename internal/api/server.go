@@ -56,6 +56,8 @@ type Server struct {
 	// 启动装配期经 SetAttachmentsMax(config.Messages.AttachmentsMax) 注入,
 	// 运行期只读。
 	attachmentsMax int
+	// temp 临时转发授权缓存（SetTempShares 注入；nil=不启用）
+	temp *TempForwardAuthorizer
 	// retractWindow 作者撤回窗口(秒;G-14 拍板:作者 120 秒,管理员不受限)。
 	// 0=用 RetractWindowDefaultSecs;启动装配期 SetRetractWindow 注入,运行期只读。
 	retractWindow int64
