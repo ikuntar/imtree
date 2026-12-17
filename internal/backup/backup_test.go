@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -138,5 +139,36 @@ func TestDoRemovesPartialOnFailure(t *testing.T) {
 	}
 	if len(ents) != 0 {
 		t.Fatalf("失败后备份目录应无残留,实际 %d 个文件", len(ents))
+	}
+}
+
+func TestCleanupPartialsAndAtomicTarget(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "backups")
+	db, _ := newDB(t)
+	exec := func(ctx context.Context, q string, args ...any) error {
+		// 断言 Do 只往隐藏临时名 VACUUM,绝不直接写最终 imtree-*.db。
+		p := args[0].(string)
+		base := filepath.Base(p)
+		if !strings.HasPrefix(base, ".") || !strings.Contains(base, ".db.partial-") {
+			t.Fatalf("VACUUM 目标应为隐藏 partial,实际 %q", base)
+		}
+		_, err := db.ExecContext(ctx, q, args...)
+		return err
+	}
+	if _, err := Do(context.Background(), exec, dest, time.Date(2027, 4, 11, 10, 30, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	// 遗留半截临时文件应被清理,正式快照不动。
+	stale := filepath.Join(dest, ".imtree-20270410-000000.db.partial-123")
+	_ = os.WriteFile(stale, []byte("x"), 0o600)
+	if n := CleanupPartials(dest); n != 1 {
+		t.Fatalf("CleanupPartials=%d want 1", n)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("遗留 partial 应被删除: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "imtree-20270411-103000.db")); err != nil {
+		t.Fatalf("正式快照应存在: %v", err)
 	}
 }

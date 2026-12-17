@@ -21,8 +21,16 @@
 # 调度见 docs/BACKUP.md(ECS cron)。
 # ---------------------------------------------------------------------------
 set -euo pipefail
+umask 077
 
 fail() { echo "OFFSITE-FAIL: $*" >&2; exit 1; }
+
+# 防止 cron/手工同时跑两次 restic(锁文件路径可覆盖,不放仓库/备份目录里)。
+LOCK_FILE="${OFFSITE_LOCK:-/tmp/imtree-offsite.lock}"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK_FILE" || fail "无法打开锁文件 $LOCK_FILE"
+  flock -n 9 || fail "已有 offsite 备份在运行($LOCK_FILE)"
+fi
 
 : "${RESTIC_REPOSITORY:-}"
 : "${RESTIC_PASSWORD_FILE:-}"
@@ -50,8 +58,44 @@ latest="$(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'imtree-*.db' 2>/dev/null
 manifest="${latest}.manifest.json"  # 约定:<冷备文件名>.manifest.json
 [ -f "$manifest" ] || fail "缺少伴随清单 ${manifest}(应由 imtreed 备份定时器产出)"
 
+# 上传前本地对账:manifest 必须可解析、integrity_ok、sha256/size 与快照一致。
+command -v python3 >/dev/null 2>&1 || fail "缺 python3(用于快照/manifest 对账)"
+if ! verify_out="$(python3 - "$latest" "$manifest" 2>&1 <<'PY'
+import hashlib, json, os, sys
+db, mp = sys.argv[1], sys.argv[2]
+try:
+    with open(mp, encoding="utf-8") as fh:
+        m = json.load(fh)
+except Exception as e:
+    print("解析 manifest 失败: %s" % e)
+    sys.exit(1)
+if m.get("integrity_ok") is not True:
+    print("manifest integrity_ok 非 true")
+    sys.exit(1)
+if not isinstance(m.get("table_counts"), dict) or not m["table_counts"]:
+    print("manifest table_counts 缺失")
+    sys.exit(1)
+st = os.stat(db)
+h = hashlib.sha256()
+with open(db, "rb") as fh:
+    while True:
+        b = fh.read(4 << 20)
+        if not b:
+            break
+        h.update(b)
+if st.st_size != m.get("size_bytes"):
+    print("size_bytes 不一致: 实际 %d / 清单 %r" % (st.st_size, m.get("size_bytes")))
+    sys.exit(1)
+if h.hexdigest() != m.get("sha256"):
+    print("sha256 不一致: 实际 %s / 清单 %r" % (h.hexdigest(), m.get("sha256")))
+    sys.exit(1)
+PY
+)"; then
+  fail "快照与 manifest 对账失败: ${verify_out:-未知}"
+fi
+
 # 推送该冷备与清单。清单内已含内容指纹,restic 另做块级去重/校验,双保险。
-if ! restic backup "$latest" "$manifest" >>"$LOG" 2>&1; then
+if ! restic backup --tag imtree-backup "$latest" "$manifest" >>"$LOG" 2>&1; then
   fail "restic backup 失败(详情见 $LOG)"
 fi
 

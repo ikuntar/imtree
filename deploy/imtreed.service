@@ -34,6 +34,10 @@ User=imtree
 Group=imtree
 WorkingDirectory=/var/lib/imtree
 ExecStart=/usr/local/bin/imtreed
+# 可选运维面:/healthz /readyz /metrics(独立回环监听,不经公开业务口;详细告警见 RUNBOOK)
+Environment=IMTREE_OPS_LISTEN=127.0.0.1:6060
+# 需要 pprof 诊断时取消下一行注释(仍只允许回环来源;用完建议关闭)
+#Environment=IMTREE_PPROF=1
 # Q7 拍板(2026-10-16,H-3 收口):代码默认仅绑回环 127.0.0.1:8443(HTTP/WS)、
 # 127.0.0.1:8444(frame_addr)、127.0.0.1:8445(node_addr);对外监听必须在
 # config.json 显式设置(或通过 IMTREE_LISTEN_ADDR / IMTREE_FRAME_ADDR /

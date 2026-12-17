@@ -36,6 +36,7 @@ import (
 	"imtree/internal/config"
 	"imtree/internal/files"
 	"imtree/internal/httpx"
+	"imtree/internal/ops"
 	"imtree/internal/pki"
 	"imtree/internal/ratelimit"
 	"imtree/internal/services"
@@ -129,9 +130,20 @@ func serverTLS(ca *pki.CA) (*tls.Config, error) {
 	}, nil
 }
 
+func envTruthy(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 func run() error {
 	// ---- 0. 命令行与日志 ----
 	configPath := flag.String("config", "", "配置文件路径(留空则用数据目录下 config.json 或默认值)")
+	opsListen := flag.String("ops-listen", os.Getenv("IMTREE_OPS_LISTEN"), "运维面监听地址(默认关闭;建议 127.0.0.1:6060,提供 /healthz /readyz /metrics)")
+	pprofEnable := flag.Bool("pprof", envTruthy(os.Getenv("IMTREE_PPROF")), "运维面开启 /debug/pprof/*(仅允许回环来源)")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -156,11 +168,45 @@ func run() error {
 	defer cancel()
 
 	// ---- 2. 打开 SQLite store(WAL + 单写队列;PRAGMA 见 PARAMS Q8) ----
+	storeOpenStart := time.Now()
 	db, err := store.Open(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
+	var migrationCount int
+	if qerr := db.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrationCount); qerr != nil {
+		logger.Warn("读迁移版本数失败", "err", qerr)
+	}
+	logger.Info("存储就绪",
+		"open_ms", time.Since(storeOpenStart).Milliseconds(),
+		"migrations", migrationCount,
+		"db", filepath.Join(cfg.DataDir, cfg.DB.Filename))
+
+	backupDir := filepath.Join(cfg.DataDir, "backups")
+	var opsSrv *ops.Server
+	if strings.TrimSpace(*opsListen) != "" {
+		opsSrv, err = ops.Start(*opsListen, ops.Deps{
+			DataDir:   cfg.DataDir,
+			DBPath:    filepath.Join(cfg.DataDir, cfg.DB.Filename),
+			BackupDir: backupDir,
+			StartedAt: time.Now(),
+			Pprof:     *pprofEnable,
+			Ready: func(c context.Context) error {
+				if e := db.ReadDB().PingContext(c); e != nil {
+					return e
+				}
+				var one int
+				return db.ReadDB().QueryRowContext(c, `SELECT 1`).Scan(&one)
+			},
+		})
+		if err != nil {
+			return err
+		}
+		logger.Info("运维面启动", "addr", opsSrv.Addr, "pprof", *pprofEnable)
+	} else if *pprofEnable {
+		logger.Warn("已设置 pprof 但未配置 --ops-listen/IMTREE_OPS_LISTEN,pprof 不可用")
+	}
 
 	// ---- 3. 首个管理员 bootstrap(一次性) ----
 	// 冷启动死锁:注册只经邀请码,邀请只由管理员签发 —— 空库里没有任何管理员,
@@ -282,22 +328,55 @@ func run() error {
 	// (0=用默认,负值 Validate 已拒)。
 	// VACUUM 走独立只读连接,不占业务 writer;manifest/integrity 由单独 worker
 	// 异步处理,避免 1.6GB 备份的完整性校验拖住 AUTH/消息(2026-12-14 实测)。
-	manifestCh := make(chan string, 2)
+	manifestCh := make(chan string, 8)
+	processManifest := func(p string) {
+		if _, serr := os.Stat(p); serr != nil {
+			return // 已被 Prune 或人工清理
+		}
+		if backup.ManifestUsable(p) {
+			return
+		}
+		started := time.Now()
+		logger.Info("manifest 开始", "path", p)
+		m, merr := backup.BuildManifest(p)
+		if merr != nil {
+			logger.Warn("manifest 生成失败", "path", p, "err", merr)
+			return
+		}
+		if werr := backup.WriteManifest(p+".manifest.json", m); werr != nil {
+			logger.Warn("manifest 写入失败", "path", p, "err", werr)
+			return
+		}
+		logger.Info("manifest 完成", "path", p, "elapsed_ms", time.Since(started).Milliseconds())
+	}
+	// manifest worker:启动先补扫历史缺清单快照(含进程曾异常退出留下的),
+	// 之后每 10 分钟补扫一次;关停时先排空队列再从 bgWG 退出。
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
+		scanPending := func() {
+			for _, p := range backup.MissingManifests(backupDir) {
+				processManifest(p)
+			}
+		}
+		scanPending()
+		retry := time.NewTicker(10 * time.Minute)
+		defer retry.Stop()
 		for {
 			select {
 			case p := <-manifestCh:
-				if m, merr := backup.BuildManifest(p); merr != nil {
-					logger.Warn("manifest 生成失败", "path", p, "err", merr)
-				} else if werr := backup.WriteManifest(p+".manifest.json", m); werr != nil {
-					logger.Warn("manifest 写入失败", "path", p, "err", werr)
-				} else {
-					logger.Info("manifest 完成", "path", p)
-				}
+				processManifest(p)
+			case <-retry.C:
+				scanPending()
 			case <-ctx.Done():
-				return
+				for {
+					select {
+					case p := <-manifestCh:
+						processManifest(p)
+					default:
+						return
+					}
+				}
 			}
 		}
 	}()
@@ -305,7 +384,10 @@ func run() error {
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
-		dest := filepath.Join(cfg.DataDir, "backups")
+		if backup.CleanupPartials(backupDir) > 0 {
+			logger.Warn("已清理上次遗留的临时快照", "dir", backupDir)
+		}
+		dest := backupDir
 		every := time.Duration(cfg.Backup.EveryHours) * time.Hour
 		if every <= 0 {
 			every = 24 * time.Hour // PARAMS 默认 24h 一档
@@ -337,7 +419,7 @@ func run() error {
 			select {
 			case manifestCh <- p:
 			default:
-				logger.Warn("manifest 队列满,本轮跳过", "path", p)
+				logger.Warn("manifest 队列满,10 分钟补扫会处理", "path", p)
 			}
 		}
 		run() // 启动即首备
@@ -667,6 +749,13 @@ func run() error {
 	_ = tcpSrv.Shutdown() // 关帧 TCP 监听与在连
 	if err := srv.Shutdown(shutCtx); err != nil {
 		logger.Warn("HTTP 优雅关闭超时", "err", err)
+	}
+	if opsSrv != nil {
+		opsCtx, opsCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer opsCancel()
+		if err := opsSrv.Close(opsCtx); err != nil {
+			logger.Warn("运维面关闭超时", "err", err)
+		}
 	}
 	// 缩略图 worker 池必须先于 db.Close 停掉:Close 取消 ctx 并等 worker 退出,
 	// 保证 store 收尾(checkpoint/关连接)时不再有文件副作用后台任务在跑。

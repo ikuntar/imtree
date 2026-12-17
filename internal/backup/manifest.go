@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -64,16 +65,48 @@ func BuildManifest(dbCopyPath string) (*Manifest, error) {
 	}, nil
 }
 
-// WriteManifest 把清单序列化为 JSON 落盘(缩进便于人工核对;0600 只读属主)。
-// 约定:路径与冷备同目录同前缀,即 <冷备文件名>.manifest.json,由备份定时器伴随产出。
+// WriteManifest 把清单序列化为 JSON 原子落盘(0600 只读属主):
+// 同目录临时文件 → 写 → fsync → rename;崩溃只会「没有 manifest」,
+// 不会留下半截 JSON 被 offsite/恢复演练误当成可用清单。
+// 约定:路径与冷备同目录同前缀,即 <冷备文件名>.manifest.json。
 func WriteManifest(path string, m *Manifest) error {
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return fmt.Errorf("backup: 序列化 manifest: %w", err)
 	}
 	raw = append(raw, '\n')
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		return fmt.Errorf("backup: 写 manifest %s: %w", path, err)
+	dir, base := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	tmp, err := os.CreateTemp(dir, "."+base+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("backup: 创建 manifest 临时文件 %s: %w", dir, err)
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("backup: 设置 manifest 权限 %s: %w", tmpName, err)
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("backup: 写 manifest %s: %w", tmpName, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("backup: fsync manifest %s: %w", tmpName, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("backup: 关 manifest 临时文件 %s: %w", tmpName, err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("backup: 原子替换 manifest %s: %w", path, err)
+	}
+	// 目录项也尽量落盘;失败不影响已 rename 的可见结果(下次覆盖会重试)。
+	if d, derr := os.Open(dir); derr == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	return nil
 }

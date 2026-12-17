@@ -38,7 +38,11 @@ if [ "$has_sqlite3" -eq 0 ] && ! command -v python3 >/dev/null 2>&1; then
   fail "既无 sqlite3 也无 python3,无法执行完整性校验"
 fi
 
-workdir="$(mktemp -d)"
+# 恢复临时目录默认放 /var/tmp(磁盘),不要用 /tmp:很多主机 /tmp 是 tmpfs,
+# 1.5GB 冷备恢复会直接 ENOSPC。可用 DRILL_WORKDIR 指定有足够空间的磁盘目录。
+work_base="${DRILL_WORKDIR:-/var/tmp}"
+[ -d "$work_base" ] || fail "演练工作目录不存在: $work_base(请设置 DRILL_WORKDIR)"
+workdir="$(mktemp -d "$work_base/imtree-drill.XXXXXX")" || fail "创建演练临时目录失败: $work_base"
 cleanup() {
   if [ "${DRILL_KEEP:-0}" = "1" ]; then
     echo "DRILL-INFO: 保留临时目录 $workdir" >&2
@@ -80,12 +84,28 @@ PY
 )"
 fi
 
-# ---- 与 manifest 逐项比对(Python 侧做整数比较) ----
-verdict="$(RECORDS="$records" python3 - "$manifest" <<'PY' || echo "FAIL: 比对器异常"
-import json, os, sys
+# ---- 与 manifest 逐项比对(sha256/size/integrity/逐表行数;Python 侧做整数比较) ----
+verdict="$(RECORDS="$records" python3 - "$manifest" "$db" <<'PY' || echo "FAIL: 比对器异常"
+import hashlib, json, os, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
     man = json.load(fh)
 bad, intg, got = [], "", {}
+if man.get("integrity_ok") is not True:
+    bad.append("清单 integrity_ok 非 true")
+# 先核对恢复文件整体指纹/大小(避免只看表行数漏掉同义改写/坏块)。
+h = hashlib.sha256()
+size = 0
+with open(sys.argv[2], "rb") as fh:
+    while True:
+        b = fh.read(4 << 20)
+        if not b:
+            break
+        size += len(b)
+        h.update(b)
+if size != man.get("size_bytes"):
+    bad.append("size_bytes 实际 %d != 清单 %r" % (size, man.get("size_bytes")))
+if h.hexdigest() != man.get("sha256"):
+    bad.append("sha256 实际 %s != 清单 %r" % (h.hexdigest(), man.get("sha256")))
 for line in os.environ.get("RECORDS", "").splitlines():
     if "\t" not in line:
         continue

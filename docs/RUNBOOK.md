@@ -22,10 +22,43 @@ IMTREE_BOOTSTRAP_ADMIN=admin IMTREE_BOOTSTRAP_PASSWORD='至少8位' ./imtreed
 |---|---|
 | 启停 | `systemctl start/stop/restart imtreed`(单元模板 deploy/imtreed.service) |
 | 健康检查 | `curl -k https://127.0.0.1:8443/healthz`(200=活) |
+| 运维面(默认关闭) | 启动加 `--ops-listen 127.0.0.1:6060`(或 `IMTREE_OPS_LISTEN`；deploy 单元已配)：`curl -s http://127.0.0.1:6060/healthz|/readyz|/metrics`；`--pprof`/`IMTREE_PPROF=1` 才开 `/debug/pprof/*` 且只允许回环来源 |
 | 日志 | journalctl -u imtreed;应用结构化日志走 stdout(slog);Gokapi 风格文件日志无,审计进 DB |
 | 审计查询 | `GET /v1/admin/audit`(admin Bearer;chain_ok 每次带全链校验) |
-| 备份 | 每日自动 VACUUM INTO 滚动 7 份(DataDir/backup/);离场 restic 脚本 scripts/backup/offsite.sh |
-| 恢复演练 | 季度跑 scripts/backup/restore-drill.sh(输出 DRILL-OK/FAIL + RTO) |
+| 备份 | 每日自动 VACUUM INTO 滚动 7 份(DataDir/backups/);manifest 异步生成，启动/每 10 分钟补扫缺失 manifest；离场 restic 脚本 scripts/backup/offsite.sh |
+| 恢复演练 | 季度跑 `DRILL_WORKDIR=/有空间的磁盘目录 scripts/backup/restore-drill.sh`(输出 DRILL-OK/FAIL + RTO；别用 /tmp tmpfs) |
+
+## 运维面 / 监控（P0）
+
+`imtreed` 的指标与诊断不放在公开业务入口，而是可选独立监听（建议只绑回环，由 SSH 隧道或本机 Prometheus 抓）：
+
+```bash
+imtreed --config /var/lib/imtree/config.json --ops-listen 127.0.0.1:6060
+# 需要 CPU/heap/goroutine profile 时再加 --pprof（仅回环来源可访问）
+```
+
+- `GET /healthz`：进程存活；`GET /readyz`：只读 DB `SELECT 1`（失败 503，不泄露错误细节）。
+- `GET /metrics`（Prometheus text）：`imtree_up`、`imtree_ready`、`imtree_uptime_seconds`、`imtree_goroutines`、`imtree_heap_alloc_bytes`、`imtree_rss_bytes`、`imtree_open_fds`、`imtree_db_bytes{kind=db|wal|shm}`、`imtree_disk_used_percent`、`imtree_disk_free_bytes`、`imtree_backup_snapshots`、`imtree_backup_missing_manifests`、`imtree_backup_latest_snapshot_timestamp_seconds`、`imtree_backup_latest_manifest_timestamp_seconds`、`imtree_backup_latest_size_bytes`。
+- 最小告警规则（示例，按监控系统语法改写）：
+  - `imtree_up == 0` 持续 1m；`imtree_ready == 0` 持续 1m。
+  - `imtree_disk_used_percent >= 85`（15m）预测告警、`>= 90` 写保护、`>= 96` 紧急。
+  - `time() - imtree_backup_latest_snapshot_timestamp_seconds > 26 * 3600`（一天一备 + 2h 缓冲）。
+  - `imtree_backup_missing_manifests > 0`；`imtree_backup_latest_snapshot_timestamp_seconds - imtree_backup_latest_manifest_timestamp_seconds > 1800`（manifest 落后 >30m；2C 老盘 1.5GB manifest 约 5 分钟，大库需按实测放宽）。
+  - goroutine/FD 按 7 天基线看持续单调增长；RSS 超物理内存 80%。
+  - 另保留：`OFFSITE-FAIL` 日志 grep、登录 429 激增 fail2ban、审计 `chain_ok=false`、每周 `restic check`。
+- pprof 默认关闭；即使 `--pprof` 打开也只在运维面且拒绝非回环 IP。采集前先确认运维面监听地址未被公网暴露。
+
+## 升级与回滚（大库演练口径）
+
+1. **先备**：确认 `DataDir/backups/` 最新快照有 `.manifest.json` 且 `sha256/size/integrity` 对账过（运行 `offsite.sh` 或人工 `VerifyAgainst`）；先推离场一次。没有对账过的冷备不得升级。
+2. 停服务 → 备份旧二进制（以及 `db/schema.sql`、`db/schema_fts5.sql`；DDL 随二进制部署）。
+3. 在**副本**上先演练（大库推荐）：复制最新冷备为临时 `DataDir/imtree.db`，用新二进制在隔离端口启动，看日志 `存储就绪 open_ms=N migrations=N` 与 `/healthz`，核对 `schema_migrations` 行数/版本、`PRAGMA integrity_check=ok`、`PRAGMA foreign_key_check` 无输出；1.5GB v12→v14 实测副本启动约 5.4s、版本 14、全绿（见 `docs/OPS-DATA-LOOP-2026-12-17.md`）。
+4. 正式切换：替换二进制 + DDL，启新服务；看日志 `存储就绪`、`/healthz`、`/readyz`、登录发一条消息。
+5. **回滚**：停新服务 → 用升级前那份已对账冷备恢复到 `DataDir/imtree.db`（确认无残留 `-wal/-shm` 或按恢复流程处理）→ 换回旧二进制与对应 DDL → 启动冒烟。迁移只增不删；回滚以冷备为准，不做逆向 SQL。
+
+## 运维面与数据闭环实施记录
+
+- 2026-12-17：新增 `internal/ops` 运维面（healthz/readyz/metrics/pprof）、备份快照原子发布（隐藏临时名+rename，启动清理残留 partial）、manifest 原子写+启动/每 10 分钟补扫、offsite 锁+sha 校验、restore-drill sha/size 对账+默认 `/var/tmp`；真实 1.5GB v12→v14 升级、缺 manifest 自愈、offsite（31s）与 restore drill（RTO=266s）全过，详见 `docs/OPS-DATA-LOOP-2026-12-17.md`。
 
 ## 磁盘水位四档(PARAMS Q14,消息写入永不拒)
 
@@ -47,10 +80,10 @@ IMTREE_BOOTSTRAP_ADMIN=admin IMTREE_BOOTSTRAP_PASSWORD='至少8位' ./imtreed
 
 ## 升级
 
-1. `make build` 出新二进制 → 备份旧二进制 + `scripts/backup/offsite.sh` 先推一份冷备
-2. 停服务 → 替换二进制(注意 db/schema.sql 若有变更需一并替换,M-1 教训)→ 起服务
-3. 启动日志确认迁移幂等执行(新增列/索引自动补)
-4. 跑 `go test ./...`(开发机)或冒烟:`/healthz` + 登录 + 发一条消息
+1. `make build` 出新二进制 → 先确认最近冷备 manifest 已生成/对账通过，并跑一次 `scripts/backup/offsite.sh` 推离场（详见上节升级/回滚口径）。
+2. 停服务 → 备份旧二进制 + 替换二进制（注意 `db/schema.sql`、`db/schema_fts5.sql` 若有变更需一并替换，M-1 教训）→ 起服务。
+3. 启动日志确认 `存储就绪 open_ms=… migrations=…`（迁移幂等执行，新增列/索引自动补）。
+4. 跑 `go test ./...`(开发机)或冒烟:`/healthz` + `/readyz` + 登录 + 发一条消息；大库升级先在副本上演练并记录 `open_ms`/版本/完整性。
 
 ## 常见故障
 
@@ -63,7 +96,10 @@ IMTREE_BOOTSTRAP_ADMIN=admin IMTREE_BOOTSTRAP_PASSWORD='至少8位' ./imtreed
 | 上传中途 429 | 分片走高频档,误伤说明在压测 | 查 ratelimit 档位;正常 240/min 够用 |
 | WebDAV 挂不上 | Windows WebClient 弃用 | 走 imtree-cli mount(内置 net use);fallback .reg 见 docs/WINDOWS-MOUNT.md |
 | /proxy/ 502 | 节点离线/服务未注册 | 看节点进程与隧道;SVC_LIST 是否含该服务 |
-| restic offsite 失败 | 仓库未 init 或密码文件错 | `restic init` 一次;RESTIC_PASSWORD_FILE 存在且 0600 |
+| restic offsite 失败 | 仓库未 init 或密码文件错 | `restic init` 一次;`RESTIC_PASSWORD_FILE` 存在且 0600 |
+| restore drill 报 no space left | `/tmp` 是 tmpfs 或磁盘空间不足 | 设 `DRILL_WORKDIR=/有足够空间的磁盘目录` 重跑；1.5GB 冷备需至少同等空闲 |
+| 最新冷备缺 manifest | 进程上次异常退出/正在补扫 | 重启/等待最多 10 分钟补扫；日志看 `manifest 开始/完成 elapsed_ms`；`GET /metrics` 的 `imtree_backup_missing_manifests` 应回 0 |
+| 运维面 401/404 | 默认未开或地址不对 | 启动参数 `--ops-listen 127.0.0.1:6060`；pprof 需要 `--pprof` 且仅回环 |
 
 ## 监控建议(自建最小集)
 
