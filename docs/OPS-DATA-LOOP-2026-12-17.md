@@ -79,10 +79,50 @@
   - 改用 `/opt/imtree-soak/p0` 作为 `DRILL_WORKDIR` 重跑：`DRILL-OK: 恢复演练通过 — 实测 RTO=266s,文件 imtree-20261214-165654.db,integrity ok,逐表对账全绿`；`DRILL_RC=0`（4m26s，目标 ≤30m）。
 - **证据**：本地 `workspace/p0-ops-evidence/evidence/`（`run.log`、`run2.log`、`chain.log`、`drill.log`、manifest JSON）；ECS `/opt/imtree-soak/p0/evidence/`；restic 测试快照保留在 `/opt/imtree-soak/restic`。
 
-### 残余与边界（如实标注）
+## 5. 残余项演练结果（2026-12-17 追加）
 
-- 离场仓库本次用 ECS 本地磁盘 `/opt/imtree-soak/restic` 做真实 restic 链路验证，**尚未接真实远端 S3/SFTP 仓库与保留策略 `forget --prune` 的跨日验证**；上线仍需配置真实远端地址并用 `restic check` 抽验。
-- 告警阈值/Prometheus 抓取配置已给文档模板，**未实际部署 Prometheus/Alertmanager 或验证告警路由**。
-- 升级演练在 1.5GB 快照**副本**上做，未在真实生产库上停机演练；回滚步骤按“恢复升级前冷备 + 旧二进制”文档化，旧二进制未实际回滚演练。
-- 1.5GB 快照 manifest 生成在 2C ECS 上约 4m43s；若更大库（>5GB）需评估优化 BuildManifest（并行 sha/校验/计数）或放宽 manifest 告警阈值。
-- 2C/1.6G 上磁盘只有 ~30GB：恢复演练需要同时容纳源冷备/restore 临时目录/仓库；大库部署必须单独规划恢复空间（`DRILL_WORKDIR`）。
+### 5.1 真实远端 restic（SFTP）+ 跨日保留/恢复模拟
+
+- 真实跨主机链路：WSL 本机 → ECS `sftp:imtree-restic-p0:/srv/imtree-restic`（临时 ed25519 key 限制在 `authorized_keys` 的 `restrict` 行，演练后已删除 key 与远端仓库）。源为 33MB 合成冷备（sha256 `b27c2c3c…`，含合法 manifest）。
+- `scripts/backup/offsite.sh` 新增可选 `OFFSITE_SNAPSHOT_TIME`（透传 `restic backup --time`，仅演练/时钟校正用），用真实保留策略 `--keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune` 模拟 16 个日期：
+  `2026-01-15, 05-15, 06-15, 07-15, 08-15, 09-15, 10-15, 11-15, 12-01..12-08`。
+  - 结果保留 12 个快照：`07-15..11-15` 每月一个 + `12-02..12-08` 每日一个；
+  - 被 prune 掉 4 个：`01-15, 05-15, 06-15, 12-01`（日/周/月桶均未覆盖）；
+  - 从 SFTP 仓库跑 `restore-drill.sh`（`DRILL_WORKDIR` 指向本地盘）通过：`DRILL-OK: 恢复演练通过 — 实测 RTO=86s,文件 imtree-20261217-200000.db,integrity ok,逐表对账全绿`。
+- 证据：`workspace/p0-ops-evidence/sftp/{snapshots-after.json,retention-summary.txt,drill-sftp.log,offsite-restic.log}`。
+- 边界：SFTP 目标在 ECS 测试机、源为 33MB 合成快照；生产仍需接真实远端仓库（S3/SFTP）并按日真实运行观察多日。
+
+### 5.2 Prometheus / Alertmanager 实际联调（本地模拟）
+
+- 下载并运行 Prometheus 2.55.1 + Alertmanager 0.28.1；生产模板落库 `deploy/monitoring/{prometheus.yml,alerts.yml,alertmanager.yml.example,README.md}`，`promtool check config/rules`、`amtool check-config` 全过（8 条规则）。
+- 演练脚本 `scripts/ops/monitoring-drill.sh` + `scripts/ops/webhook_sink.py`：本地 imtreed ops 6060 → Prometheus 9090 → Alertmanager 9093 → webhook 19093。
+  - 初始 `up{job="imtreed"}=1`；
+  - 杀掉 imtreed 后 **85s** 收到 `ImtreeDown` firing webhook（规则 `for: 1m` + scrape/eval + group_wait）；
+  - 重启后 **11s** 收到 `ImtreeDown` resolved webhook；Alertmanager active alerts=0；`MONITORING_DRILL_OK`。
+- 演练发现并修复规则缺陷：`imtree_up == 0` 在进程/端口不可达时指标直接消失不会触发；改为 `up{job="imtreed"} == 0 or imtree_up == 0`（前者覆盖进程不可达，后者覆盖进程活着但自报不健康）。
+- 证据：`workspace/p0-ops-evidence/prom/{drill-result.log,repo-drill-result.log,drill/webhook.jsonl,repo-drill/webhook.jsonl}`。
+- 边界：通知渠道用本地 webhook sink 验证路由/firing/resolved；真实邮件/Telegram/IM 渠道尚未配置（模板预留 webhook 地址）。
+
+### 5.3 旧二进制回滚演练（1.5GiB 副本）
+
+- 旧二进制由 `b2767a7`（`wantMigrationCount=12`，v12 代码）构建；源 1.5GiB v12 快照 sha256 `9dfed3f4…`。
+- 新二进制升级副本：`health_ready_ms=5661`，日志 `存储就绪 open_ms=5359 migrations=14`，离线 `schema_migrations=14|14`。
+- 回滚：停新进程 → 用升级前快照覆盖恢复（sha 与源一致）→ 旧二进制启动：`health_ready_ms=365`，离线 `schema_migrations=12|12`，源快照 sha 未变，`ROLLBACK_DRILL_OK`。
+- 证据：`workspace/p0-ops-evidence/rollback-drill.log`。
+- 边界：这是 1.5GiB 测试副本上的停机回滚演练，非生产实例切换；真实生产切换仍需按 RUNBOOK 窗口执行。
+
+### 5.4 >5GiB manifest 评估与并行化优化
+
+- 构造 5.476GiB 合法 SQLite 库（`big_items` 5600 行 × 1MiB 随机 blob，sha256 `52ce1a0f…`）本地基准：
+  - 优化前（顺序：sha256 → integrity → 逐表 count）：warm 4.96s，cold（`posix_fadvise DONTNEED`）10.68s；冷启动分阶段 sha≈11.16s（磁盘）、integrity≈1.57s（缓存热后）、count≈2.4ms。
+  - 优化后（`BuildManifest` 中 sha256 与 SQLite integrity 并行，integrity 与逐表 count 用两条独立只读连接并行，SHA 改用 4MiB 拷贝缓冲）：warm 4.02s（-19%），cold 7.90s（-26%）；sha/size/integrity/table_counts 与优化前完全一致。
+- 真实 1.5GiB v12 快照（3,455,838 条 messages，清空页缓存）ECS 2C 实测：优化前 manifest 自愈 283s；优化后独立 bench **1m26.2s**（约 3.3× 加速，sha/integrity/逐表计数全绿）。
+- 证据：`workspace/p0-ops-evidence/bigdb/{baseline*.txt,parallel-*.txt}`、`workspace/p0-ops-evidence/bench-1.5g-parallel.log`。
+- 边界：本地合成库是单大表，生产库表/索引更多；并行优化在慢盘上仍受 I/O 上限约束（1.5GiB ECS 仍需 86s），大库告警阈值保留 30m 并可再按实测调整。
+
+### 残余与边界（更新）
+
+- 生产实际远端仓库（真实 S3/SFTP 凭据与多日 cron）与真实通知渠道仍需部署时配置；本次用 ECS SFTP + 本地 webhook 完成协议/路由/保留语义的真实模拟。
+- 生产库停机切换未做（无生产实例）；1.5GiB 副本升级+回滚已实测。
+- `>5GiB` 已有合成库评估；更大库（>10GiB）建议按需再测并考虑将 manifest 生成拆为可续/进度指标。
+- 2C/1.6G 磁盘仅 30GB：恢复演练需 `DRILL_WORKDIR` 指向有足够空间磁盘。

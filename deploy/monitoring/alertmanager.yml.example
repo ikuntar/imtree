@@ -1,0 +1,14 @@
+# 复制为 alertmanager.yml 后按实际通知渠道修改 receiver。
+# 本模板用 webhook 作为本地联调/通用入口；生产可换成 email/telegram/webhook 等。
+route:
+  receiver: imtree-default
+  group_by: ["alertname", "severity"]
+  group_wait: 5s
+  group_interval: 5s
+  repeat_interval: 4h
+
+receivers:
+  - name: imtree-default
+    webhook_configs:
+      - url: http://127.0.0.1:19093/webhook
+        send_resolved: true

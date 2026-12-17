@@ -37,31 +37,64 @@ type Manifest struct {
 // BuildManifest 对冷备文件构建清单:算 sha256、以只读方式打开并自检 + 逐表计数。
 // 任一步失败(文件不可读 / integrity 非 ok / 计数查询失败)即返回错误,
 // 绝不产出"半成品清单"——清单本身不可信比没有清单更危险。
+//
+// 大库优化(2026-12-17):文件 sha256 与 SQLite integrity_check 并行;
+// integrity_check 与逐表 count(*) 使用两条独立只读连接并行。SQLite 只读
+// 多连接并发安全;三条路径各自只读文件/独立页缓存,最终全部成功才产出清单。
 func BuildManifest(dbCopyPath string) (*Manifest, error) {
-	sum, size, err := fileSHA256(dbCopyPath)
-	if err != nil {
-		return nil, err
+	type shaResult struct {
+		sum  string
+		size int64
+		err  error
 	}
+	shaCh := make(chan shaResult, 1)
+	go func() {
+		sum, size, err := fileSHA256(dbCopyPath)
+		shaCh <- shaResult{sum: sum, size: size, err: err}
+	}()
+
 	db, err := openReadOnly(dbCopyPath)
 	if err != nil {
+		<-shaCh // 等后台 sha 结束,避免泄漏读文件的 goroutine
 		return nil, err
 	}
 	defer db.Close()
 
-	if err := integrityCheck(db); err != nil {
-		return nil, fmt.Errorf("backup: 冷备完整性自检失败 %s: %w", dbCopyPath, err)
+	type countResult struct {
+		counts map[string]int64
+		err    error
 	}
-	counts, err := tableCounts(db)
-	if err != nil {
-		return nil, err
+	countCh := make(chan countResult, 1)
+	go func() {
+		cdb, cerr := openReadOnly(dbCopyPath)
+		if cerr != nil {
+			countCh <- countResult{err: cerr}
+			return
+		}
+		defer cdb.Close()
+		counts, cerr := tableCounts(cdb)
+		countCh <- countResult{counts: counts, err: cerr}
+	}()
+
+	integrityErr := integrityCheck(db)
+	cr := <-countCh
+	sr := <-shaCh
+	if sr.err != nil {
+		return nil, sr.err
+	}
+	if integrityErr != nil {
+		return nil, fmt.Errorf("backup: 冷备完整性自检失败 %s: %w", dbCopyPath, integrityErr)
+	}
+	if cr.err != nil {
+		return nil, cr.err
 	}
 	return &Manifest{
 		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
 		SourceDB:    dbCopyPath,
-		SHA256:      sum,
-		SizeBytes:   size,
+		SHA256:      sr.sum,
+		SizeBytes:   sr.size,
 		IntegrityOK: true,
-		TableCounts: counts,
+		TableCounts: cr.counts,
 	}, nil
 }
 
@@ -178,7 +211,8 @@ func fileSHA256(path string) (sum string, size int64, err error) {
 	}
 	defer f.Close()
 	h := sha256.New()
-	n, err := io.Copy(h, f)
+	buf := make([]byte, 4<<20)
+	n, err := io.CopyBuffer(h, f, buf)
 	if err != nil {
 		return "", 0, fmt.Errorf("backup: 计算 sha256 %s: %w", path, err)
 	}

@@ -17,6 +17,8 @@
 #   RESTIC_PASSWORD_FILE  仓库口令文件路径(须 0600,不入库)
 #   BACKUP_DIR            本地冷备目录(内含 imtree-*.db)
 #   OFFSITE_LOG(可选)    restic 详细输出落点,默认 /dev/null
+#   OFFSITE_SNAPSHOT_TIME(可选,演练/时钟校正用) 传给 restic backup --time 的 RFC3339/日期时间,
+#                         用于在不等待真实天数的情况下模拟跨日保留策略后再 forget --prune
 #
 # 调度见 docs/BACKUP.md(ECS cron)。
 # ---------------------------------------------------------------------------
@@ -95,7 +97,11 @@ PY
 fi
 
 # 推送该冷备与清单。清单内已含内容指纹,restic 另做块级去重/校验,双保险。
-if ! restic backup --tag imtree-backup "$latest" "$manifest" >>"$LOG" 2>&1; then
+backup_args=(--tag imtree-backup)
+if [ -n "${OFFSITE_SNAPSHOT_TIME:-}" ]; then
+  backup_args+=(--time "$OFFSITE_SNAPSHOT_TIME")
+fi
+if ! restic backup "${backup_args[@]}" "$latest" "$manifest" >>"$LOG" 2>&1; then
   fail "restic backup 失败(详情见 $LOG)"
 fi
 

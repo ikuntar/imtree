@@ -126,6 +126,9 @@ export OFFSITE_LOG=/var/log/imtree/offsite-restic.log
   - `restore-drill.sh` 真实恢复并全项对账通过：`DRILL-OK: 恢复演练通过 — 实测 RTO=266s,文件 imtree-20261214-165654.db,integrity ok,逐表对账全绿`。
 - 首跑发现 `/tmp` 为 842MB tmpfs 导致 1.5GB 恢复 ENOSPC，已改默认工作目录 `/var/tmp` 并提供 `DRILL_WORKDIR`。
 - 本次仍是「本地磁盘上的 restic 仓库」；生产需接真实远端仓库并每周 `restic check` 抽验。完整记录见 `docs/OPS-DATA-LOOP-2026-12-17.md`。
+- 2026-12-17 追加远端 SFTP 演练：WSL→ECS `sftp:...` 临时受限 key + 33MB 合成冷备；用 `OFFSITE_SNAPSHOT_TIME` 模拟 16 个日期（2026-01-15/05-15/06-15/07-15/08-15/09-15/10-15/11-15/12-01..12-08），真实 `keep-daily 7 / keep-weekly 4 / keep-monthly 6 --prune` 保留 12 个（07-15..11-15 + 12-02..12-08）、prune 4 个（01-15/05-15/06-15/12-01）；SFTP 仓库 `restore-drill.sh` 通过 `DRILL-OK RTO=86s`。演练后远端仓库与临时 key 已清理；生产仍需真实远端凭据与多日 cron。
+- `offsite.sh` 支持 `OFFSITE_SNAPSHOT_TIME` 仅用于演练/时钟校正（透传 `restic backup --time`），生产 cron 不要设置。
+- `BuildManifest` 并行优化（2026-12-17）：sha256 与 integrity_check 并行、integrity 与逐表计数用两条只读连接并行、4MiB 拷贝缓冲；5.476GiB 合成库 warm 4.96→4.02s / cold 10.68→7.90s；ECS 1.5GiB 真实快照 283s→86.2s（3.3×）；sha/size/integrity/table_counts 完全一致。
 
-- 仍在生产上保留的边界：`restic` 仓库口令与仓库在不同介质；恢复演练季度人工触发并留痕；manifest 生成对 >5GB 库可能超过 30m（需评估并行化/告警阈值）。
+- 仍在生产上保留的边界：`restic` 仓库口令与仓库在不同介质；恢复演练季度人工触发并留痕；manifest 并行优化后 1.5GiB ECS 实测 86s、5.476GiB 本地 cold 7.9s，>10GiB 库建议按需复测并考虑进度指标/放宽告警阈值。
 

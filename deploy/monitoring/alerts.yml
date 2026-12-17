@@ -1,0 +1,76 @@
+groups:
+  - name: imtreed
+    rules:
+      - alert: ImtreeDown
+        # 进程/端口不可达时 imtree_up 指标会直接消失，必须用 Prometheus 自动生成的 up；
+        # 同时保留 imtree_up==0 覆盖进程活着但自报不健康的情况。
+        expr: up{job="imtreed"} == 0 or imtree_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "imtreed 进程不可达"
+          description: "up{job=imtreed}==0 或 imtree_up==0 持续 1 分钟；检查 systemctl status imtreed 与 journalctl -u imtreed。"
+
+      - alert: ImtreeNotReady
+        expr: imtree_ready == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "imtreed 就绪检查失败"
+          description: "imtree_ready==0 持续 1 分钟；只读 DB SELECT 1 失败，检查磁盘/SQLite 锁/进程状态。"
+
+      - alert: ImtreeDiskWarning
+        expr: imtree_disk_used_percent >= 85
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "imtree 数据盘使用率 >= 85%"
+          description: "当前 {{ $value }}%。清理旧备份/日志或扩容；>=90% 将写保护，>=96% 紧急。"
+
+      - alert: ImtreeDiskCritical
+        expr: imtree_disk_used_percent >= 90
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "imtree 数据盘使用率 >= 90%"
+          description: "当前 {{ $value }}%。磁盘进入写保护风险区，立即清理或扩容。"
+
+      - alert: ImtreeDiskFull
+        expr: imtree_disk_used_percent >= 96
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "imtree 数据盘使用率 >= 96%"
+          description: "当前 {{ $value }}%。即将/已经无法写入，立即处置。"
+
+      - alert: ImtreeBackupStale
+        expr: time() - imtree_backup_latest_snapshot_timestamp_seconds > 26 * 3600
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "imtree 冷备超过 26 小时未更新"
+          description: "最新冷备时间过旧或没有快照；检查备份 worker 日志与备份目录权限。"
+
+      - alert: ImtreeBackupManifestMissing
+        expr: imtree_backup_missing_manifests > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "imtree 冷备缺少 manifest"
+          description: "缺失数量 {{ $value }}；manifest 自愈 worker 会在启动/每 10 分钟补扫，持续告警需查日志与磁盘。"
+
+      - alert: ImtreeBackupManifestLag
+        expr: imtree_backup_latest_snapshot_timestamp_seconds > 0 and (imtree_backup_latest_snapshot_timestamp_seconds - imtree_backup_latest_manifest_timestamp_seconds) > 1800
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "imtree 最新冷备 manifest 落后超过 30 分钟"
+          description: "1.5GiB/2C 实测 manifest 约 5 分钟；若持续落后，检查 manifest 生成是否卡住或大库需评估并行优化。"

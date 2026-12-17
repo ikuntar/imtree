@@ -39,16 +39,19 @@ imtreed --config /var/lib/imtree/config.json --ops-listen 127.0.0.1:6060
 
 - `GET /healthz`：进程存活；`GET /readyz`：只读 DB `SELECT 1`（失败 503，不泄露错误细节）。
 - `GET /metrics`（Prometheus text）：`imtree_up`、`imtree_ready`、`imtree_uptime_seconds`、`imtree_goroutines`、`imtree_heap_alloc_bytes`、`imtree_rss_bytes`、`imtree_open_fds`、`imtree_db_bytes{kind=db|wal|shm}`、`imtree_disk_used_percent`、`imtree_disk_free_bytes`、`imtree_backup_snapshots`、`imtree_backup_missing_manifests`、`imtree_backup_latest_snapshot_timestamp_seconds`、`imtree_backup_latest_manifest_timestamp_seconds`、`imtree_backup_latest_size_bytes`。
-- 最小告警规则（示例，按监控系统语法改写）：
-  - `imtree_up == 0` 持续 1m；`imtree_ready == 0` 持续 1m。
+- 可直接部署模板：`deploy/monitoring/{prometheus.yml,alerts.yml,alertmanager.yml.example,README.md}`（8 条规则，`promtool check config/rules`/`amtool check-config` 通过）；本地全链路演练：`PROMETHEUS_BIN=... ALERTMANAGER_BIN=... scripts/ops/monitoring-drill.sh`（杀 imtreed 验证 `ImtreeDown` firing/resolved webhook；2026-12-17 实测 85s firing / 11s resolved）。
+- 最小告警规则（已落 `deploy/monitoring/alerts.yml`，示例按监控系统语法改写）：
+  - `up{job="imtreed"} == 0 or imtree_up == 0` 持续 1m（注意：进程/端口不可达时 `imtree_up` 指标会消失，必须用 Prometheus 自动 `up`；单用 `imtree_up==0` 不会触发）；`imtree_ready == 0` 持续 1m。
   - `imtree_disk_used_percent >= 85`（15m）预测告警、`>= 90` 写保护、`>= 96` 紧急。
   - `time() - imtree_backup_latest_snapshot_timestamp_seconds > 26 * 3600`（一天一备 + 2h 缓冲）。
-  - `imtree_backup_missing_manifests > 0`；`imtree_backup_latest_snapshot_timestamp_seconds - imtree_backup_latest_manifest_timestamp_seconds > 1800`（manifest 落后 >30m；2C 老盘 1.5GB manifest 约 5 分钟，大库需按实测放宽）。
+  - `imtree_backup_missing_manifests > 0`；`imtree_backup_latest_snapshot_timestamp_seconds - imtree_backup_latest_manifest_timestamp_seconds > 1800`（manifest 落后 >30m；并行优化后 1.5GiB/2C ECS 实测约 86s，大库按实测放宽）。
   - goroutine/FD 按 7 天基线看持续单调增长；RSS 超物理内存 80%。
   - 另保留：`OFFSITE-FAIL` 日志 grep、登录 429 激增 fail2ban、审计 `chain_ok=false`、每周 `restic check`。
 - pprof 默认关闭；即使 `--pprof` 打开也只在运维面且拒绝非回环 IP。采集前先确认运维面监听地址未被公网暴露。
 
 ## 升级与回滚（大库演练口径）
+
+> 2026-12-17 已用 1.5GiB v12 副本完成升级（`open_ms=5359 migrations=14`）→ 恢复升级前冷备 → 旧二进制 `b2767a7` 启动（schema `12|12`）的完整回滚演练；日志见 `workspace/p0-ops-evidence/rollback-drill.log`。生产实例停机切换仍需按窗口执行。
 
 1. **先备**：确认 `DataDir/backups/` 最新快照有 `.manifest.json` 且 `sha256/size/integrity` 对账过（运行 `offsite.sh` 或人工 `VerifyAgainst`）；先推离场一次。没有对账过的冷备不得升级。
 2. 停服务 → 备份旧二进制（以及 `db/schema.sql`、`db/schema_fts5.sql`；DDL 随二进制部署）。
@@ -59,6 +62,7 @@ imtreed --config /var/lib/imtree/config.json --ops-listen 127.0.0.1:6060
 ## 运维面与数据闭环实施记录
 
 - 2026-12-17：新增 `internal/ops` 运维面（healthz/readyz/metrics/pprof）、备份快照原子发布（隐藏临时名+rename，启动清理残留 partial）、manifest 原子写+启动/每 10 分钟补扫、offsite 锁+sha 校验、restore-drill sha/size 对账+默认 `/var/tmp`；真实 1.5GB v12→v14 升级、缺 manifest 自愈、offsite（31s）与 restore drill（RTO=266s）全过，详见 `docs/OPS-DATA-LOOP-2026-12-17.md`。
+- 2026-12-17 追加：SFTP 跨主机 restic + 模拟 16 日保留策略（保留 12/prune 4，恢复 RTO=86s）；Prometheus/Alertmanager 本地全链路（firing 85s/resolved 11s，修复 ImtreeDown 用 `up` 指标）；1.5GiB 副本旧二进制回滚通过；manifest 并行优化（5.476GiB 合成库 cold 10.68→7.90s，ECS 1.5GiB 283→86.2s）。残余仅剩生产远端仓库/通知渠道/生产停机窗口/`>10GiB` 复测。
 
 ## 磁盘水位四档(PARAMS Q14,消息写入永不拒)
 
