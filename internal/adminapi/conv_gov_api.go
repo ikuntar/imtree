@@ -126,6 +126,12 @@ func (h *Handler) dissolveConv(w http.ResponseWriter, r *http.Request, uid, conv
 			h.auditOpDetail(uid, audit.ActionGrantRevokeBulk, "conv:"+convID,
 				map[string]any{"revoked": revoked, "reason": "conv_dissolved"}, true)
 		}
+		// 群解散：级联撤销依赖该群 svc:forward 的临时分享并关闭活跃流。
+		if h.tempShares != nil {
+			if ids, terr := h.tempShares.RevokeTempSharesForConv(r.Context(), convID, "conv_dissolved", h.now().Unix()); terr == nil {
+				h.closeTempShares(uid, "owner", "conv_dissolved", ids)
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"conv_id": convID, "dissolved": true,
 		"already": already, "revoked_grants": revoked})

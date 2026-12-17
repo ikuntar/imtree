@@ -392,6 +392,87 @@ func (d *DB) RevokeGrantCascade(ctx context.Context, id, issuedBy string, now in
 	return revoked, found, shareIDs, err
 }
 
+// RevokeTempSharesForUser 停用用户时级联撤销其作为 issuer 或服务属主的全部
+// 活跃临时分享；返回 share id 列表供调用方 CloseByShare。
+func (d *DB) RevokeTempSharesForUser(ctx context.Context, uid, reason string, now int64) ([]string, error) {
+	var ids []string
+	err := d.InTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM temp_shares
+			WHERE revoked=0 AND (issuer_user_id=? OR service_owner_user_id=?)`, uid, uid)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if _, err := tx.ExecContext(ctx, `UPDATE temp_shares
+				SET revoked=1, revoked_at=?, revoked_by='admin', revoked_reason=?
+				WHERE id=? AND revoked=0`, now, reason, id); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE temp_sessions
+				SET revoked=1, revoked_at=? WHERE share_id=? AND revoked=0`, now, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return ids, err
+}
+
+// RevokeTempSharesForConv 群解散时级联撤销引用该群 svc:forward 授权的临时分享。
+func (d *DB) RevokeTempSharesForConv(ctx context.Context, convID, reason string, now int64) ([]string, error) {
+	var ids []string
+	err := d.InTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT ts.id FROM temp_shares ts
+			JOIN grants g ON g.id=ts.forward_grant_id
+			WHERE ts.revoked=0 AND g.principal=? AND g.perm='svc:forward'`,
+			"conv:"+convID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if _, err := tx.ExecContext(ctx, `UPDATE temp_shares
+				SET revoked=1, revoked_at=?, revoked_by='system', revoked_reason=?
+				WHERE id=? AND revoked=0`, now, reason, id); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE temp_sessions
+				SET revoked=1, revoked_at=? WHERE share_id=? AND revoked=0`, now, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return ids, err
+}
+
 // FindForwardGrant 查找用户当前可用的 svc:forward 授权 id（直接 user 行或
 // 其所在 conv 行；最新到期的优先）；没有返回 ok=false。
 func (d *DB) FindForwardGrant(ctx context.Context, uid, serviceID string, now int64) (string, bool, error) {

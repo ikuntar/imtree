@@ -70,6 +70,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.redeemTempShare(w, r)
 		return
 	}
+	if strings.HasPrefix(rest, "temp-shares/") && strings.HasSuffix(rest, "/stop") {
+		id := strings.TrimSuffix(strings.TrimPrefix(rest, "temp-shares/"), "/stop")
+		if !validID(id) || strings.Contains(id, "/") {
+			writeErr(w, newErr(CodeBadRequest, "temp share id 非法"))
+			return
+		}
+		h.stopTempShare(w, r, id)
+		return
+	}
 
 	// ② 用户自助面:自己的 L2 token 即可,不要求 admin 角色。
 	if rest == "devices" || strings.HasPrefix(rest, "devices/") || rest == "password" ||

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"imtree/internal/auth"
 	"imtree/internal/store"
 )
 
@@ -20,6 +21,9 @@ type TempShareStore interface {
 	RevokeTempShare(ctx context.Context, id, revokedBy, reason string, now int64) (revoked, found bool, err error)
 	FindForwardGrant(ctx context.Context, uid, serviceID string, now int64) (string, bool, error)
 	TempForwardGrantStillValid(ctx context.Context, grantID, issuer, serviceID string, now int64) (bool, error)
+	TempSessionByTokenHash(ctx context.Context, tokenHash string, now int64) (store.TempAuthEntry, bool, error)
+	RevokeTempSharesForUser(ctx context.Context, uid, reason string, now int64) ([]string, error)
+	RevokeTempSharesForConv(ctx context.Context, convID, reason string, now int64) ([]string, error)
 }
 
 // TempShareCloser 撤销时掐断某 share 的活跃流/代理请求（生产=*api.Server）。
@@ -30,6 +34,7 @@ type TempShareCloser interface {
 // TempAgentIssuer App 临时 agent 凭证签发面（生产=*auth.Service）。
 type TempAgentIssuer interface {
 	IssueAgentToken(ctx context.Context, agentID string, scope []string, ttl time.Duration) (string, error)
+	VerifyAgentToken(ctx context.Context, token string) (*auth.Claims, error)
 }
 
 // WithTempShareStore 注入临时转发持久面。

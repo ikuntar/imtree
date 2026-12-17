@@ -293,6 +293,92 @@ func (h *Handler) tempGuestRateLimit(w http.ResponseWriter, r *http.Request) boo
 	return true
 }
 
+// stopTempShare POST /v1/temp-shares/{id}/stop（接收方凭自己的临时凭证停止）。
+// 只允许该 share 的 agent token 或浏览器临时 cookie；属主/签发者走 DELETE。
+func (h *Handler) stopTempShare(w http.ResponseWriter, r *http.Request, id string) {
+	if !checkPOST(w, r) || !h.tempGuestRateLimit(w, r) {
+		return
+	}
+	if h.tempShares == nil {
+		writeErr(w, newErr(ErrInternal, "临时转发面未装配"))
+		return
+	}
+	now := h.now().Unix()
+	share, found, err := h.tempShares.GetTempShare(r.Context(), id)
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "查临时分享: %v", err))
+		return
+	}
+	if !found {
+		writeErr(w, newErr(ErrNotFound, "临时分享不存在"))
+		return
+	}
+	actor := "ip:" + peerHost(r.RemoteAddr)
+	authorized := false
+	if tok := bearerToken(r); tok != "" {
+		if h.tempAgent == nil {
+			writeErr(w, newErr(ErrInternal, "临时凭证校验面未装配"))
+			return
+		}
+		claims, verr := h.tempAgent.VerifyAgentToken(r.Context(), tok)
+		if verr != nil || claims == nil {
+			writeErr(w, newErr(ErrNotAuthenticated, "临时凭证无效"))
+			return
+		}
+		// agent id 形态 tmp-<shareID>-<rand>，只允许停止自己的 share。
+		if !strings.HasPrefix(claims.Sub, "agent:tmp-"+id+"-") {
+			writeErr(w, newErr(ErrScopeDenied, "临时凭证不属于该分享"))
+			return
+		}
+		actor = claims.Sub
+		authorized = true
+	} else {
+		name := "__Secure-imtree-temp-" + id
+		if c, cerr := r.Cookie(name); cerr == nil && c.Value != "" {
+			e, ok, eerr := h.tempShares.TempSessionByTokenHash(r.Context(), hashToken(c.Value), now)
+			if eerr == nil && ok && e.ShareID == id {
+				authorized = true
+			}
+		}
+	}
+	if !authorized {
+		writeErr(w, newErr(ErrNotAuthenticated, "缺少该分享的临时凭证"))
+		return
+	}
+	_ = share
+	revoked, _, err := h.tempShares.RevokeTempShare(r.Context(), id, "recipient", "recipient_stop", now)
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "停止临时分享: %v", err))
+		return
+	}
+	h.auditOpDetail(actor, audit.ActionTempForwardRevoke, "temp_share:"+id, map[string]any{
+		"share_id": id, "by_role": "recipient", "reason": "recipient_stop",
+	}, true)
+	if revoked && h.tempCloser != nil {
+		h.tempCloser.CloseByShare(id)
+	}
+	// 浏览器侧同时清掉限定 cookie（失败不影响服务端撤销）。
+	if c, cerr := r.Cookie("__Secure-imtree-temp-" + id); cerr == nil && c.Value != "" {
+		http.SetCookie(w, &http.Cookie{
+			Name: "__Secure-imtree-temp-" + id, Value: "", Path: "/proxy/" + share.ServiceID + "/",
+			HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: -1,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "revoked": revoked})
+}
+
+// closeTempShares 级联撤销后关闭活跃流并逐条记审计（actor=发起撤销的人）。
+func (h *Handler) closeTempShares(actor, byRole, reason string, ids []string) {
+	for _, sid := range ids {
+		if h.tempCloser != nil {
+			h.tempCloser.CloseByShare(sid)
+		}
+		h.auditOpDetail(actor, audit.ActionTempForwardRevoke, "temp_share:"+sid, map[string]any{
+			"share_id": sid, "by_role": byRole, "reason": reason,
+		}, true)
+	}
+}
+
 // inspectTempShare POST /v1/temp-shares/inspect（无登录，不消费 ticket）。
 func (h *Handler) inspectTempShare(w http.ResponseWriter, r *http.Request) {
 	if !checkPOST(w, r) || !h.tempGuestRateLimit(w, r) {

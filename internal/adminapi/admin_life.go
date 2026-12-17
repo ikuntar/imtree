@@ -162,6 +162,12 @@ func (h *Handler) disableUser(w http.ResponseWriter, r *http.Request, actor, id 
 	}
 	kicked := h.lifeKickUser(id, lifeKickCodeDisabled, lifeKickMsgDisabled)
 
+	// 停用用户：级联撤销其签发/作为服务属主的临时分享并关闭活跃流。
+	if h.tempShares != nil {
+		if ids, terr := h.tempShares.RevokeTempSharesForUser(r.Context(), id, "user_disabled", h.now().Unix()); terr == nil {
+			h.closeTempShares(actor, "admin", "user_disabled", ids)
+		}
+	}
 	h.lifeAuditDetail(actor, audit.ActionUserDisable, "user:"+id, lifeReasonDetail(req.Reason), true)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": id, "disabled": true,
