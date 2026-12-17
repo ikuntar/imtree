@@ -27,16 +27,34 @@ import (
 // ②服务端叶 EKU 必含 ServerAuth 且不含 ClientAuth——纵深:即便偷到节点客户端叶
 // 也无法冒充消息面服务端。
 func (c *Client) tlsDial(ctx context.Context) (net.Conn, error) {
-	caPEM, err := c.loadCAPEM()
-	if err != nil {
-		return nil, err
+	var cfg *tls.Config
+	var err error
+	if c.UseSystemRoots {
+		cfg, err = c.tlsConfigPublic()
+	} else {
+		caPEM, e := c.loadCAPEM()
+		if e != nil {
+			return nil, e
+		}
+		cfg, err = c.tlsConfig(caPEM)
 	}
-	cfg, err := c.tlsConfig(caPEM)
 	if err != nil {
 		return nil, err
 	}
 	d := &tls.Dialer{NetDialer: &net.Dialer{Timeout: dialTimeout}, Config: cfg}
 	return d.DialContext(ctx, "tcp", c.CloudAddr)
+}
+
+// tlsConfigPublic 公网证书路线：RootCAs 留空（Go 使用系统根），仍强制 TLS1.3
+// 与服务端叶 EKU 断言（ServerAuth 且不含 ClientAuth）。
+func (c *Client) tlsConfigPublic() (*tls.Config, error) {
+	return &tls.Config{
+		RootCAs:    nil,
+		MinVersion: tls.VersionTLS13,
+		VerifyPeerCertificate: func(rawCerts [][]byte, chains [][]*x509.Certificate) error {
+			return verifyServerChain(chains, "")
+		},
+	}, nil
 }
 
 // loadCAPEM 取根 CA PEM 字节:CAPEM 内嵌字节优先(移动/嵌入宿主无文件系统约定),

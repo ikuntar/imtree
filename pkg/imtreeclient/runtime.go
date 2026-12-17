@@ -347,6 +347,9 @@ func (c *Client) Map(serviceID string, port int) (string, error) {
 // BindLAN(0.0.0.0,同网段设备可访问)。局域网是显式 opt-in,服务自身的鉴权
 // 仍由上游负责;宿主必须在 UI 上给出风险提示。
 func (c *Client) MapBind(serviceID string, port int, host string) (string, error) {
+	if c.OnlyService != "" && serviceID != c.OnlyService {
+		return "", fmt.Errorf("clid: 临时转发只允许服务 %s,拒绝 %s", c.OnlyService, serviceID)
+	}
 	if host != BindLoopback && host != BindLAN {
 		return "", fmt.Errorf("监听地址只支持 %s 或 %s,收到 %q", BindLoopback, BindLAN, host)
 	}
@@ -426,6 +429,9 @@ func (c *Client) Status() Status {
 // 启动期配置与运行期 Map 共走此路径,重连重放不会重复监听/重复事件。
 // 监听在锁内完成,并发 Map 同一服务只会成功一次。
 func (c *Client) startMapping(serviceID, port, host string) (string, error) {
+	if c.OnlyService != "" && serviceID != c.OnlyService {
+		return "", fmt.Errorf("clid: 临时转发只允许服务 %s,拒绝 %s", c.OnlyService, serviceID)
+	}
 	addr := host + ":" + port
 	c.mpMu.Lock()
 	if m, ok := c.maps[serviceID]; ok {

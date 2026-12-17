@@ -122,7 +122,11 @@ func (c *Client) accessTokenUsable() bool {
 }
 
 // auth L1 一次性码登录(首用 Proof.Pubkey 绑 kid;重连用 refresh 续期)。
+// AgentToken 非空时只走 agent_token 分支（临时转发 App 凭证，不落盘不续期）。
 func (c *Client) auth(s *sess) error {
+	if c.AgentToken != "" {
+		return c.authAgent(s)
+	}
 	if err := c.ensureKeys(); err != nil {
 		return err
 	}
@@ -218,6 +222,65 @@ func (c *Client) auth(s *sess) error {
 	c.noteState(StateOnline)
 	c.emit(Event{Kind: KindState, State: StateOnline,
 		detail: fmt.Sprintf("user=%s 到期=%s", ok.UserID, ok.ExpiresAt)})
+	return nil
+}
+
+// authAgent 临时转发 App 的 agent_token 登录：无设备密钥/refresh/access 持久化；
+// 服务端拒绝即标记 authRejected，Run 直接结束而不是无限退避。
+func (c *Client) authAgent(s *sess) error {
+	c.authRejected = false
+	v := 1
+	method := "agent_token"
+	d := s.deviceID
+	rid := s.nextRID()
+	if err := s.send(frame.MustJSONFrame(frame.TypeAuth, rid, frame.AuthPayload{
+		ProtoVersion: &v,
+		Method:       &method,
+		DeviceID:     &d,
+		Token:        c.AgentToken,
+		ClientCaps:   map[string]any{"device_name": c.deviceName()},
+	})); err != nil {
+		return err
+	}
+	f, err := s.recv()
+	if err != nil {
+		return err
+	}
+	if f.Type == frame.TypeErr {
+		c.authRejected = true
+		var e struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(f.Payload, &e)
+		reason := e.Code
+		if reason == "" {
+			reason = e.Message
+		}
+		c.noteState(StateAuthFailed)
+		c.emit(Event{Kind: KindState, State: StateAuthFailed, Reason: reason})
+		return fmt.Errorf("clid: 临时凭证被拒: %s %s", e.Code, e.Message)
+	}
+	if f.Type != frame.TypeAuthOK {
+		c.authRejected = true
+		err := fmt.Errorf("clid: 临时登录应答帧型异常 0x%02X", f.Type)
+		c.noteState(StateAuthFailed)
+		c.emit(Event{Kind: KindState, State: StateAuthFailed, Reason: err.Error()})
+		return err
+	}
+	var ok struct {
+		UserID    string `json:"user_id"`
+		ExpiresAt string `json:"expires_at"`
+	}
+	if err := json.Unmarshal(f.Payload, &ok); err != nil {
+		return fmt.Errorf("clid: AUTH_OK 载荷非法: %w", err)
+	}
+	if ok.UserID != "" {
+		s.userID = ok.UserID
+	}
+	c.noteState(StateOnline)
+	c.emit(Event{Kind: KindState, State: StateOnline,
+		detail: fmt.Sprintf("agent=%s 到期=%s", ok.UserID, ok.ExpiresAt)})
 	return nil
 }
 

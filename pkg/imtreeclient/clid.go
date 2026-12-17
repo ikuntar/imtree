@@ -53,9 +53,18 @@ type Client struct {
 	RootSPKIPin string
 	// Store 引擎状态持久面(nil=仅内存,进程重启会丢 refresh 与设备私钥)。
 	// 设备号/私钥/refresh 的跨重启稳定性都靠它;宿主可用 FileStore 或系统凭据库实现。
-	Store    StateStore
-	L1Code   string // 管理员签发的一次性 L1 码(首用;换 refresh 后可续)
-	DeviceID string // 稳定设备号(显式配置优先;留空=从 Store 恢复,再空则生成 eng-<hex16>)
+	Store  StateStore
+	L1Code string // 管理员签发的一次性 L1 码(首用;换 refresh 后可续)
+	// AgentToken 临时转发 agent 凭证（forward-only；method=agent_token；不落盘、不续期）。
+	// 设置后 auth 只走 agent_token 分支，不生成/持久化设备密钥，也不使用 refresh/access。
+	AgentToken string
+	// OnlyService 非空时只允许映射该 service_id（forward-only 纵深：即便服务发现
+	// 返回其它服务也拒绝开本地监听）。
+	OnlyService string
+	// UseSystemRoots 为 true 时 TLS 使用操作系统根证书（公网证书路线）；否则仍按
+	// CAPEM/CAPath 的自有根 CA 校验。始终保留服务端叶 EKU 断言。
+	UseSystemRoots bool
+	DeviceID       string // 稳定设备号(显式配置优先;留空=从 Store 恢复,再空则生成 eng-<hex16>)
 	// DeviceName 可读设备名(空=自动「imtree-cli <GOOS>/<GOARCH>」)。
 	DeviceName string
 	Mappings   map[string]string // service_id(形如 "node:webdav")→ 本地端口
@@ -75,6 +84,7 @@ type Client struct {
 	// (见 ops.go auth)。跨重启由 State 恢复(session.go ensureKeys)。
 	accessToken     string
 	accessExpiresAt string
+	authRejected    bool   // agent_token 被终端拒绝（过期/撤销）：Run 应停止而非无限重连
 	pubB64          string // Ed25519 裸公钥 base64url(kid 首用绑定,跨会话恒定)
 	priv            ed25519.PrivateKey
 	testDial        func(ctx context.Context) (net.Conn, error) // 仅供包内测试(假云端裸 TCP)
@@ -167,6 +177,11 @@ func (c *Client) Run(ctx context.Context) error {
 		err := c.sessionOnce(ctx)
 		if errors.Is(err, errListDone) {
 			return nil // --list:一次性任务,列完即退
+		}
+		// agent 临时凭证被服务端拒绝（过期/撤销/无效）不再退避重试：forward-only
+		// 会话应立即结束，让宿主/界面切到已结束状态。
+		if c.AgentToken != "" && c.authRejected {
+			return err
 		}
 		if ctx.Err() != nil {
 			return ctx.Err() // 取消导致的断开不当故障

@@ -488,7 +488,7 @@ func (h *Handler) redeemTempShare(w http.ResponseWriter, r *http.Request) {
 		}, true)
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, map[string]any{
-			"redirect": "/proxy/" + share.ServiceID + "/", "service_id": share.ServiceID,
+			"share_id": share.ID, "redirect": "/proxy/" + share.ServiceID + "/", "service_id": share.ServiceID,
 			"service_name": name, "proto": proto, "expires_at": sess.ExpiresAt,
 		})
 	case "app":
@@ -526,7 +526,7 @@ func (h *Handler) redeemTempShare(w http.ResponseWriter, r *http.Request) {
 		}, true)
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, map[string]any{
-			"token": tok, "service_id": share.ServiceID, "service_name": name, "proto": proto,
+			"share_id": share.ID, "token": tok, "service_id": share.ServiceID, "service_name": name, "proto": proto,
 			"expires_at": sess.ExpiresAt, "server": h.tempBaseURL(r),
 		})
 	}
