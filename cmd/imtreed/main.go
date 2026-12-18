@@ -4,10 +4,13 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"database/sql"
 	"encoding/hex"
 	"encoding/pem"
@@ -15,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -129,6 +133,51 @@ func serverTLS(ca *pki.CA) (*tls.Config, error) {
 		MinVersion:   tls.VersionTLS13, // §1 钉死 TLS 1.3
 		NextProtos:   []string{"h2", "http/1.1"},
 	}, nil
+}
+
+// browserSelfSignedCert 生成浏览器 HTTPS 口专用自签叶(ECDSA P-256)。
+// Chromium/Firefox/WebKit 当前都拒绝 Ed25519 证书(表现为 ERR_SSL_VERSION_OR_CIPHER_MISMATCH),
+// 而原生帧口/节点口按协议固定 Ed25519 + pin 根 CA;故浏览器回退证书独立用 ECDSA,
+// 不影响协议 PKI。未配置公网证书时浏览器点"继续访问"即可;生产用 tls.cert_file/key_file。
+func browserSelfSignedCert(host string, extraDNS []string, extraIPs []net.IP) (tls.Certificate, error) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("生成浏览器自签叶密钥: %w", err)
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("生成浏览器自签叶序列号: %w", err)
+	}
+	dns := append([]string{"localhost"}, host)
+	dns = append(dns, extraDNS...)
+	ips := append([]net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}, extraIPs...)
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{Organization: []string{"imtree"}, CommonName: "imtree-" + host},
+		NotBefore:             time.Now().Add(-5 * time.Minute),
+		NotAfter:              time.Now().Add(397 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              dns,
+		IPAddresses:           ips,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("签发浏览器自签叶: %w", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("编码浏览器自签叶私钥: %w", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("装载浏览器自签叶: %w", err)
+	}
+	return cert, nil
 }
 
 // parseExtraSANs 解析 IMTREE_TLS_SANS(逗号分隔):IP 进 IPAddresses,其余进 DNSNames。
@@ -551,6 +600,16 @@ func run() error {
 		webTLS.GetCertificate = reloader.GetCertificate
 		logger.Info("HTTPS 口使用外部证书",
 			"cert", cfg.TLS.CertFile, "key", cfg.TLS.KeyFile, "fingerprint", reloader.Fingerprint())
+	} else {
+		// 浏览器引擎拒绝 Ed25519 证书→浏览器口单独用 ECDSA P-256 自签叶;
+		// 帧口/节点口仍用 tlsCfg(Ed25519+根 CA pin),协议 PKI 不变。
+		extraDNS, extraIPs := parseExtraSANs(os.Getenv("IMTREE_TLS_SANS"))
+		hostName, _ := os.Hostname()
+		browserCert, berr := browserSelfSignedCert(hostName, extraDNS, extraIPs)
+		if berr != nil {
+			return berr
+		}
+		webTLS.Certificates = []tls.Certificate{browserCert}
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {

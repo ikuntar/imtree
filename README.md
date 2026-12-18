@@ -391,6 +391,7 @@ journalctl -u imtreed -f
 - systemd 单元已开 `ProtectSystem=strict` + `ReadWritePaths=/var/lib/imtree`;`data_dir` 若改到别处,必须同步改 `ReadWritePaths`。
 - 根 CA 私钥(`pki/root_ca.key`)是信任根:备份、限权(0600)、不要随镜像分发。客户端 pin 的是根 SPKI SHA-256。
 - 公网 IP/域名部署建议设置 `IMTREE_TLS_SANS=203.0.113.10,imtree.example.com`（逗号分隔）；否则自签叶证书的 SAN 只有 `localhost`、主机名、`127.0.0.1`/`::1`，用 IP 访问时浏览器/原生客户端仍会报主机名不匹配（即使已信任根 CA）。外部证书路线不受影响。
+- 浏览器口未配置 `tls.cert_file/key_file` 时使用独立的 **ECDSA P-256 自签叶**（Chromium/Firefox/WebKit 不接受 Ed25519 证书，会报 `ERR_SSL_VERSION_OR_CIPHER_MISMATCH`）；帧口/节点口仍按协议用 Ed25519 叶 + 根 CA pin，互不影响。
 
 ## 6. 文档索引
 
