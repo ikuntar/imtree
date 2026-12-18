@@ -390,6 +390,7 @@ journalctl -u imtreed -f
 - 服务端默认只绑回环是**故意的**:对外监听必须在配置里显式声明,避免误暴露。
 - systemd 单元已开 `ProtectSystem=strict` + `ReadWritePaths=/var/lib/imtree`;`data_dir` 若改到别处,必须同步改 `ReadWritePaths`。
 - 根 CA 私钥(`pki/root_ca.key`)是信任根:备份、限权(0600)、不要随镜像分发。客户端 pin 的是根 SPKI SHA-256。
+- 公网 IP/域名部署建议设置 `IMTREE_TLS_SANS=203.0.113.10,imtree.example.com`（逗号分隔）；否则自签叶证书的 SAN 只有 `localhost`、主机名、`127.0.0.1`/`::1`，用 IP 访问时浏览器/原生客户端仍会报主机名不匹配（即使已信任根 CA）。外部证书路线不受影响。
 
 ## 6. 文档索引
 

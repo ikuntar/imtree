@@ -104,10 +104,11 @@ func serverTLS(ca *pki.CA) (*tls.Config, error) {
 		return nil, err
 	}
 	host, _ := os.Hostname()
+	extraDNS, extraIPs := parseExtraSANs(os.Getenv("IMTREE_TLS_SANS"))
 	leafPEM, _, err := ca.IssueLeaf(pki.LeafRequest{
 		CommonName: "imtree-" + host,
-		DNSNames:   []string{"localhost", host},
-		IPs:        []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		DNSNames:   append([]string{"localhost", host}, extraDNS...),
+		IPs:        append([]net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}, extraIPs...),
 		PublicKey:  pub,
 		ServerOnly: true, // 审计 C2-F8:服务端叶仅 ServerAuth(客户端叶不可冒充)
 	})
@@ -128,6 +129,33 @@ func serverTLS(ca *pki.CA) (*tls.Config, error) {
 		MinVersion:   tls.VersionTLS13, // §1 钉死 TLS 1.3
 		NextProtos:   []string{"h2", "http/1.1"},
 	}, nil
+}
+
+// parseExtraSANs 解析 IMTREE_TLS_SANS(逗号分隔):IP 进 IPAddresses,其余进 DNSNames。
+// 用于 IP/域名公网部署:自签叶默认只有 localhost/主机名/回环,不含公网 8.x IP,
+// 否则即使客户端信任根 CA 也会因主机名不匹配失败。重复无害(去重见下)。
+func parseExtraSANs(raw string) (dns []string, ips []net.IP) {
+	seenDNS := map[string]bool{"localhost": true}
+	seenIP := map[string]bool{"127.0.0.1": true, "::1": true}
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if ip := net.ParseIP(p); ip != nil {
+			key := ip.String()
+			if !seenIP[key] {
+				seenIP[key] = true
+				ips = append(ips, ip)
+			}
+			continue
+		}
+		if !seenDNS[p] {
+			seenDNS[p] = true
+			dns = append(dns, p)
+		}
+	}
+	return dns, ips
 }
 
 func envTruthy(v string) bool {
