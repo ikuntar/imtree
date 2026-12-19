@@ -136,7 +136,7 @@
 
 - `invite_code` 必填;归一化容忍 Crockford 大小写与分隔符。
 - `username` / `password` **必填**(注册只经邀请码建号,2026-10-21 拍板):先建 `member` 账号,再单事务核销(`invites.redeemed_by` 需要真实 user id);核销失败会回补删除本次新建账号。`username` **禁止包含 `@`**(与密码登录标识路由区分),违规 → 400 `ERR_BAD_REQUEST`。
-- `email` / `email_code` **选填**,但须**成对提交**(只给其一 → 400 `ERR_BAD_REQUEST`):`email` 去首尾空白并转小写;填了必验 `purpose="register"` 的 6 位邮箱验证码(经 `POST /v1/auth/email-code` 获取;不存在/过期/已消费/超尝试次数 → 400);不填则账号邮箱未绑定(空串)。
+- `email` / `email_code` **选填**,但须**成对提交**(只给其一 → 400 `ERR_BAD_REQUEST`):`email` 去首尾空白并转小写;填了必验 `purpose="register"` 的 6 位邮箱验证码(经 `POST /v1/auth/email-code` 获取;不存在/过期/已消费/超尝试次数 → **401 `ERR_NOT_AUTHENTICATED`**);不填则账号邮箱未绑定(空串)。
 - 邮箱重名(已被其他用户绑定)→ **409 `ERR_CONFLICT`**(部分唯一索引 `ux_users_email`)。
 - **已移除「只核销不建号」模式**:该模式核销记录无主体(FK 必失败),现直接 400 `ERR_BAD_REQUEST`。
 - 用户名重名 → 409 `ERR_CONFLICT`(见 §1.6 的用户名唯一口径)。
@@ -153,7 +153,8 @@
 
 | 状态 | 码 | 场景 |
 |---|---|---|
-| 400 | `ERR_BAD_REQUEST` | JSON 非法/未知字段/缺 `invite_code`/用户名口令只给一个/`username` 含 `@`/`email` 与 `email_code` 不成对或验证码无效;以及**不存在、过期、用完、已吊销、字符非法**统一此响应 |
+| 400 | `ERR_BAD_REQUEST` | JSON 非法/未知字段/缺 `invite_code`/用户名口令只给一个/`username` 含 `@`/`email` 与 `email_code` 不成对;以及**不存在、过期、用完、已吊销、字符非法**统一此响应 |
+| 401 | `ERR_NOT_AUTHENTICATED` | `email_code` 无效、过期、已消费或超过尝试次数 |
 | 409 | `ERR_CONFLICT` | 用户名或邮箱已被占用 |
 | 429 | `ERR_RATE_LIMITED` | 固定键限速 |
 | 500 | `ERR_INTERNAL` | 建号落库失败(如磁盘/约束错误) |
@@ -200,15 +201,14 @@
 { "email_code": "123456", "new_password": "…" }
 ```
 
-- `new_password` 必填非空;`old_password` 与 `email_code` 必须且只能给一个(都给/都不给 → 400 `ERR_BAD_REQUEST`)。
-- `old_password` 路径校验当前口令;`email_code` 路径使用当前账号**已绑定邮箱**收到的 `purpose="change_password"` 6 位验证码(经 `POST /v1/account/email-code` 获取),未绑定邮箱或验证码无效/过期/已消费 → 400 `ERR_BAD_REQUEST`。
-- 实现层不校验最小长度(口令强度由客户端/运维约束)。
+- `new_password` 必填且至少 8 位字符(`auth.ValidatePassword`);`old_password` 与 `email_code` 必须且只能给一个(都给/都不给 → 400 `ERR_BAD_REQUEST`)。
+- `old_password` 路径校验当前口令;`email_code` 路径使用当前账号**已绑定邮箱**收到的 `purpose="change_password"` 6 位验证码(经 `POST /v1/account/email-code` 获取),未绑定邮箱 → 400 `ERR_BAD_REQUEST`,验证码无效/过期/已消费/超尝试次数 → **401 `ERR_NOT_AUTHENTICATED`**(与旧口令错误同口径)。
 
 响应 `200`:`{ "user_id": "…", "status": "changed" }`
 
 副作用:**除当前设备外,全部设备凭证吊销**并清 token_hash;当前会话保留。旧口令错误 → 401 `ERR_NOT_AUTHENTICATED`(与登录同口径,不区分"无此人/口令错")。
 
-错误:400(字段组合非法/JSON 非法/邮箱验证码无效或未绑定邮箱);401(旧口令错误或未认证);429。
+错误:400(字段组合非法/口令不足 8 位/JSON 非法/未绑定邮箱);401(旧口令错误/邮箱验证码无效/未认证);429。
 
 ### 1.5 POST `/v1/auth/l1` — 签发 L1 一次性核销码 [EXT]
 
@@ -1112,19 +1112,18 @@ Query 参数:
 
 ### 1.37 GET `/v1/auth/capabilities` — 登录与邮箱能力探测 [P§3.5]
 
-鉴权:**无**。请求:无参数。
+鉴权:**无**。请求:无参数(只读无单独限速;非 GET → 405)。
 
 响应 `200`:
 
 ```json
-{ "password_login": true, "email_code_login": true, "email_code_register": true,
-  "email_bind": true, "email_change": true, "mail_configured": true }
+{ "email_code_enabled": true }
 ```
 
-- 所有字段为 bool,字段只增;`mail_configured` 表示服务端已配置可用邮件通道(`mail.provider` 非空)。
-- `mail_configured=false` 时邮箱相关能力(`email_code_login`/`email_code_register`/`email_bind`/`email_change`)均为 `false`:客户端隐藏/置灰邮箱验证码入口,不发起验证码请求(否则回 503 `ERR_MAIL_UNAVAILABLE`)。
+- `email_code_enabled` 为 bool,表示服务端已配置可用邮件通道(`mail.provider` 非空)。
+- `email_code_enabled=false` 时客户端隐藏/置灰邮箱验证码入口,不发起验证码请求(否则回 503 `ERR_MAIL_UNAVAILABLE`)。
 
-错误:429;500。
+错误:405(非 GET);500。
 
 ### 1.38 POST `/v1/auth/email-code` — 发送登录/注册邮箱验证码 [P§3.5]
 
@@ -1142,11 +1141,11 @@ Query 参数:
 { "email": "alice@example.com", "purpose": "register", "invite_code": "CROCKFORD-BASE32" }
 ```
 
-- `email` 必填,去首尾空白并转小写;`purpose` 可选,取值 `login`(缺省)| `register`。
-- `purpose=register` **必带 `invite_code`**(缺失/空 → 400 `ERR_BAD_REQUEST`);邀请码本身的有效性最终在 `POST /v1/invites/redeem` 核销时判定。
-- `purpose=login` **防枚举**:无论邮箱是否已绑定、账号是否存在或已停用,统一返回 `200 { "status": "sent", "cooldown_secs": 60 }`;仅对真实绑定的活跃账号投递验证码。
+- `email` 必填,去首尾空白并转小写;`purpose` 必填,取值 `login` | `register`。
+- `purpose=register` **必带 `invite_code`**(缺失/空 → 400 `ERR_BAD_REQUEST`),先只读校验邀请码有效(无效 → 400)并检查邮箱未被占用(已占用 → **409 `ERR_CONFLICT`**),随后同步发信。
+- `purpose=login` **防枚举**:无论邮箱是否已绑定、账号是否存在、已停用或处于同邮箱 DB 冷却期,统一返回 `200 { "status": "sent", "cooldown_secs": 60 }`;仅对真实绑定的活跃账号异步投递验证码。
 - 验证码 6 位数字,TTL 10 分钟、同邮箱冷却 60s、最多尝试 5 次。
-- 限速:`KindEmailCode` 5/小时/邮箱(含 60s 冷却)+ `KindEmailCodeIP` 15/小时/IP,超限 429 `ERR_RATE_LIMITED`。
+- 限速:`KindEmailCode` 5/小时/邮箱 + `KindEmailCodeIP` 15/小时/IP(对存在与不存在邮箱一视同仁),超限 429 `ERR_RATE_LIMITED`。
 - 邮件通道未配置(SMTP/log)或发信失败 → 503 `ERR_MAIL_UNAVAILABLE`(提示管理员配置邮件服务,不自动重试)。
 
 响应 `200`:
@@ -1155,7 +1154,7 @@ Query 参数:
 { "status": "sent", "cooldown_secs": 60 }
 ```
 
-错误:400(字段非法/`register` 缺 `invite_code`);429;503 `ERR_MAIL_UNAVAILABLE`;500。
+错误:400(字段非法/`register` 缺 `invite_code` 或邀请码无效);409(`register` 邮箱已被占用);429;503 `ERR_MAIL_UNAVAILABLE`;500。
 
 ### 1.39 POST `/v1/account/email-code` — 账号自助验证码 [P§3.5]
 
@@ -1197,17 +1196,17 @@ Query 参数:
 - `new_email` / `new_email_code` 必填;`new_email` 去首尾空白并转小写;`new_email_code` 为 6 位数字。
 - **首次绑定**(当前账号未绑定邮箱):须 `password`(当前口令)+ `purpose="bind_email"` 的 `new_email_code`;不接受 `old_email_code`(提供 → 400 `ERR_BAD_REQUEST`)。
 - **换绑**(当前账号已绑定邮箱):`password` 与 `old_email_code` **互斥二选一**(都给/都不给 → 400 `ERR_BAD_REQUEST`),其中 `old_email_code` 为原绑定邮箱收到的 `purpose="change_email_old"` 验证码;同时必验 `purpose="change_email_new"` 的 `new_email_code`。
-- `new_email` 已被其他用户占用 → **409 `ERR_CONFLICT`**;当前口令错误 → 401 `ERR_NOT_AUTHENTICATED`;验证码无效/过期/已消费/超尝试次数 → 400 `ERR_BAD_REQUEST`。提交复用 `KindLogin` 双键限速(账号 + IP)。
-- 成功后更新 `users.email`;**作废该用户所有未用验证码**;**除当前设备外全端下线**(吊销其余设备凭证并清 token_hash)。
+- `new_email` 已被其他用户占用 → **409 `ERR_CONFLICT`**;当前口令错误或验证码无效/过期/已消费/超尝试次数 → **401 `ERR_NOT_AUTHENTICATED`**。提交复用 `KindLogin` 双键限速(账号 + IP)。
+- 成功后更新 `users.email` 并**作废该用户所有未用验证码**;首次绑定(`status: "bound"`)**不踢**其他设备(`revoked_others: false`),换绑(`status: "changed"`)**除当前设备外全端下线**(吊销其余设备凭证并清 token_hash,实时踢线,`revoked_others: true`)。
 
 响应 `200`:
 
 ```json
 { "user_id": "u1", "email": "new@example.com",
-  "status": "bound", "revoked_others": 2 }
+  "status": "bound", "revoked_others": false }
 ```
 
 - `status`:`bound`(首次绑定)| `changed`(换绑)。
-- `revoked_others`:本次被下线的其它设备/会话数(int)。
+- `revoked_others`:bool(换绑为 `true`,首次绑定为 `false`)。
 
-错误:400(字段/组合非法/验证码无效);401(未认证/当前口令错误);409(邮箱已占用);429;500。
+错误:400(字段/组合非法/未绑定时传 `old_email_code`/新邮箱与当前相同);401(未认证/当前口令错误/验证码无效);409(邮箱已占用);429;500。

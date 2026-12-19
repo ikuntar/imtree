@@ -216,6 +216,39 @@ func TestEmailCapabilitiesAndPublicCodes(t *testing.T) {
 		t.Fatalf("expected exactly 1 mail to admin@example.com, got %+v", msgs)
 	}
 
+	// 冷却期内二次登录发码仍防枚举:真实活跃账号与不存在邮箱均返回 200 且键一致,不重复发信。
+	r1b := env.do(http.MethodPost, "/v1/auth/email-code", map[string]any{"email": "admin@example.com", "purpose": "login"}, "")
+	r2b := env.do(http.MethodPost, "/v1/auth/email-code", map[string]any{"email": "ghost@example.com", "purpose": "login"}, "")
+	env.h.WaitMail()
+	if r1b.Code != http.StatusOK || r2b.Code != http.StatusOK {
+		t.Fatalf("cooldown expected 200/200, got %d/%d (%s / %s)", r1b.Code, r2b.Code, r1b.Body.String(), r2b.Body.String())
+	}
+	var b1, b2 map[string]any
+	if err := json.Unmarshal(r1b.Body.Bytes(), &b1); err != nil {
+		t.Fatalf("unmarshal r1b: %v", err)
+	}
+	if err := json.Unmarshal(r2b.Body.Bytes(), &b2); err != nil {
+		t.Fatalf("unmarshal r2b: %v", err)
+	}
+	if _, ok1 := b1["status"]; !ok1 {
+		t.Fatalf("r1b missing status: %v", b1)
+	}
+	if _, ok1 := b1["cooldown_secs"]; !ok1 {
+		t.Fatalf("r1b missing cooldown_secs: %v", b1)
+	}
+	if _, ok2 := b2["status"]; !ok2 {
+		t.Fatalf("r2b missing status: %v", b2)
+	}
+	if _, ok2 := b2["cooldown_secs"]; !ok2 {
+		t.Fatalf("r2b missing cooldown_secs: %v", b2)
+	}
+	if len(b1) != len(b2) {
+		t.Fatalf("cooldown response shape differs: %v vs %v", b1, b2)
+	}
+	if got := env.mailer.all(); len(got) != 1 {
+		t.Fatalf("cooldown must not send duplicate mail, got %d", len(got))
+	}
+
 	// 邀请注册发码
 	invCode, _, err := env.svc.CreateInvite(context.Background(), "u-admin", "test")
 	if err != nil {

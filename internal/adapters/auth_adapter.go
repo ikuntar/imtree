@@ -175,7 +175,7 @@ func (a *AuthAdapter) authEmailCode(ctx context.Context, p *frame.AuthPayload, d
 	if err != nil {
 		return nil, &auth.Error{Code: auth.ErrCodeInternal, Message: fmt.Sprintf("查邮箱用户: %v", err)}
 	}
-	if err := a.Svc.VerifyAndConsumeEmailCode(ctx, normEmail, "",
+	if err := a.Svc.VerifyAndConsumeEmailCode(ctx, normEmail, uid,
 		auth.EmailPurposeLogin, strings.TrimSpace(p.Code)); err != nil {
 		return nil, err
 	}
@@ -323,5 +323,3 @@ func mustSub(svc *auth.Service, ctx context.Context, token string) string {
 	}
 	return ""
 }
-
-// __APPEND_AUTH__

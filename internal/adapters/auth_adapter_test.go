@@ -132,14 +132,18 @@ func emailCodeHashForTest(purpose, email, code, salt string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// seedEmailCode 直接播种 email_codes 行(登录码/指定过期时刻)。
-func seedEmailCode(t *testing.T, db *store.DB, id, email, purpose, code string, expiresAt int64) {
+// seedEmailCode 直接播种 email_codes 行(登录码/指定过期时刻;userID 空串写 NULL)。
+func seedEmailCode(t *testing.T, db *store.DB, id, userID, email, purpose, code string, expiresAt int64) {
 	t.Helper()
 	salt := "test-salt-" + id
+	var uidArg any
+	if userID != "" {
+		uidArg = userID
+	}
 	if _, err := db.ExecRaw(context.Background(),
-		`INSERT INTO email_codes(id,email,purpose,code_hash,salt,expires_at,created_at)
-		 VALUES(?,?,?,?,?,?,?)`,
-		id, email, purpose, emailCodeHashForTest(purpose, email, code, salt), salt, expiresAt, time.Now().Unix()); err != nil {
+		`INSERT INTO email_codes(id,user_id,email,purpose,code_hash,salt,expires_at,created_at)
+		 VALUES(?,?,?,?,?,?,?,?)`,
+		id, uidArg, email, purpose, emailCodeHashForTest(purpose, email, code, salt), salt, expiresAt, time.Now().Unix()); err != nil {
 		t.Fatalf("seed email_codes %s: %v", id, err)
 	}
 }
@@ -226,7 +230,7 @@ func TestAuthenticatePasswordUnknownEmailAndWrongPasswordSameError(t *testing.T)
 func TestAuthenticateEmailCodeLogin(t *testing.T) {
 	a, db := newRealAuthAdapter(t)
 	seedAuthUser(t, db, "u-mail", "mailuser", "mail@example.com", "mail-secret", 0)
-	seedEmailCode(t, db, "ec-login-1", "mail@example.com", auth.EmailPurposeLogin,
+	seedEmailCode(t, db, "ec-login-1", "u-mail", "mail@example.com", auth.EmailPurposeLogin,
 		"123456", time.Now().Add(10*time.Minute).Unix())
 	method := "email_code"
 
@@ -262,7 +266,7 @@ func TestAuthenticateEmailCodeRejects(t *testing.T) {
 	t.Run("错码", func(t *testing.T) {
 		a, db := newRealAuthAdapter(t)
 		seedAuthUser(t, db, "u-mail", "mailuser", "mail@example.com", "mail-secret", 0)
-		seedEmailCode(t, db, "ec-wrong", "mail@example.com", auth.EmailPurposeLogin,
+		seedEmailCode(t, db, "ec-wrong", "u-mail", "mail@example.com", auth.EmailPurposeLogin,
 			"123456", time.Now().Add(10*time.Minute).Unix())
 		dev := "dev-wrong-code"
 		_, err := a.Authenticate("email_code", &frame.AuthPayload{
@@ -279,7 +283,7 @@ func TestAuthenticateEmailCodeRejects(t *testing.T) {
 	t.Run("过期码", func(t *testing.T) {
 		a, db := newRealAuthAdapter(t)
 		seedAuthUser(t, db, "u-mail", "mailuser", "mail@example.com", "mail-secret", 0)
-		seedEmailCode(t, db, "ec-expired", "mail@example.com", auth.EmailPurposeLogin,
+		seedEmailCode(t, db, "ec-expired", "u-mail", "mail@example.com", auth.EmailPurposeLogin,
 			"123456", time.Now().Add(-time.Minute).Unix())
 		dev := "dev-expired-code"
 		_, err := a.Authenticate("email_code", &frame.AuthPayload{
@@ -296,7 +300,7 @@ func TestAuthenticateEmailCodeRejects(t *testing.T) {
 	t.Run("停用账号", func(t *testing.T) {
 		a, db := newRealAuthAdapter(t)
 		seedAuthUser(t, db, "u-disabled", "disabled", "disabled@example.com", "disabled-secret", 1)
-		seedEmailCode(t, db, "ec-disabled", "disabled@example.com", auth.EmailPurposeLogin,
+		seedEmailCode(t, db, "ec-disabled", "u-disabled", "disabled@example.com", auth.EmailPurposeLogin,
 			"123456", time.Now().Add(10*time.Minute).Unix())
 		dev := "dev-disabled"
 		_, err := a.Authenticate("email_code", &frame.AuthPayload{
@@ -327,6 +331,21 @@ func TestAuthenticateEmailCodeRejects(t *testing.T) {
 		})
 		if !errors.Is(err, auth.ErrEmailCodeInvalid) {
 			t.Fatalf("未知邮箱应回 ErrEmailCodeInvalid,实际 %v", err)
+		}
+	})
+
+	t.Run("绑定其他用户", func(t *testing.T) {
+		a, db := newRealAuthAdapter(t)
+		seedAuthUser(t, db, "u-mail", "mailuser", "mail@example.com", "mail-secret", 0)
+		seedAuthUser(t, db, "u-other", "otheruser", "other@example.com", "other-secret", 0)
+		seedEmailCode(t, db, "ec-other-uid", "u-other", "mail@example.com", auth.EmailPurposeLogin,
+			"123456", time.Now().Add(10*time.Minute).Unix())
+		dev := "dev-other-uid"
+		_, err := a.Authenticate("email_code", &frame.AuthPayload{
+			Method: &method, Email: "mail@example.com", Code: "123456", DeviceID: &dev,
+		})
+		if !errors.Is(err, auth.ErrEmailCodeInvalid) {
+			t.Fatalf("绑定其他用户的登录码应回 ErrEmailCodeInvalid,实际 %v", err)
 		}
 	})
 

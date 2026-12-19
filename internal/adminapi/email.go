@@ -166,15 +166,19 @@ func (h *Handler) authEmailCode(w http.ResponseWriter, r *http.Request) {
 			code, expiresAt, cd, cerr := h.emailAuth.CreateEmailCode(
 				r.Context(), normEmail, uid, auth.EmailPurposeLogin)
 			if cerr != nil {
-				// 冷却期/限速 → 429;其他错误按 auth 类型化错误映射。
-				writeErr(w, mapAuthErr(cerr))
-				return
+				// 防枚举:同邮箱 DB 冷却期只影响真实活跃账号,若回 429 会泄露账号存在性;
+				// 外层 allowEmailCode 已按 IP/邮箱统一限速。冷却期内静默不重发,仍回 200。
+				if auth.CodeOf(cerr) != auth.ErrCodeRateLimited {
+					writeErr(w, mapAuthErr(cerr))
+					return
+				}
+			} else {
+				if cd > 0 {
+					cooldownSecs = cd
+				}
+				h.sendEmailCodeAsync(normEmail, auth.EmailPurposeLogin, code,
+					emailCodeTTL(expiresAt, h.now()))
 			}
-			if cd > 0 {
-				cooldownSecs = cd
-			}
-			h.sendEmailCodeAsync(normEmail, auth.EmailPurposeLogin, code,
-				emailCodeTTL(expiresAt, h.now()))
 		}
 		// 防枚举:无论邮箱是否存在/停用/真实投递,统一 200 同形态。
 		writeJSON(w, http.StatusOK, map[string]any{
