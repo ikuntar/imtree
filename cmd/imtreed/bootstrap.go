@@ -40,8 +40,9 @@ import (
 const (
 	// envAdminUser/envAdminPass:CI/容器部署不便传 flag 时的口令来源
 	// (口令优先走环境变量,避免出现在进程参数与 shell history 里)。
-	envAdminUser = "IMTREE_ADMIN_USER"
-	envAdminPass = "IMTREE_ADMIN_PASSWORD"
+	envAdminUser  = "IMTREE_ADMIN_USER"
+	envAdminPass  = "IMTREE_ADMIN_PASSWORD"
+	envAdminEmail = "IMTREE_ADMIN_EMAIL"
 
 	// minAdminPasswordLen 口令下界。bootstrap 是提权入口,不设下界等于给弱口令
 	// 开管理员后门;8 为最低可接受值(auth 侧无统一口令策略,故在此钉死)。
@@ -68,6 +69,7 @@ func runBootstrap(args []string) error {
 	configPath := fs.String("config", "", "配置文件路径(与 imtreed 启动同语义)")
 	username := fs.String("username", "", "管理员用户名(登录名);缺省读 "+envAdminUser)
 	password := fs.String("password", "", "管理员口令(≥8 位);缺省读 "+envAdminPass+"(推荐)")
+	email := fs.String("email", "", "管理员邮箱(可选);缺省读 "+envAdminEmail)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil // -h/--help 属正常退出,不当失败
@@ -88,8 +90,20 @@ func runBootstrap(args []string) error {
 	if pass == "" {
 		pass = os.Getenv(envAdminPass)
 	}
+	em := strings.TrimSpace(*email)
+	if em == "" {
+		em = strings.TrimSpace(os.Getenv(envAdminEmail))
+	}
 	if user == "" || pass == "" {
 		return fmt.Errorf("bootstrap: 需要用户名与口令(-username/-password,或环境变量 %s/%s)", envAdminUser, envAdminPass)
+	}
+	if err := auth.ValidateUsername(user); err != nil {
+		return fmt.Errorf("bootstrap: 用户名非法: %w", err)
+	}
+	if em != "" {
+		if _, err := auth.NormalizeEmail(em); err != nil {
+			return fmt.Errorf("bootstrap: 邮箱非法: %w", err)
+		}
 	}
 
 	cfg, err := config.Load(*configPath)
@@ -109,7 +123,7 @@ func runBootstrap(args []string) error {
 	}
 	defer func() { _ = db.Close() }()
 
-	res, err := bootstrapAdmin(ctx, db, user, pass)
+	res, err := bootstrapAdmin(ctx, db, user, pass, em)
 	if err != nil {
 		return err
 	}
@@ -135,13 +149,21 @@ func runBootstrap(args []string) error {
 // 在 store.InTx 内做「查 admin + 查重名 + INSERT」——单写队列串行化,天然防并发
 // 双建(两个 bootstrap 进程并发也只有一个能过 admin 存在性检查)。
 // 口令哈希在事务外算:argon2id 约百毫秒,不应占住单写连接。
-func bootstrapAdmin(ctx context.Context, db *store.DB, username, password string) (bootstrapResult, error) {
+func bootstrapAdmin(ctx context.Context, db *store.DB, username, password string, email ...string) (bootstrapResult, error) {
 	var res bootstrapResult
-	if strings.TrimSpace(username) == "" {
-		return res, errors.New("bootstrap: 用户名不能为空")
+	if err := auth.ValidateUsername(username); err != nil {
+		return res, fmt.Errorf("bootstrap: 用户名非法: %w", err)
 	}
 	if len(password) < minAdminPasswordLen {
 		return res, fmt.Errorf("bootstrap: 口令至少 %d 位", minAdminPasswordLen)
+	}
+	var emailArg any
+	if len(email) > 0 && strings.TrimSpace(email[0]) != "" {
+		normEmail, err := auth.NormalizeEmail(email[0])
+		if err != nil {
+			return res, fmt.Errorf("bootstrap: 邮箱非法: %w", err)
+		}
+		emailArg = normEmail
 	}
 	encoded, err := auth.HashPassword(password)
 	if err != nil {
@@ -177,9 +199,9 @@ func bootstrapAdmin(ctx context.Context, db *store.DB, username, password string
 		}
 		// ③ 建号。quota_bytes=NULL → 走全局默认配额(Q14);created_at=unixepoch。
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO users(id, name, pass_hash, role, quota_bytes, created_at)
-			 VALUES(?, ?, ?, 'admin', NULL, ?)`,
-			uid, username, encoded, now); err != nil {
+			`INSERT INTO users(id, name, email, pass_hash, role, quota_bytes, created_at)
+			 VALUES(?, ?, ?, ?, 'admin', NULL, ?)`,
+			uid, username, emailArg, encoded, now); err != nil {
 			return fmt.Errorf("bootstrap: 建管理员: %w", err)
 		}
 		res.Created, res.UserID, res.AdminName = true, uid, username

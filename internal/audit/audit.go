@@ -47,9 +47,13 @@ const (
 	ActionDelete       = "delete" // 删除(本包自动记录)
 	// 管理端治理动作(docs/ADMIN-DESIGN.md §4):全部 security=true,
 	// detail 只放计数/原因,绝不放明文口令或 token。
-	ActionUserDisable    = "user_disable"
-	ActionUserEnable     = "user_enable"
-	ActionUserPassword   = "user_password_reset"
+	ActionUserDisable  = "user_disable"
+	ActionUserEnable   = "user_enable"
+	ActionUserPassword = "user_password_reset"
+	// 邮箱/口令自助变更与验证码发送(安全事件必录)。
+	ActionPasswordChange = "user_password_change"
+	ActionEmailChange    = "user_email_change"
+	ActionEmailCodeSend  = "email_code_send"
 	ActionUserRoleChange = "user_role_change"
 	ActionUserKick       = "user_kick"
 	ActionConvFreeze     = "conv_freeze"

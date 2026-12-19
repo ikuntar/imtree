@@ -104,3 +104,10 @@
 - `kind='token'`:短时凭证(L1/分享口令),`exp` 必填并按 2h/3650 天规则夹取;
 - `kind='acl'`:长期策略行(目录挂载/服务分享到会话),`exp=0` 表示不自动过期;
   读路径统一 `(kind='acl' OR exp > now)`。撤销仍是显式动作(`revoked=1`),不靠过期隐式失效。
+
+## 邮件与验证码(2026-12-19,`mail` 配置节)
+- `mail.provider`:`""`(默认,未启用,邮箱验证码端点回 503 `ERR_MAIL_UNAVAILABLE`)| `smtp` | `log`(开发用,验证码写服务端日志,仍按通道可用处理)。
+- SMTP 连接:`mail.host`、`mail.port`、`mail.tls_mode`(`""` 按端口推断:465→`implicit`、587→`starttls`;`implicit`=465 隐式 TLS;`starttls`=587 STARTTLS;`none` 仅允许回环地址/开发,非回环必须带 TLS)、`mail.username`、`mail.password`、`mail.from`、`mail.from_name`;实现走标准库 `net/smtp`,支持 465 隐式 TLS 与 587 STARTTLS。
+- 时效与防爆破:`mail.timeout` 默认 `10s`;`mail.code_ttl` 默认 `10m`;`mail.code_cooldown` 默认 `60s`;`mail.max_attempts` 默认 `5`。验证码 6 位数字,库中存 `code_hash` + 独立 `salt`。
+- 环境变量:`IMTREE_MAIL_PROVIDER`;SMTP 各项由 `IMTREE_SMTP_*` 覆盖(`IMTREE_SMTP_HOST`、`IMTREE_SMTP_PORT`、`IMTREE_SMTP_TLS_MODE`、`IMTREE_SMTP_USERNAME`、`IMTREE_SMTP_PASSWORD`、`IMTREE_SMTP_FROM`、`IMTREE_SMTP_FROM_NAME` 等)。取值优先级:环境变量 > 配置文件 > 默认。
+- 限速档:`KindEmailCode` = **5/小时/邮箱 + 60s 冷却**(超冷却或超小时配额均 429 `ERR_RATE_LIMITED`);`KindEmailCodeIP` = **15/小时/IP**;`POST /v1/email` 绑定/换绑提交复用 `KindLogin` 双键限速(账号 + IP)。

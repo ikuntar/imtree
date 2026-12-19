@@ -1,18 +1,22 @@
-// auth_adapter_test.go:agent 登录(method=agent/agent_token,Q11)分派用例。
-// agent 路径不触达存储(不带设备绑定),故用 noopStore 构造 Service。
+// auth_adapter_test.go:agent 登录(method=agent/agent_token,Q11)与密码/邮箱
+// 验证码登录(identifier/email_code,Task 3B)分派及错误口径用例。
 package adapters
 
 import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"imtree/internal/auth"
 	"imtree/internal/frame"
+	"imtree/internal/store"
 )
 
 // noopStore 满足 auth.Store;仅为构造 Service(agent 路径不经存储)。
@@ -75,4 +79,267 @@ func TestAuthenticateAgent(t *testing.T) {
 	if _, err := a.Authenticate("agent", &frame.AuthPayload{Method: &method, DeviceID: &dev}); err == nil {
 		t.Fatal("空 token 应拒")
 	}
+}
+
+// newRealAuthAdapter 真 SQLite + 真 auth.Service(含签发密钥与初始化表)。
+func newRealAuthAdapter(t *testing.T) (*AuthAdapter, *store.DB) {
+	t.Helper()
+	db := newAdapterDB(t)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := "test-kid-1"
+	sign := func(msg []byte) (string, []byte, error) { return kid, ed25519.Sign(priv, msg), nil }
+	verify := func(k string, msg, sig []byte) error {
+		if k != kid {
+			return fmt.Errorf("未知 kid %q", k)
+		}
+		if !ed25519.Verify(pub, msg, sig) {
+			return fmt.Errorf("验签失败")
+		}
+		return nil
+	}
+	svc := auth.NewService(db, nil, sign, verify)
+	if err := svc.Init(context.Background()); err != nil {
+		t.Fatalf("auth.Service.Init: %v", err)
+	}
+	return &AuthAdapter{Svc: svc, DB: db, VerifyPassword: auth.VerifyPasswordHash}, db
+}
+
+// seedAuthUser 插入测试账号;email 为空时写 NULL(不占唯一索引)。
+func seedAuthUser(t *testing.T, db *store.DB, id, name, email, password string, disabled int) {
+	t.Helper()
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	var emailVal any
+	if email != "" {
+		emailVal = email
+	}
+	if _, err := db.ExecRaw(context.Background(),
+		`INSERT INTO users(id,name,email,pass_hash,role,disabled,created_at)
+		 VALUES(?,?,?,?, 'member', ?, 1)`,
+		id, name, emailVal, hash, disabled); err != nil {
+		t.Fatalf("seed user %s: %v", id, err)
+	}
+}
+
+// emailCodeHashForTest 复刻 auth.hashEmailCode 口径。
+func emailCodeHashForTest(purpose, email, code, salt string) string {
+	sum := sha256.Sum256([]byte("imtree-email-code-v1|" + salt + "|" + purpose + "|" + email + "|" + code))
+	return hex.EncodeToString(sum[:])
+}
+
+// seedEmailCode 直接播种 email_codes 行(登录码/指定过期时刻)。
+func seedEmailCode(t *testing.T, db *store.DB, id, email, purpose, code string, expiresAt int64) {
+	t.Helper()
+	salt := "test-salt-" + id
+	if _, err := db.ExecRaw(context.Background(),
+		`INSERT INTO email_codes(id,email,purpose,code_hash,salt,expires_at,created_at)
+		 VALUES(?,?,?,?,?,?,?)`,
+		id, email, purpose, emailCodeHashForTest(purpose, email, code, salt), salt, expiresAt, time.Now().Unix()); err != nil {
+		t.Fatalf("seed email_codes %s: %v", id, err)
+	}
+}
+
+// TestAuthenticatePasswordIdentifiers 密码登录标识路由:username / user_id(经
+// Identifier 与旧字段 Username)/ 邮箱(大写+首尾空格)/ identifier 优先级。
+func TestAuthenticatePasswordIdentifiers(t *testing.T) {
+	a, db := newRealAuthAdapter(t)
+	seedAuthUser(t, db, "u-alice", "alice", "alice@example.com", "alice-secret", 0)
+	seedAuthUser(t, db, "u-bob", "bob", "bob@example.com", "bob-secret", 0)
+
+	method := "password"
+	cases := []struct {
+		name              string
+		ident, legacyUser string
+		password          string
+	}{
+		{"用户名(旧字段)", "", "alice", "alice-secret"},
+		{"用户名(Identifier)", "alice", "", "alice-secret"},
+		{"用户名带首尾空格(Identifier)", "  alice  ", "", "alice-secret"},
+		{"user_id(Identifier)", "u-alice", "", "alice-secret"},
+		{"user_id(旧字段 Username)", "", "u-alice", "alice-secret"},
+		{"邮箱(大写+首尾空格)", "  ALICE@Example.COM  ", "", "alice-secret"},
+		{"Identifier 优先于 Username", "alice", "bob", "alice-secret"},
+	}
+	for i, tc := range cases {
+		dev := fmt.Sprintf("dev-pw-%d", i)
+		res, err := a.Authenticate("password", &frame.AuthPayload{
+			Method: &method, Identifier: tc.ident, Username: tc.legacyUser,
+			Password: tc.password, DeviceID: &dev,
+		})
+		if err != nil {
+			t.Fatalf("%s: 登录应成功,实际 %v", tc.name, err)
+		}
+		if res.AuthResult.UserID != "user:u-alice" {
+			t.Fatalf("%s: UserID 应为 user:u-alice,得到 %q", tc.name, res.AuthResult.UserID)
+		}
+		if res.OK == nil || res.OK.AccessToken == "" || res.OK.RefreshToken == "" {
+			t.Fatalf("%s: AUTH_OK 应下发 access/refresh", tc.name)
+		}
+	}
+
+	// 空标识/空口令 → 未认证。
+	for _, p := range []*frame.AuthPayload{
+		{Method: &method, Password: "alice-secret", DeviceID: ptr("dev-empty-1")},
+		{Method: &method, Identifier: "alice", DeviceID: ptr("dev-empty-2")},
+	} {
+		if _, err := a.Authenticate("password", p); !errors.Is(err, auth.ErrNotAuthenticated) {
+			t.Fatalf("空标识/空口令应 ErrNotAuthenticated,实际 %v", err)
+		}
+	}
+}
+
+func ptr(s string) *string { return &s }
+
+// TestAuthenticatePasswordUnknownEmailAndWrongPasswordSameError 未知邮箱与错口令
+// 返回同一错误(防枚举口径)。
+func TestAuthenticatePasswordUnknownEmailAndWrongPasswordSameError(t *testing.T) {
+	a, db := newRealAuthAdapter(t)
+	seedAuthUser(t, db, "u-known", "known", "known@example.com", "correct-secret", 0)
+	method := "password"
+
+	dev1 := "dev-unk"
+	_, errUnknown := a.Authenticate("password", &frame.AuthPayload{
+		Method: &method, Identifier: "nobody@example.com", Password: "whatever", DeviceID: &dev1,
+	})
+	dev2 := "dev-wrong"
+	_, errWrong := a.Authenticate("password", &frame.AuthPayload{
+		Method: &method, Identifier: "known@example.com", Password: "wrong-secret", DeviceID: &dev2,
+	})
+	if errUnknown == nil || errWrong == nil {
+		t.Fatalf("未知邮箱/错密码都应拒绝,实际 %v / %v", errUnknown, errWrong)
+	}
+	if !errors.Is(errUnknown, auth.ErrUserNotFound) || !errors.Is(errWrong, auth.ErrUserNotFound) {
+		t.Fatalf("应同返回 ErrUserNotFound,实际 %v / %v", errUnknown, errWrong)
+	}
+	if errUnknown.Error() != errWrong.Error() {
+		t.Fatalf("未知邮箱与错密码错误不一致: %q vs %q", errUnknown, errWrong)
+	}
+}
+
+// TestAuthenticateEmailCodeLogin 邮箱(含大写/首尾空格)+验证码登录成功,且验证码
+// 一次性不可复用。
+func TestAuthenticateEmailCodeLogin(t *testing.T) {
+	a, db := newRealAuthAdapter(t)
+	seedAuthUser(t, db, "u-mail", "mailuser", "mail@example.com", "mail-secret", 0)
+	seedEmailCode(t, db, "ec-login-1", "mail@example.com", auth.EmailPurposeLogin,
+		"123456", time.Now().Add(10*time.Minute).Unix())
+	method := "email_code"
+
+	dev := "dev-mail"
+	res, err := a.Authenticate("email_code", &frame.AuthPayload{
+		Method: &method, Email: "  MAIL@Example.COM  ", Code: " 123456 ", DeviceID: &dev,
+	})
+	if err != nil {
+		t.Fatalf("邮箱验证码登录应成功: %v", err)
+	}
+	if res.AuthResult.UserID != "user:u-mail" {
+		t.Fatalf("UserID 应为 user:u-mail,得到 %q", res.AuthResult.UserID)
+	}
+	if res.OK == nil || res.OK.AccessToken == "" || res.OK.RefreshToken == "" {
+		t.Fatal("AUTH_OK 应下发 access/refresh")
+	}
+
+	// 同一验证码再次提交:一次性消费,必须拒绝。
+	dev2 := "dev-mail-2"
+	if _, err := a.Authenticate("email_code", &frame.AuthPayload{
+		Method: &method, Email: "mail@example.com", Code: "123456", DeviceID: &dev2,
+	}); err == nil {
+		t.Fatal("验证码复用应被拒绝")
+	} else if auth.CodeOf(err) != auth.ErrCodeNotAuthenticated {
+		t.Fatalf("验证码复用应回 ERR_NOT_AUTHENTICATED,实际 %v", err)
+	}
+}
+
+// TestAuthenticateEmailCodeRejects 错码/过期码/停用账号/未知邮箱拒登。
+func TestAuthenticateEmailCodeRejects(t *testing.T) {
+	method := "email_code"
+
+	t.Run("错码", func(t *testing.T) {
+		a, db := newRealAuthAdapter(t)
+		seedAuthUser(t, db, "u-mail", "mailuser", "mail@example.com", "mail-secret", 0)
+		seedEmailCode(t, db, "ec-wrong", "mail@example.com", auth.EmailPurposeLogin,
+			"123456", time.Now().Add(10*time.Minute).Unix())
+		dev := "dev-wrong-code"
+		_, err := a.Authenticate("email_code", &frame.AuthPayload{
+			Method: &method, Email: "mail@example.com", Code: "654321", DeviceID: &dev,
+		})
+		if err == nil {
+			t.Fatal("错码应拒登")
+		}
+		if auth.CodeOf(err) != auth.ErrCodeNotAuthenticated {
+			t.Fatalf("错码应回 ERR_NOT_AUTHENTICATED,实际 %v", err)
+		}
+	})
+
+	t.Run("过期码", func(t *testing.T) {
+		a, db := newRealAuthAdapter(t)
+		seedAuthUser(t, db, "u-mail", "mailuser", "mail@example.com", "mail-secret", 0)
+		seedEmailCode(t, db, "ec-expired", "mail@example.com", auth.EmailPurposeLogin,
+			"123456", time.Now().Add(-time.Minute).Unix())
+		dev := "dev-expired-code"
+		_, err := a.Authenticate("email_code", &frame.AuthPayload{
+			Method: &method, Email: "mail@example.com", Code: "123456", DeviceID: &dev,
+		})
+		if err == nil {
+			t.Fatal("过期码应拒登")
+		}
+		if auth.CodeOf(err) != auth.ErrCodeNotAuthenticated {
+			t.Fatalf("过期码应回 ERR_NOT_AUTHENTICATED,实际 %v", err)
+		}
+	})
+
+	t.Run("停用账号", func(t *testing.T) {
+		a, db := newRealAuthAdapter(t)
+		seedAuthUser(t, db, "u-disabled", "disabled", "disabled@example.com", "disabled-secret", 1)
+		seedEmailCode(t, db, "ec-disabled", "disabled@example.com", auth.EmailPurposeLogin,
+			"123456", time.Now().Add(10*time.Minute).Unix())
+		dev := "dev-disabled"
+		_, err := a.Authenticate("email_code", &frame.AuthPayload{
+			Method: &method, Email: "disabled@example.com", Code: "123456", DeviceID: &dev,
+		})
+		if err == nil {
+			t.Fatal("停用账号应拒登")
+		}
+		if auth.CodeOf(err) != auth.ErrCodeAccountDisabled {
+			t.Fatalf("停用账号应回 ERR_ACCOUNT_DISABLED,实际 %v", err)
+		}
+		// 停用拦截在设备登记之前:不得留下设备行。
+		var n int
+		if err := db.QueryRow(context.Background(),
+			`SELECT COUNT(*) FROM devices WHERE user_id='u-disabled'`).Scan(&n); err != nil {
+			t.Fatalf("查设备: %v", err)
+		}
+		if n != 0 {
+			t.Fatalf("停用拒登不应登记设备,实际 %d 行", n)
+		}
+	})
+
+	t.Run("未知邮箱", func(t *testing.T) {
+		a, _ := newRealAuthAdapter(t)
+		dev := "dev-unknown-mail"
+		_, err := a.Authenticate("email_code", &frame.AuthPayload{
+			Method: &method, Email: "ghost@example.com", Code: "123456", DeviceID: &dev,
+		})
+		if !errors.Is(err, auth.ErrEmailCodeInvalid) {
+			t.Fatalf("未知邮箱应回 ErrEmailCodeInvalid,实际 %v", err)
+		}
+	})
+
+	t.Run("缺字段", func(t *testing.T) {
+		a, _ := newRealAuthAdapter(t)
+		dev := "dev-missing"
+		for _, p := range []*frame.AuthPayload{
+			{Method: &method, Code: "123456", DeviceID: &dev},
+			{Method: &method, Email: "mail@example.com", DeviceID: &dev},
+		} {
+			if _, err := a.Authenticate("email_code", p); !errors.Is(err, auth.ErrNotAuthenticated) {
+				t.Fatalf("缺 email/code 应 ErrNotAuthenticated,实际 %v", err)
+			}
+		}
+	})
 }

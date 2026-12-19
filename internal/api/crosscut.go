@@ -64,10 +64,22 @@ func loginKeys(sess *Session, p *frame.AuthPayload, rid uint32) []string {
 	}
 	if p != nil && p.DeviceID != nil && *p.DeviceID != "" {
 		keys = append(keys, "dev:"+*p.DeviceID)
-	} else if p != nil && p.Username != "" {
-		keys = append(keys, "user:"+p.Username) // 无设备密钥场景的凭证维度兜底
 	} else {
-		keys = append(keys, "rid:"+strconv.FormatUint(uint64(rid), 10))
+		// 无设备密钥场景的凭证维度兜底:依次取 identifier / username / email。
+		userKey := ""
+		if p != nil {
+			for _, v := range []string{p.Identifier, p.Username, p.Email} {
+				if v != "" {
+					userKey = v
+					break
+				}
+			}
+		}
+		if userKey != "" {
+			keys = append(keys, "user:"+userKey)
+		} else {
+			keys = append(keys, "rid:"+strconv.FormatUint(uint64(rid), 10))
+		}
 	}
 	return keys
 }

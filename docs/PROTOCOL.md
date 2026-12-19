@@ -88,13 +88,18 @@ offset  size  field     说明
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | proto_version* | int | 主版本,=1 |
-| method* | string | `password` \| `access_token` \| `l1_token` \| `agent_token` \| `node_cert` |
-| username | string | method=password 时必填 |
+| method* | string | `password` \| `email_code` \| `access_token` \| `l1_token` \| `agent_token` \| `node_cert` |
+| identifier | string | 可选;`method=password` 时优先于 `username`,兼容用户名 / `user_id` / 邮箱(含 `@` 按邮箱小写查,否则先查 `users.name` 未命中再查 `users.id`) |
+| username | string | 旧字段,`method=password` 时与 `identifier` 二选一(兼容保留;`identifier` 优先) |
 | password | string | 仅 password:走 TLS 信道,服务端校验后换 L2 |
+| email | string | `method=email_code` 时必填;登录邮箱(服务端小写规范化) |
+| code | string | `method=email_code` 时必填;6 位数字邮箱验证码 |
 | token | string | access/L1/agent 凭证(JWT EdDSA 或 PASETO v4.public,§3) |
 | device_id* | string | 设备标识(≤64 字符,禁止空白/控制字符);L1/agent 首用绑定时写入 |
 | proof | object | 首用绑定:临时公钥+签名自证(DPoP 式,§3.2) |
 | client_caps | object | 可选能力声明(v1 保留空对象) |
+
+> `email_code` 登录与 `identifier` / `email` / `code` 字段均为**只增**扩展(2026-12-19):不改既有字段语义与必填性,缺省时既有 method 行为逐字节不变,保持协议 v1 兼容。
 
 **AUTH_OK**(S→C):
 | 字段 | 类型 | 说明 |
@@ -172,6 +177,8 @@ offset  size  field     说明
 
 ### 3.1 L2 长会话凭证(人用)
 - 登录:`AUTH(method=password)` → 校验 users.pass_hash → `AUTH_OK` 下发 **access 2h + refresh 7d 滑动续期**(每次使用续期,累计 30 天强制重登)。
+- **密码登录标识路由(2026-12-19)**:取 `identifier`(缺省回落旧字段 `username`);值含 `@` → 去首尾空白并转小写后查 `users.email`(小写规范,部分唯一索引 `ux_users_email`);不含 `@` → 先查 `users.name`,未命中再查 `users.id`。`users.name` 唯一且禁止 `@`,避免与邮箱混淆。
+- **邮箱验证码登录(2026-12-19)**:`AUTH(method=email_code, email=..., code=..., device_id=...)`。服务端小写规范化 `email`,校验 `email_codes` 中 `purpose="login"` 的未过期、未消费、未超 `max_attempts` 记录;6 位数字 `code` 错误计入 attempts,失败/过期/已消费统一回 `ERR_NOT_AUTHENTICATED`(不泄露账号是否存在);成功后 `consumed_at` **一次性消费**(单事务防并发双花),复用本节 L2 签发(access 2h + refresh 7d)与 §3.4 设备登记(devices + 同 device_id 顶号语义)。
 - 续期:`AUTH(method=access_token, token=refresh_token)`;refresh **轮换即旧失效**——每个 refresh 只能用一次,换新后旧值作废。
 - **重用检测(泄露信号)**:服务端检测到已作废的旧 refresh 被再次提交 → 吊销该用户**全部会话**(access/refresh 全失效 + jti 进黑名单 + devices.token_hash 删除),回 `ERR_TOKEN_REVOKED`,客户端必须引导重新登录,禁止自动重试。
 - 改密/登出/管理员吊销:同路径失效(jti 黑名单 + token_hash 删除)。
@@ -199,8 +206,12 @@ offset  size  field     说明
 
 - `GET /v1/devices`:Bearer L2(用户自助,非 admin)→ 列本人 devices(id/last_seen/ua)。
 - `DELETE /v1/devices/<id>`:吊销该设备(issued_tokens 置 revoked=jti 黑名单+清 token_hash);**拒绝吊销当前会话设备**(回 400)。
-- `POST /v1/password`:{old_password,new_password}→ 验旧改新;**改密即除当前设备外全端下线**(拍板)。
-- `POST /v1/invites/redeem`:{invite_code,username,password?}→ 无需登录(邀请码即凭证);核销失败(不存在/过期/用完/已用)统一 400,最小信息泄露。
+- `GET /v1/auth/capabilities`:无需登录 → 返回 `{password_login,email_code_login,email_code_register,email_bind,email_change,mail_configured}`(bool;邮件通道未配置时邮箱相关能力全为 false),供前端隐藏/置灰邮箱验证码入口。
+- `POST /v1/auth/email-code`:无需登录 → 发送 6 位邮箱验证码。body `{email,purpose:"login"|"register",invite_code?}`;`purpose` 缺省 `"login"`,`register` **必带 `invite_code`**(缺失/空→400)。`login` 防枚举统一回 `200 {status:"sent",cooldown_secs:60}`(邮箱未注册/未绑定/停用同样响应);验证码 TTL 10m、冷却 60s、错误上限 5 次;邮件通道未配置或发信失败 → 503 `ERR_MAIL_UNAVAILABLE`;限速见 PARAMS(`KindEmailCode` 5/小时/邮箱 + 60s 冷却、`KindEmailCodeIP` 15/小时/IP)。
+- `POST /v1/account/email-code`:需 Bearer L2 → 给当前用户发自助验证码。body `{purpose,new_email?}`;`purpose` ∈ `change_password`|`change_email_old`|`bind_email`|`change_email_new`。`change_password`/`change_email_old` **不接受客户端传邮箱**(服务端取当前绑定邮箱,未绑定→400);`bind_email`/`change_email_new` 必传 `new_email`(小写规范化,已被占用→409 `ERR_CONFLICT`)。响应 `200 {status:"sent",cooldown_secs:60}`。
+- `POST /v1/password`:Bearer L2;`{old_password,new_password}` 或 `{email_code,new_password}` **互斥二选一**(`email_code` 为当前绑定邮箱 `purpose="change_password"` 验证码)→ 验旧口令/验码后改新;**成功后除当前设备外全端下线**(拍板)。
+- `POST /v1/email`:Bearer L2;首次绑定 `{new_email,new_email_code,password}`(当前口令 + `purpose="bind_email"` 新邮箱验证码);换绑 `{new_email,new_email_code,password? | old_email_code?}`(当前口令或原邮箱 `purpose="change_email_old"` 验证码互斥二选一 + 必验 `purpose="change_email_new"` 新邮箱验证码);成功后更新 `users.email`,作废该用户未用验证码并除当前设备外全端下线;响应 `{user_id,email,status:"bound"|"changed",revoked_others}`。重邮箱 → 409 `ERR_CONFLICT`。
+- `POST /v1/invites/redeem`:{invite_code,username,password,email?,email_code?}→ 无需登录(邀请码即凭证);`username` 禁 `@`;`email` 与 `email_code` 选填但须成对提交(只给其一→400),填了必验 `purpose="register"` 验证码;核销失败(不存在/过期/用完/已用)统一 400,最小信息泄露;重邮箱 → 409 `ERR_CONFLICT`。
 - agent 登录:AUTH method=`agent`(agent_token 承载于 AuthPayload.token);签发/校验=Q11 词表 scope,禁 admin:*;principal `agent:<id>`。
 - grants 共享授权(拍板1「非属主需显式授权」的写路径,2026-10-17 增):`POST /v1/grants` {resource:"svc:<id>",principal,perm:"svc:connect",exp_seconds≤7200} **仅资源属主**(服务注册表 Entry.Owner 校验);`GET /v1/grants` 列本人持有;`DELETE /v1/grants/<id>` 仅签发者(SQL 条件下沉);STREAM_OPEN 判定=属主 OR grants 命中(未撤销未过期);授权拒绝与服务不存在同码(ERR_SVC_NOT_FOUND,不泄露存在性)。
 - **服务分享到会话(2026-10-17 用户拍板:互信由用户控制)**:principal 支持 `conv:<conv_id>` 形态=该会话全体成员可用,成员资格使用时动态判定(入群生效/退群失效),授权持久直到撤销(默认 10 年,不套个人授权 2h 上限);签发者须为资源属主且是该会话成员。产品入口=客户端「把服务转发到群」动作。

@@ -1,6 +1,7 @@
 // auth_adapter.go:*auth.Service → api.Authenticator 分派薄适配。
 // Authenticate(method,p) 按 §2.3 method 词表分派:
-//   - password:     users 表按 name 查(pass_hash 校验,占位比对见下)→ IssuePair;
+//   - password:     按 identifier(缺省 username)查 users(name/id/email)→ 校验 pass_hash → IssuePair;
+//   - email_code:   邮箱+验证码登录(一次性消费 login 码)→ IssuePair;
 //   - access_token: VerifyAccess;过期(TV-06)回退 Rotate 换新对(§3.1 滑动续期);
 //   - l1_token:     proof 指纹 BindL1 首用绑定(TV-12)→ RedeemL1 消耗 → IssuePair;
 //   - agent(agent_token): VerifyAgentToken(Q11 L2 principal+scope 白名单)→ 复用现凭证;
@@ -50,6 +51,8 @@ func (a *AuthAdapter) Authenticate(method string, p *frame.AuthPayload) (*api.Au
 	switch method {
 	case "password":
 		return a.authPassword(ctx, p, deviceID)
+	case "email_code":
+		return a.authEmailCode(ctx, p, deviceID)
 	case "access_token":
 		return a.authAccessToken(ctx, p, deviceID)
 	case "l1_token":
@@ -92,22 +95,50 @@ func (a *AuthAdapter) authAgent(ctx context.Context, p *frame.AuthPayload) (*api
 	}, nil
 }
 
-// authPassword 查 users(name 唯一性 schema 未加 UNIQUE,取首个命中行;申报)
-// → pass_hash 校验 → UpsertDevice(元数据登记)→ IssuePair(access+refresh,§3.1)。
+// authPassword 查 users 身份标识 → pass_hash 校验 → UpsertDevice(元数据登记)
+// → IssuePair(access+refresh,§3.1)。
+// 标识路由(2026-12-19):identifier 优先、缺省回落 username;含 @ 按规范化邮箱
+// 查 users.email,不含 @ 先查 users.name 未命中再查 users.id。未命中统一跑一次
+// DummyVerifyPassword 后返回 ErrUserNotFound(防枚举/抹平时序)。
 func (a *AuthAdapter) authPassword(ctx context.Context, p *frame.AuthPayload, deviceID string) (*api.AuthenticateResult, error) {
-	if p.Username == "" || p.Password == "" {
+	ident := strings.TrimSpace(p.Identifier)
+	if ident == "" {
+		ident = strings.TrimSpace(p.Username)
+	}
+	if ident == "" || p.Password == "" {
 		return nil, auth.ErrNotAuthenticated
 	}
 	var uid, passHash string
-	err := a.DB.QueryRow(ctx,
-		`SELECT id, pass_hash FROM users WHERE name=? LIMIT 1`, p.Username).
-		Scan(&uid, &passHash)
-	if errors.Is(err, sql.ErrNoRows) {
-		// 不区分「无此人/口令错」(防枚举,同 auth 码口径);审计 C2:对不存在的
-		// 用户也跑一次等价成本的 argon2id 校验,抹平「账号存在性」的时序侧信道,
-		// 与下方口令错路径返回同一错误。
-		auth.DummyVerifyPassword(p.Password)
-		return nil, auth.ErrUserNotFound
+	var err error
+	if strings.Contains(ident, "@") {
+		var normEmail string
+		if normEmail, err = auth.NormalizeEmail(ident); err != nil {
+			auth.DummyVerifyPassword(p.Password)
+			return nil, auth.ErrUserNotFound
+		}
+		err = a.DB.QueryRow(ctx,
+			`SELECT id, pass_hash FROM users WHERE email=? LIMIT 1`, normEmail).
+			Scan(&uid, &passHash)
+		if errors.Is(err, sql.ErrNoRows) {
+			auth.DummyVerifyPassword(p.Password)
+			return nil, auth.ErrUserNotFound
+		}
+	} else {
+		err = a.DB.QueryRow(ctx,
+			`SELECT id, pass_hash FROM users WHERE name=? LIMIT 1`, ident).
+			Scan(&uid, &passHash)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = a.DB.QueryRow(ctx,
+				`SELECT id, pass_hash FROM users WHERE id=? LIMIT 1`, ident).
+				Scan(&uid, &passHash)
+			if errors.Is(err, sql.ErrNoRows) {
+				// 不区分「无此人/口令错」(防枚举,同 auth 码口径);审计 C2:对不存在的
+				// 用户也跑一次等价成本的 argon2id 校验,抹平「账号存在性」的时序侧信道,
+				// 与下方口令错路径返回同一错误。
+				auth.DummyVerifyPassword(p.Password)
+				return nil, auth.ErrUserNotFound
+			}
+		}
 	}
 	if err != nil {
 		return nil, &auth.Error{Code: auth.ErrCodeInternal, Message: fmt.Sprintf("查用户: %v", err)}
@@ -120,6 +151,33 @@ func (a *AuthAdapter) authPassword(ctx context.Context, p *frame.AuthPayload, de
 	// 存量旧串随登录自然清零。回写失败不影响本次登录(下次登录再试)。
 	if auth.IsLegacySHA256Hash(passHash) {
 		a.upgradePassHash(ctx, uid, p.Password)
+	}
+	return a.issuePair(ctx, uid, deviceID, deviceUA(p))
+}
+
+// authEmailCode 邮箱+验证码登录(2026-12-19 拍板):规范化邮箱 → 查绑定用户
+// (不存在/未绑定统一 ErrEmailCodeInvalid 防枚举)→ 校验并一次性消费 login 码
+// → issuePair(停用拦截/设备登记/签发双凭证)。
+func (a *AuthAdapter) authEmailCode(ctx context.Context, p *frame.AuthPayload, deviceID string) (*api.AuthenticateResult, error) {
+	if strings.TrimSpace(p.Email) == "" || strings.TrimSpace(p.Code) == "" {
+		return nil, auth.ErrNotAuthenticated
+	}
+	normEmail, err := auth.NormalizeEmail(p.Email)
+	if err != nil {
+		return nil, auth.ErrEmailCodeInvalid
+	}
+	var uid string
+	err = a.DB.QueryRow(ctx,
+		`SELECT id FROM users WHERE email=? LIMIT 1`, normEmail).Scan(&uid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, auth.ErrEmailCodeInvalid
+	}
+	if err != nil {
+		return nil, &auth.Error{Code: auth.ErrCodeInternal, Message: fmt.Sprintf("查邮箱用户: %v", err)}
+	}
+	if err := a.Svc.VerifyAndConsumeEmailCode(ctx, normEmail, "",
+		auth.EmailPurposeLogin, strings.TrimSpace(p.Code)); err != nil {
+		return nil, err
 	}
 	return a.issuePair(ctx, uid, deviceID, deviceUA(p))
 }

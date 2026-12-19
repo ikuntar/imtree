@@ -127,7 +127,7 @@ func newTestHandler(t *testing.T) (*Handler, *stubCred, *sql.DB) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	_, err = db.Exec(`CREATE TABLE users (
-		id TEXT PRIMARY KEY, name TEXT NOT NULL, pass_hash TEXT NOT NULL,
+		id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT, pass_hash TEXT NOT NULL,
 		role TEXT NOT NULL CHECK (role IN ('admin','member')),
 		quota_bytes INTEGER, created_at INTEGER NOT NULL)`)
 	if err != nil {

@@ -16,6 +16,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 
 	"imtree/internal/audit"
 	"imtree/internal/auth"
@@ -152,6 +153,7 @@ func (h *Handler) createL1(w http.ResponseWriter, r *http.Request, uid string) {
 // newUserReq 建号请求。role 白名单照 schema.sql CHECK(admin|member),缺省 member。
 type newUserReq struct {
 	Name     string `json:"name"`
+	Email    string `json:"email"`
 	Password string `json:"password"`
 	Role     string `json:"role"`
 }
@@ -172,6 +174,19 @@ func (h *Handler) createUser(w http.ResponseWriter, r *http.Request, uid string)
 	if req.Name == "" || req.Password == "" {
 		writeErr(w, newErr(CodeBadRequest, "name/password 必填"))
 		return
+	}
+	if err := auth.ValidateUsername(req.Name); err != nil {
+		writeErr(w, mapAuthErr(err))
+		return
+	}
+	var emailArg any
+	if strings.TrimSpace(req.Email) != "" {
+		normEmail, err := auth.NormalizeEmail(req.Email)
+		if err != nil {
+			writeErr(w, mapAuthErr(err))
+			return
+		}
+		emailArg = normEmail
 	}
 	if req.Role == "" {
 		req.Role = "member"
@@ -198,14 +213,18 @@ func (h *Handler) createUser(w http.ResponseWriter, r *http.Request, uid string)
 	}
 	err = h.users.InTx(r.Context(), func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(r.Context(),
-			`INSERT INTO users (id, name, pass_hash, role, quota_bytes, created_at)
-			 VALUES (?, ?, ?, ?, NULL, ?)`,
-			id, req.Name, passHash, req.Role, h.now().Unix())
+			`INSERT INTO users (id, name, email, pass_hash, role, quota_bytes, created_at)
+			 VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+			id, req.Name, emailArg, passHash, req.Role, h.now().Unix())
 		return err
 	})
 	if err != nil {
-		// 用户名唯一(G-17):重名是调用方可纠正的冲突,不是服务端故障。
+		// 唯一键冲突按错误串区分邮箱/用户名;SQL 串只进日志。
 		if isUniqueViolation(err) {
+			if strings.Contains(strings.ToLower(err.Error()), "email") {
+				writeErr(w, newErr(ErrConflict, "邮箱已被占用"))
+				return
+			}
 			writeErr(w, newErr(ErrConflict, "用户名 %q 已存在", req.Name))
 			return
 		}

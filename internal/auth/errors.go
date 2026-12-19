@@ -23,6 +23,8 @@ const (
 	// ErrCodeAccountDisabled 账号已停用(管理端治理动作,HTTP 403)。
 	// 停用是"四处同时生效"的:标志位 + 全部凭证 revoked + 设备撤销 + 踢线。
 	ErrCodeAccountDisabled Code = "ERR_ACCOUNT_DISABLED"
+	// ErrCodeMailUnavailable 邮件服务未配置或暂不可用。
+	ErrCodeMailUnavailable Code = "ERR_MAIL_UNAVAILABLE"
 )
 
 // Error 携带 §7 码;retryable 一律 false(§7 鉴权类码无自动重试路径,
@@ -79,4 +81,10 @@ var (
 	ErrInviteNotFound = errors.New("invite: 邀请不存在")
 	// ErrUserConflict 建号用户名唯一键冲突(供控制面映射 409 ERR_CONFLICT)。
 	ErrUserConflict = errors.New("auth: 用户名已存在")
+	// ErrMailUnavailable 邮件服务未配置或暂不可用。
+	ErrMailUnavailable = &Error{ErrCodeMailUnavailable, "邮件服务未配置或暂不可用"}
+	// ErrEmailCodeInvalid 邮箱验证码无效或已过期。
+	ErrEmailCodeInvalid = &Error{ErrCodeNotAuthenticated, "邮箱验证码无效或已过期"}
+	// ErrEmailConflict 邮箱已被占用(唯一键冲突)。
+	ErrEmailConflict = errors.New("auth: 邮箱已被占用")
 )

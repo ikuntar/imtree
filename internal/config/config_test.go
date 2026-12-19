@@ -9,6 +9,23 @@ import (
 	"time"
 )
 
+// clearMailEnv 隔离宿主环境中的邮件配置变量,保证 Load 测试 hermetic。
+func clearMailEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"IMTREE_MAIL_PROVIDER",
+		"IMTREE_SMTP_HOST",
+		"IMTREE_SMTP_PORT",
+		"IMTREE_SMTP_TLS_MODE",
+		"IMTREE_SMTP_USERNAME",
+		"IMTREE_SMTP_PASSWORD",
+		"IMTREE_SMTP_FROM",
+		"IMTREE_SMTP_FROM_NAME",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
 // TestDefault_ParamValues 对 Default() 的拍板值逐项断言。
 // 清单内任务项:access 2h / refresh 7d / L1 15min~2h / agent 1h /
 // 单文件 100MB / 硬顶 4GB / 用户配额 2G / 水位 75/85/90/96。
@@ -109,6 +126,7 @@ func TestLoad_NoFileFallsBackToDefaults(t *testing.T) {
 	t.Setenv("IMTREE_NODE_ADDR", "")
 	t.Setenv("IMTREE_TLS_CERT_FILE", "") // 前端第三批 #10:防宿主环境残留导致非 hermetic
 	t.Setenv("IMTREE_TLS_KEY_FILE", "")
+	clearMailEnv(t)
 	c, err := Load("")
 	if err != nil {
 		t.Fatalf("Load(\"\") 无文件: %v", err)
@@ -175,6 +193,7 @@ func TestConfigValidateLowerBounds(t *testing.T) {
 func TestLoad_RejectsUnknownField(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("IMTREE_DATA_DIR", dir)
+	clearMailEnv(t)
 	path := filepath.Join(dir, "config.json")
 	// tokens.access_ttll(拼错)→ 未知字段
 	if err := os.WriteFile(path, []byte(`{"tokens":{"access_ttll":"2h"}}`), 0o600); err != nil {
@@ -191,6 +210,7 @@ func TestLoad_PartialOverrideStillWorks(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("IMTREE_DATA_DIR", dir)
 	t.Setenv("IMTREE_LISTEN_ADDR", "")
+	clearMailEnv(t)
 	path := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(path, []byte(`{"tokens":{"access_ttl":"3h"}}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -312,5 +332,223 @@ func TestE5CParamsDefaults(t *testing.T) {
 		if err := bad.Validate(); err == nil {
 			t.Errorf("%s: 期望 Validate 拒绝负值,实际通过", name)
 		}
+	}
+}
+
+// TestMailConfigDefaults Task 2A:Default() 的 mail 默认值(PARAMS「邮件与验证码」)。
+func TestMailConfigDefaults(t *testing.T) {
+	c := Default()
+	if c.Mail.Provider != "" || c.Mail.Host != "" || c.Mail.Port != 0 || c.Mail.TLSMode != "" {
+		t.Errorf("mail 默认应为未启用,实际 provider=%q host=%q port=%d tls_mode=%q",
+			c.Mail.Provider, c.Mail.Host, c.Mail.Port, c.Mail.TLSMode)
+	}
+	if c.Mail.Timeout.Duration != 10*time.Second {
+		t.Errorf("mail.timeout = %v,期望 10s", c.Mail.Timeout.Duration)
+	}
+	if c.Mail.CodeTTL.Duration != 10*time.Minute {
+		t.Errorf("mail.code_ttl = %v,期望 10m", c.Mail.CodeTTL.Duration)
+	}
+	if c.Mail.CodeCooldown.Duration != 60*time.Second {
+		t.Errorf("mail.code_cooldown = %v,期望 60s", c.Mail.CodeCooldown.Duration)
+	}
+	if c.Mail.MaxAttempts != 5 {
+		t.Errorf("mail.max_attempts = %d,期望 5", c.Mail.MaxAttempts)
+	}
+}
+
+// TestLoad_MailEnvOverrides Task 2A:IMTREE_SMTP_* / IMTREE_MAIL_PROVIDER
+// 覆盖默认值,且未覆盖的时效字段保留默认。
+func TestLoad_MailEnvOverrides(t *testing.T) {
+	clearMailEnv(t)
+	t.Setenv("IMTREE_DATA_DIR", t.TempDir())
+	t.Setenv("IMTREE_MAIL_PROVIDER", "SMTP")
+	t.Setenv("IMTREE_SMTP_HOST", "smtp.example.com")
+	t.Setenv("IMTREE_SMTP_PORT", "2525")
+	t.Setenv("IMTREE_SMTP_TLS_MODE", "STARTTLS")
+	t.Setenv("IMTREE_SMTP_USERNAME", "mailer")
+	t.Setenv("IMTREE_SMTP_PASSWORD", "s3cret")
+	t.Setenv("IMTREE_SMTP_FROM", "no-reply@example.com")
+	t.Setenv("IMTREE_SMTP_FROM_NAME", "imtree mail")
+
+	c, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.Mail.Provider != "smtp" || c.Mail.Host != "smtp.example.com" || c.Mail.Port != 2525 ||
+		c.Mail.TLSMode != "starttls" || c.Mail.Username != "mailer" || c.Mail.Password != "s3cret" ||
+		c.Mail.From != "no-reply@example.com" || c.Mail.FromName != "imtree mail" {
+		t.Errorf("mail env 覆盖未生效: %+v", c.Mail)
+	}
+	if c.Mail.Timeout.Duration != 10*time.Second || c.Mail.CodeTTL.Duration != 10*time.Minute ||
+		c.Mail.CodeCooldown.Duration != 60*time.Second || c.Mail.MaxAttempts != 5 {
+		t.Errorf("mail 时效默认值被 env 覆盖破坏: %+v", c.Mail)
+	}
+}
+
+// TestLoad_MailHostWithoutProviderEnablesSMTP Task 2A:provider 为空且 host 非空时
+// 自动按 smtp 启用(env 与配置文件两种来源)。
+func TestLoad_MailHostWithoutProviderEnablesSMTP(t *testing.T) {
+	t.Run("env", func(t *testing.T) {
+		clearMailEnv(t)
+		t.Setenv("IMTREE_DATA_DIR", t.TempDir())
+		t.Setenv("IMTREE_SMTP_HOST", "smtp.example.com")
+		t.Setenv("IMTREE_SMTP_PORT", "587")
+		t.Setenv("IMTREE_SMTP_FROM", "no-reply@example.com")
+		c, err := Load("")
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if c.Mail.Provider != "smtp" {
+			t.Errorf("provider 自动推断 = %q,期望 smtp", c.Mail.Provider)
+		}
+	})
+
+	t.Run("config file", func(t *testing.T) {
+		clearMailEnv(t)
+		dir := t.TempDir()
+		t.Setenv("IMTREE_DATA_DIR", dir)
+		path := filepath.Join(dir, "config.json")
+		if err := os.WriteFile(path, []byte(`{"mail":{"host":"smtp.example.com","port":587,"from":"no-reply@example.com","timeout":"5s"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if c.Mail.Provider != "smtp" {
+			t.Errorf("provider 自动推断 = %q,期望 smtp", c.Mail.Provider)
+		}
+		if c.Mail.Timeout.Duration != 5*time.Second {
+			t.Errorf("mail.timeout = %v,期望文件覆盖 5s", c.Mail.Timeout.Duration)
+		}
+		if c.Mail.CodeTTL.Duration != 10*time.Minute || c.Mail.MaxAttempts != 5 {
+			t.Errorf("未覆盖的 mail 默认值丢失: %+v", c.Mail)
+		}
+	})
+}
+
+// TestLoad_MailPortEnvErrors Task 2A:IMTREE_SMTP_PORT 解析失败/越界必须报错。
+func TestLoad_MailPortEnvErrors(t *testing.T) {
+	t.Run("parse", func(t *testing.T) {
+		clearMailEnv(t)
+		t.Setenv("IMTREE_DATA_DIR", t.TempDir())
+		t.Setenv("IMTREE_SMTP_PORT", "abc")
+		if _, err := Load(""); err == nil {
+			t.Fatal("非法 IMTREE_SMTP_PORT 应报错")
+		}
+	})
+
+	t.Run("range", func(t *testing.T) {
+		clearMailEnv(t)
+		t.Setenv("IMTREE_DATA_DIR", t.TempDir())
+		t.Setenv("IMTREE_SMTP_HOST", "smtp.example.com")
+		t.Setenv("IMTREE_SMTP_PORT", "70000")
+		t.Setenv("IMTREE_SMTP_FROM", "no-reply@example.com")
+		if _, err := Load(""); err == nil {
+			t.Fatal("越界 IMTREE_SMTP_PORT 应被 Validate 拒绝")
+		}
+	})
+}
+
+// TestConfigValidateMail Task 2A:mail 配置枚举/下界/必填/头注入/明文回环约束。
+func TestConfigValidateMail(t *testing.T) {
+	validSMTP := func() *Config {
+		c := Default()
+		c.Mail.Provider = "smtp"
+		c.Mail.Host = "smtp.example.com"
+		c.Mail.Port = 587
+		c.Mail.TLSMode = "starttls"
+		c.Mail.From = "no-reply@example.com"
+		c.Mail.FromName = "imtree"
+		return c
+	}
+
+	// 合法配置 + provider/tls_mode 归一化(trim+lower)。
+	norm := validSMTP()
+	norm.Mail.Provider = " SMTP "
+	norm.Mail.TLSMode = " STARTTLS "
+	if err := norm.Validate(); err != nil {
+		t.Fatalf("合法 smtp 配置应通过 Validate: %v", err)
+	}
+	if norm.Mail.Provider != "smtp" || norm.Mail.TLSMode != "starttls" {
+		t.Errorf("provider/tls_mode 未被归一化: provider=%q tls_mode=%q",
+			norm.Mail.Provider, norm.Mail.TLSMode)
+	}
+
+	// log 模式无需 smtp 字段。
+	logCfg := Default()
+	logCfg.Mail.Provider = " LOG "
+	if err := logCfg.Validate(); err != nil {
+		t.Fatalf("log 模式应通过 Validate: %v", err)
+	}
+	if logCfg.Mail.Provider != "log" {
+		t.Errorf("provider 归一化 = %q,期望 log", logCfg.Mail.Provider)
+	}
+
+	// tls_mode=none 允许回环主机。
+	for _, host := range []string{"127.0.0.1", "localhost", "::1", "127.0.0.2"} {
+		c := validSMTP()
+		c.Mail.Host = host
+		c.Mail.TLSMode = "none"
+		if err := c.Validate(); err != nil {
+			t.Errorf("tls_mode=none 回环主机 %q 应合法: %v", host, err)
+		}
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"provider 非法", func(c *Config) { c.Mail.Provider = "sendmail" }},
+		{"tls_mode 非法", func(c *Config) { c.Mail.TLSMode = "ssl" }},
+		{"timeout 负", func(c *Config) { c.Mail.Timeout = Duration{-time.Second} }},
+		{"code_ttl 负", func(c *Config) { c.Mail.CodeTTL = Duration{-time.Minute} }},
+		{"code_cooldown 负", func(c *Config) { c.Mail.CodeCooldown = Duration{-time.Second} }},
+		{"max_attempts 负", func(c *Config) { c.Mail.MaxAttempts = -1 }},
+		{"smtp host 空", func(c *Config) {
+			c.Mail.Provider, c.Mail.Host, c.Mail.Port, c.Mail.From =
+				"smtp", "", 587, "no-reply@example.com"
+		}},
+		{"smtp port 0", func(c *Config) {
+			c.Mail.Provider, c.Mail.Host, c.Mail.Port, c.Mail.From =
+				"smtp", "smtp.example.com", 0, "no-reply@example.com"
+		}},
+		{"smtp port 65536", func(c *Config) {
+			c.Mail.Provider, c.Mail.Host, c.Mail.Port, c.Mail.From =
+				"smtp", "smtp.example.com", 65536, "no-reply@example.com"
+		}},
+		{"smtp from 空", func(c *Config) {
+			c.Mail.Provider, c.Mail.Host, c.Mail.Port, c.Mail.From =
+				"smtp", "smtp.example.com", 587, ""
+		}},
+		{"smtp from 含 CRLF", func(c *Config) {
+			c.Mail.Provider, c.Mail.Host, c.Mail.Port, c.Mail.From =
+				"smtp", "smtp.example.com", 587, "a@example.com\r\nBcc: x@example.com"
+		}},
+		{"smtp from 含 LF", func(c *Config) {
+			c.Mail.Provider, c.Mail.Host, c.Mail.Port, c.Mail.From =
+				"smtp", "smtp.example.com", 587, "a@example.com\nBcc: x@example.com"
+		}},
+		{"smtp from_name 含 CRLF", func(c *Config) {
+			c.Mail.Provider, c.Mail.Host, c.Mail.Port, c.Mail.From, c.Mail.FromName =
+				"smtp", "smtp.example.com", 587, "a@example.com", "imtree\r\nBcc: y@example.com"
+		}},
+		{"smtp tls_mode=none 非回环", func(c *Config) {
+			c.Mail.Provider, c.Mail.Host, c.Mail.Port, c.Mail.TLSMode, c.Mail.From =
+				"smtp", "smtp.example.com", 587, "none", "a@example.com"
+		}},
+		{"smtp host 含 CRLF", func(c *Config) {
+			c.Mail.Provider, c.Mail.Host, c.Mail.Port, c.Mail.From =
+				"smtp", "smtp.example.com\r\nX: y", 587, "a@example.com"
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Default()
+			tc.mutate(c)
+			if err := c.Validate(); err == nil {
+				t.Fatalf("%s: 期望 Validate 拒绝,实际通过", tc.name)
+			}
+		})
 	}
 }

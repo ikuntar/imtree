@@ -32,7 +32,7 @@ func newCrosscutHandler(t *testing.T, quota int) (*Handler, *sql.DB, *stubGrants
 	t.Cleanup(func() { _ = db.Close() })
 	for _, ddl := range []string{
 		`CREATE TABLE users (
-			id TEXT PRIMARY KEY, name TEXT NOT NULL, pass_hash TEXT NOT NULL,
+			id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT, pass_hash TEXT NOT NULL,
 			role TEXT NOT NULL CHECK (role IN ('admin','member')),
 			quota_bytes INTEGER, created_at INTEGER NOT NULL)`,
 		auditLogDDL, // 复用 audit_endpoint_test.go(逐字对齐 db/schema.sql)

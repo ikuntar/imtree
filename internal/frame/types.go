@@ -50,9 +50,12 @@ func validDeviceID(id string) bool {
 // AuthPayload C→S 登录帧(§2.3;method 词表与凭证语义见 §3,帧层只搬运)。
 type AuthPayload struct {
 	ProtoVersion *int           `json:"proto_version"` // *必填 =1
-	Method       *string        `json:"method"`        // *password|access_token|l1_token|agent_token|node_cert
+	Method       *string        `json:"method"`        // *password|email_code|access_token|l1_token|agent_token|node_cert
 	Username     string         `json:"username,omitempty"`
 	Password     string         `json:"password,omitempty"`
+	Identifier   string         `json:"identifier,omitempty"` // method=password 可选,优先于 username(用户名/user_id/邮箱)
+	Email        string         `json:"email,omitempty"`      // method=email_code 必填
+	Code         string         `json:"code,omitempty"`       // method=email_code 必填
 	Token        string         `json:"token,omitempty"`
 	DeviceID     *string        `json:"device_id"` // *
 	Proof        *AuthProof     `json:"proof,omitempty"`

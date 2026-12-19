@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -102,6 +104,15 @@ func Default() *Config {
 		EveryHours: 24, // 冷备周期 24h 一档
 		KeepCopies: 7,  // 滚动保留 7 份
 	}
+
+	// ---- 邮件与验证码(Task 2A,对齐 PARAMS「邮件与验证码」)----
+	// Provider=/Host= 均空=未启用;SMTP 连接细节按配置/环境变量覆盖。
+	c.Mail = Mail{
+		Timeout:      Duration{10 * time.Second}, // 发信超时 10s
+		CodeTTL:      Duration{10 * time.Minute}, // 验证码有效期 10m
+		CodeCooldown: Duration{60 * time.Second}, // 同邮箱同用途发码冷却 60s
+		MaxAttempts:  5,                          // 单码最大错误尝试次数 5
+	}
 	return c
 }
 
@@ -174,6 +185,40 @@ func Load(path string) (*Config, error) {
 				`如 {"node:webdav":"c-xxxx"}): %w`, err)
 		}
 		cfg.NodeServiceBinds = binds
+	}
+
+	// 邮件与验证码(Task 2A):SMTP 凭据推荐环境变量注入,优先级 环境变量 > 配置文件 > 默认。
+	if v := strings.TrimSpace(os.Getenv("IMTREE_MAIL_PROVIDER")); v != "" {
+		cfg.Mail.Provider = v
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_SMTP_HOST")); v != "" {
+		cfg.Mail.Host = v
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_SMTP_PORT")); v != "" {
+		port, err := strconv.Atoi(v)
+		if err != nil {
+			return nil, fmt.Errorf("解析 IMTREE_SMTP_PORT %q 失败(SMTP 端口须为 1..65535 整数): %w", v, err)
+		}
+		cfg.Mail.Port = port
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_SMTP_TLS_MODE")); v != "" {
+		cfg.Mail.TLSMode = v
+	}
+	if v := os.Getenv("IMTREE_SMTP_USERNAME"); v != "" {
+		cfg.Mail.Username = v
+	}
+	if v := os.Getenv("IMTREE_SMTP_PASSWORD"); v != "" {
+		cfg.Mail.Password = v
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_SMTP_FROM")); v != "" {
+		cfg.Mail.From = v
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_SMTP_FROM_NAME")); v != "" {
+		cfg.Mail.FromName = v
+	}
+	// 只配了 host 没写 provider:按 SMTP 启用(与 internal/mail.NewFromConfig 一致)。
+	if strings.TrimSpace(cfg.Mail.Provider) == "" && strings.TrimSpace(cfg.Mail.Host) != "" {
+		cfg.Mail.Provider = "smtp"
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -253,5 +298,76 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: tls.cert_file 与 tls.key_file 必须同时配置"+
 			"(或都留空=沿用自签叶),当前 cert_file=%q key_file=%q", c.TLS.CertFile, c.TLS.KeyFile)
 	}
+
+	// 邮件与验证码(Task 2A,对齐 PARAMS「邮件与验证码」)。
+	c.Mail.Provider = strings.ToLower(strings.TrimSpace(c.Mail.Provider))
+	switch c.Mail.Provider {
+	case "", "smtp", "log":
+	default:
+		return fmt.Errorf("config: mail.provider %q 非法(仅支持 \"\"/\"smtp\"/\"log\")", c.Mail.Provider)
+	}
+	c.Mail.TLSMode = strings.ToLower(strings.TrimSpace(c.Mail.TLSMode))
+	switch c.Mail.TLSMode {
+	case "", "implicit", "starttls", "none":
+	default:
+		return fmt.Errorf("config: mail.tls_mode %q 非法(仅支持 \"\"/\"implicit\"/\"starttls\"/\"none\")", c.Mail.TLSMode)
+	}
+	if c.Mail.Timeout.Duration < 0 {
+		return fmt.Errorf("config: mail.timeout=%v 非法(须 ≥0)", c.Mail.Timeout.Duration)
+	}
+	if c.Mail.CodeTTL.Duration < 0 {
+		return fmt.Errorf("config: mail.code_ttl=%v 非法(须 ≥0)", c.Mail.CodeTTL.Duration)
+	}
+	if c.Mail.CodeCooldown.Duration < 0 {
+		return fmt.Errorf("config: mail.code_cooldown=%v 非法(须 ≥0)", c.Mail.CodeCooldown.Duration)
+	}
+	if c.Mail.MaxAttempts < 0 {
+		return fmt.Errorf("config: mail.max_attempts=%d 非法(须 ≥0)", c.Mail.MaxAttempts)
+	}
+	if c.Mail.Provider == "smtp" {
+		if err := rejectHeaderControl("mail.host", c.Mail.Host); err != nil {
+			return fmt.Errorf("config: %w", err)
+		}
+		c.Mail.Host = strings.TrimSpace(c.Mail.Host)
+		if c.Mail.Host == "" {
+			return fmt.Errorf("config: mail.provider=smtp 时 mail.host 必填")
+		}
+		if c.Mail.Port < 1 || c.Mail.Port > 65535 {
+			return fmt.Errorf("config: mail.port=%d 非法(smtp 模式须为 1..65535;implicit 常用 465、starttls 常用 587)", c.Mail.Port)
+		}
+		if err := rejectHeaderControl("mail.from", c.Mail.From); err != nil {
+			return fmt.Errorf("config: %w", err)
+		}
+		c.Mail.From = strings.TrimSpace(c.Mail.From)
+		if c.Mail.From == "" {
+			return fmt.Errorf("config: mail.provider=smtp 时 mail.from 必填")
+		}
+		if err := rejectHeaderControl("mail.from_name", c.Mail.FromName); err != nil {
+			return fmt.Errorf("config: %w", err)
+		}
+		if c.Mail.TLSMode == "none" && !isLoopbackHost(c.Mail.Host) {
+			return fmt.Errorf("config: mail.tls_mode=none 仅允许回环主机(127.0.0.1/localhost/::1),实际 %q", c.Mail.Host)
+		}
+	}
 	return nil
+}
+
+// rejectHeaderControl 拒绝邮件头关键字段中的 CR/LF/NUL(防头注入)。
+func rejectHeaderControl(name, s string) error {
+	if strings.ContainsAny(s, "\r\n\x00") {
+		return fmt.Errorf("%s 含非法控制字符(禁止 CR/LF/NUL)", name)
+	}
+	return nil
+}
+
+// isLoopbackHost 判定主机是否仅回环(域名 localhost 或回环 IP)。
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(strings.Trim(h, "[]")); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }

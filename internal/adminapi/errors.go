@@ -38,6 +38,8 @@ const (
 	// ErrConflict 唯一键冲突(409;重复 conv_id)。message 只用通用文案,
 	// SQL UNIQUE 串只进日志。
 	ErrConflict = "ERR_CONFLICT" // 409
+	// ErrMailUnavailable 邮件服务未配置或暂不可用(503;邮箱验证码端点)。
+	ErrMailUnavailable = "ERR_MAIL_UNAVAILABLE" // 503
 )
 
 // retryable 表(§7:RATE_LIMITED 可按 after_ms 退避重试;其余鉴权类禁止自动重试)。
@@ -77,6 +79,8 @@ func statusOf(code string) int {
 		return http.StatusNotFound
 	case ErrConflict:
 		return http.StatusConflict
+	case ErrMailUnavailable:
+		return http.StatusServiceUnavailable
 	default:
 		return http.StatusInternalServerError
 	}

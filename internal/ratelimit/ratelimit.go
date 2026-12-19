@@ -25,6 +25,9 @@ const (
 	// 黑盒红队发现:原来寄在 KindHTTP(240/min)下,12 次错码一次都没触发限速,
 	// 邀请码可被高速穷举。
 	KindInvite = "invite"
+	// 邮箱验证码档:按邮箱/用户与来源 IP 分档防穷举(5/小时、15/小时)。
+	KindEmailCode   = "email_code"
+	KindEmailCodeIP = "email_code_ip"
 )
 
 // ErrUnknownKind 供上层做严格校验(保留;本包 Allow 对未知 kind 默认放行)。
@@ -72,7 +75,9 @@ func DefaultRules() map[string]Rule {
 		// HTTP 端点防刷档(操作者维度):240/分钟,突发=240。量级按「正常网页
 		// 加载数十请求 + 相册/目录批量缩略图 + 短时重试」留余量,异常刷取仍被
 		// 令牌桶+退避挡住;运维可用 IMTREE_LIMIT_HTTP 覆盖。
-		KindHTTP:   {Cap: 240, Per: 240, Period: time.Minute},
-		KindInvite: {Cap: 10, Per: 10, Period: time.Minute},
+		KindHTTP:        {Cap: 240, Per: 240, Period: time.Minute},
+		KindInvite:      {Cap: 10, Per: 10, Period: time.Minute},
+		KindEmailCode:   {Cap: 5, Per: 5, Period: time.Hour},
+		KindEmailCodeIP: {Cap: 15, Per: 15, Period: time.Hour},
 	}
 }

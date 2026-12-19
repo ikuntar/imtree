@@ -60,6 +60,7 @@ type Config struct {
 	BWLimit        BWLimit  `json:"bw_limit"`   // PARAMS Q15 三层字节限速(节点档出口)
 	Backup         Backup   `json:"backup"`     // PARAMS 运维节:定时冷备周期/保留份数
 	TLS            TLS      `json:"tls"`        // 浏览器 HTTPS 口的外部证书(前端第三批 #10)
+	Mail           Mail     `json:"mail"`       // 验证码/通知邮件发送(Task 2A)
 	Shutdown       Duration `json:"shutdown_timeout"`
 
 	// NodeServiceBinds 节点侧「服务 → 绑定会话」配置(节点程序读,imtreed 不使用):
@@ -176,6 +177,25 @@ type BWLimit struct {
 type TLS struct {
 	CertFile string `json:"cert_file"` // 证书链 PEM(可含中间证书,叶在前)
 	KeyFile  string `json:"key_file"`  // 私钥 PEM(PKCS#8 或 PKCS#1/EC)
+}
+
+// Mail —— 邮件发送配置(Task 2A,对齐 PARAMS「邮件与验证码」):
+// Provider 为空且 Host 为空=未启用(邮箱验证码端点回 503);"log"=仅本地开发,
+// 验证码写服务端日志;"smtp"=经标准库 net/smtp 发信。Password 推荐走
+// IMTREE_SMTP_PASSWORD,避免明文落盘。
+type Mail struct {
+	Provider     string   `json:"provider"`      // ""(未启用) | "smtp" | "log"(仅本地开发)
+	Host         string   `json:"host"`          // SMTP 主机
+	Port         int      `json:"port"`          // SMTP 端口(默认 587/465 由 tls_mode 决定)
+	TLSMode      string   `json:"tls_mode"`      // "" | "implicit" | "starttls" | "none"(仅回环)
+	Username     string   `json:"username"`      // SMTP AUTH 用户名(可空)
+	Password     string   `json:"password"`      // SMTP AUTH 密码(推荐走 IMTREE_SMTP_PASSWORD)
+	From         string   `json:"from"`          // 发件人邮箱地址
+	FromName     string   `json:"from_name"`     // 发件人展示名(可空,默认 "imtree")
+	Timeout      Duration `json:"timeout"`       // 发信超时(默认 10s)
+	CodeTTL      Duration `json:"code_ttl"`      // 验证码有效期(默认 10m)
+	CodeCooldown Duration `json:"code_cooldown"` // 同邮箱同用途发码冷却(默认 60s)
+	MaxAttempts  int      `json:"max_attempts"`  // 单码最大错误尝试次数(默认 5)
 }
 
 // DB —— PARAMS Q8 PRAGMA 与应用侧运维参数。

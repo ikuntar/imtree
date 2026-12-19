@@ -46,6 +46,7 @@ func adminReadMillis(sec int64) int64 { return sec * 1000 }
 type adminReadUserJSON struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
+	Email       string `json:"email"`
 	Role        string `json:"role"`
 	Disabled    bool   `json:"disabled"`
 	CreatedAt   int64  `json:"created_at"` // 毫秒
@@ -110,6 +111,7 @@ func (h *Handler) listAdminUsers(w http.ResponseWriter, r *http.Request) {
 		items = append(items, adminReadUserJSON{
 			ID:          u.ID,
 			Name:        u.Name,
+			Email:       u.Email,
 			Role:        u.Role,
 			Disabled:    u.Disabled,
 			CreatedAt:   adminReadMillis(u.CreatedAt),
@@ -142,6 +144,7 @@ type adminReadStorageJSON struct {
 type adminReadUserDetailResp struct {
 	ID         string                `json:"id"`
 	Name       string                `json:"name"`
+	Email      string                `json:"email"`
 	Role       string                `json:"role"`
 	Disabled   bool                  `json:"disabled"`
 	DisabledAt int64                 `json:"disabled_at"` // 毫秒;0=未停用
@@ -182,6 +185,7 @@ func (h *Handler) adminUserDetail(w http.ResponseWriter, r *http.Request, id str
 	writeJSON(w, http.StatusOK, adminReadUserDetailResp{
 		ID:         d.ID,
 		Name:       d.Name,
+		Email:      d.Email,
 		Role:       d.Role,
 		Disabled:   d.Disabled,
 		DisabledAt: adminReadMillis(d.DisabledAt),

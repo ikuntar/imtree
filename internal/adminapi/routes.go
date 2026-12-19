@@ -61,6 +61,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// ①b2 登录能力探测与公开邮箱验证码入口:无需登录。
+	if rest == "auth/capabilities" {
+		h.authCapabilities(w, r)
+		return
+	}
+	if rest == "auth/email-code" {
+		h.authEmailCode(w, r)
+		return
+	}
+
 	// ①c 临时转发访客入口：ticket 即一次性凭证，无需登录（严格按来源 IP 限速）。
 	if rest == "temp-shares/inspect" {
 		h.inspectTempShare(w, r)
@@ -82,6 +92,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// ② 用户自助面:自己的 L2 token 即可,不要求 admin 角色。
 	if rest == "devices" || strings.HasPrefix(rest, "devices/") || rest == "password" ||
+		rest == "account/email-code" || rest == "email" ||
 		rest == "grants" || strings.HasPrefix(rest, "grants/") || rest == "shares" ||
 		strings.HasPrefix(rest, "shares/") ||
 		rest == "convs" || strings.HasPrefix(rest, "convs/") ||
@@ -192,6 +203,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case rest == "services":
 			// G-5:我当前可用的服务清单(属主/授权/会话分享/共享 ACL)。
 			h.listServices(w, r, uid)
+		case rest == "account/email-code":
+			h.accountEmailCode(w, r, uid)
+		case rest == "email":
+			// 绑定/换绑邮箱提交复用 KindLogin 双键限速(账号 + 来源 IP)。
+			if h.limiter != nil {
+				ok, afterMs := h.limiter.Allow(ratelimit.KindLogin, "em:"+uid)
+				if ok {
+					ok, afterMs = h.limiter.Allow(ratelimit.KindLogin, "emip:"+peerHost(r.RemoteAddr))
+				}
+				if !ok {
+					writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
+					return
+				}
+			}
+			h.changeEmail(w, r, uid, deviceID)
 		default: // rest == "password"
 			// M-2:改密按 用户 + 来源 IP 双键限速(旧口令穷举面)。KindLogin
 			// 档 10/小时;任一键命中即 429,两个键都必须放行。

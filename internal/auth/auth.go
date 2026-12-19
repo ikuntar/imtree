@@ -121,6 +121,23 @@ func (s *Service) Init(ctx context.Context) error {
 			)`,
 			`CREATE INDEX IF NOT EXISTS idx_issued_ud ON issued_tokens(user_id, device_id, status)`,
 			`CREATE INDEX IF NOT EXISTS idx_issued_hash ON issued_tokens(token_hash, status)`,
+			`CREATE TABLE IF NOT EXISTS email_codes (
+  id           TEXT PRIMARY KEY,
+  email        TEXT NOT NULL,
+  user_id      TEXT,
+  purpose      TEXT NOT NULL
+               CHECK (purpose IN ('login','register','change_password','change_email_old','change_email_new','bind_email')),
+  code_hash    TEXT NOT NULL,
+  salt         TEXT NOT NULL,
+  attempts     INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts >= 1),
+  expires_at   INTEGER NOT NULL,
+  consumed_at  INTEGER,
+  created_at   INTEGER NOT NULL
+);`,
+			`CREATE INDEX IF NOT EXISTS ix_email_codes_lookup ON email_codes(email, purpose, consumed_at, created_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS ix_email_codes_user ON email_codes(user_id, consumed_at) WHERE user_id IS NOT NULL;`,
+			`CREATE INDEX IF NOT EXISTS ix_email_codes_expires ON email_codes(expires_at);`,
 		} {
 			if _, err := tx.Exec(ddl); err != nil {
 				return fmt.Errorf("auth: 建辅助表: %w", err)

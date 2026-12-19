@@ -13,6 +13,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"imtree/internal/audit"
@@ -89,14 +90,15 @@ func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request, uid, cu
 	}
 	var req struct {
 		OldPassword string `json:"old_password"`
+		EmailCode   string `json:"email_code"`
 		NewPassword string `json:"new_password"`
 	}
 	if e := decode(r, &req); e != nil {
 		writeErr(w, e)
 		return
 	}
-	if req.OldPassword == "" || req.NewPassword == "" {
-		writeErr(w, newErr(CodeBadRequest, "old_password/new_password 必填"))
+	if req.NewPassword == "" {
+		writeErr(w, newErr(CodeBadRequest, "new_password 必填"))
 		return
 	}
 	// M-2:新口令强度统一走 auth.ValidatePassword(min 8;与 SetPassword 同口径)。
@@ -104,14 +106,34 @@ func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request, uid, cu
 		writeErr(w, mapAuthErr(err))
 		return
 	}
-	if err := h.cred.ChangePassword(r.Context(), uid, curDevice, req.OldPassword, req.NewPassword); err != nil {
-		writeErr(w, mapAuthErr(err)) // 旧口令错 → auth.ErrUserNotFound → 401(§7 同登录口径)
+	hasOld, hasCode := req.OldPassword != "", req.EmailCode != ""
+	if hasOld == hasCode {
+		writeErr(w, newErr(CodeBadRequest, "old_password 与 email_code 必须恰好填一个"))
 		return
+	}
+	method := "password"
+	if hasOld {
+		if err := h.cred.ChangePassword(r.Context(), uid, curDevice, req.OldPassword, req.NewPassword); err != nil {
+			writeErr(w, mapAuthErr(err)) // 旧口令错 → auth.ErrUserNotFound → 401(§7 同登录口径)
+			return
+		}
+	} else {
+		if h.emailAuth == nil {
+			writeErr(w, newErr(ErrInternal, "邮箱验证码服务未装配"))
+			return
+		}
+		method = "email_code"
+		if err := h.emailAuth.ChangePasswordByEmailCode(r.Context(), uid, curDevice,
+			req.EmailCode, req.NewPassword); err != nil {
+			writeErr(w, mapAuthErr(err))
+			return
+		}
 	}
 	if h.uekicker != nil {
 		h.uekicker.KickUserExcept(uid, curDevice, ErrTokenRevoked, "密码已修改,请重新登录")
 	}
-	h.auditOp(uid, audit.ActionAdminOp, "user:"+uid+":password-change", true)
+	h.auditOpDetail(uid, audit.ActionPasswordChange, "user:"+uid,
+		map[string]any{"method": method}, true)
 	writeJSON(w, http.StatusOK, map[string]any{"user_id": uid, "status": "changed"})
 }
 
@@ -127,6 +149,8 @@ func (h *Handler) redeemInvite(w http.ResponseWriter, r *http.Request) {
 		InviteCode string `json:"invite_code"`
 		Username   string `json:"username"`
 		Password   string `json:"password"`
+		Email      string `json:"email"`
+		EmailCode  string `json:"email_code"`
 	}
 	if e := decode(r, &req); e != nil {
 		writeErr(w, e)
@@ -148,10 +172,28 @@ func (h *Handler) redeemInvite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, newErr(CodeBadRequest, "注册需凭邀请码建号:username/password 必填"))
 		return
 	}
+	if err := auth.ValidateUsername(req.Username); err != nil {
+		writeErr(w, mapAuthErr(err)) // 禁止 @/首尾空白/非法字符/超长
+		return
+	}
 	// M-2:建号口令强度前置校验(两条注册路径共用;不再等 argon2id/核销才拒)。
 	if err := auth.ValidatePassword(req.Password); err != nil {
 		writeErr(w, mapAuthErr(err))
 		return
+	}
+	hasEmail := strings.TrimSpace(req.Email) != ""
+	hasEmailCode := strings.TrimSpace(req.EmailCode) != ""
+	if hasEmail != hasEmailCode {
+		writeErr(w, newErr(CodeBadRequest, "email 与 email_code 必须成对提供"))
+		return
+	}
+	var normEmail string
+	if hasEmail {
+		normEmail, err = auth.NormalizeEmail(req.Email)
+		if err != nil {
+			writeErr(w, mapAuthErr(err))
+			return
+		}
 	}
 
 	var newUID, inviteID string
@@ -167,6 +209,17 @@ func (h *Handler) redeemInvite(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, codeRedeemErr())
 			return
 		}
+		if hasEmail {
+			occupied, oerr := h.emailOccupied(r.Context(), "", normEmail)
+			if oerr != nil {
+				writeErr(w, oerr)
+				return
+			}
+			if occupied {
+				writeErr(w, newErr(ErrConflict, "邮箱已被占用"))
+				return
+			}
+		}
 		encoded, herr := auth.HashPassword(req.Password)
 		if herr != nil {
 			writeErr(w, newErr(ErrInternal, "口令哈希: %v", herr))
@@ -178,23 +231,62 @@ func (h *Handler) redeemInvite(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		newUID = uid
-		invID, regErr := reg.RegisterWithInvite(r.Context(), code, newUID, req.Username, encoded, "member", h.now().Unix())
-		if regErr != nil {
-			if errors.Is(regErr, auth.ErrUserConflict) || isUniqueViolation(regErr) {
-				writeErr(w, newErr(ErrConflict, "用户名 %q 已存在", req.Username))
+		var regErr error
+		if hasEmail {
+			er, ok := h.cred.(emailRegisterRegistrar)
+			if !ok {
+				writeErr(w, newErr(ErrInternal, "凭证服务不支持邮箱注册"))
 				return
 			}
-			if auth.CodeOf(regErr) == auth.ErrCodeInternal {
-				writeErr(w, mapAuthErr(regErr))
+			inviteID, regErr = er.RegisterWithInviteEmail(r.Context(), code, newUID,
+				req.Username, normEmail, req.EmailCode, encoded, "member", h.now().Unix())
+			if regErr != nil {
+				if errors.Is(regErr, auth.ErrEmailConflict) ||
+					(isUniqueViolation(regErr) && strings.Contains(strings.ToLower(regErr.Error()), "email")) {
+					writeErr(w, newErr(ErrConflict, "邮箱已被占用"))
+					return
+				}
+				if errors.Is(regErr, auth.ErrUserConflict) || isUniqueViolation(regErr) {
+					writeErr(w, newErr(ErrConflict, "用户名 %q 已存在", req.Username))
+					return
+				}
+				if regErr == auth.ErrEmailCodeInvalid {
+					writeErr(w, mapAuthErr(regErr)) // 验证码无效/过期/超尝试次数 → 401
+					return
+				}
+				if auth.CodeOf(regErr) == auth.ErrCodeInternal ||
+					auth.CodeOf(regErr) == auth.ErrCodeBadRequest {
+					writeErr(w, mapAuthErr(regErr))
+					return
+				}
+				h.auditOp(audit.IPActor(peerHost(r.RemoteAddr)), audit.ActionInviteDenied,
+					"invite:unknown", true)
+				writeErr(w, codeRedeemErr())
 				return
 			}
-			h.auditOp(audit.IPActor(peerHost(r.RemoteAddr)), audit.ActionInviteDenied,
-				"invite:unknown", true)
-			writeErr(w, codeRedeemErr())
+		} else {
+			inviteID, regErr = reg.RegisterWithInvite(r.Context(), code, newUID,
+				req.Username, encoded, "member", h.now().Unix())
+			if regErr != nil {
+				if errors.Is(regErr, auth.ErrUserConflict) || isUniqueViolation(regErr) {
+					writeErr(w, newErr(ErrConflict, "用户名 %q 已存在", req.Username))
+					return
+				}
+				if auth.CodeOf(regErr) == auth.ErrCodeInternal {
+					writeErr(w, mapAuthErr(regErr))
+					return
+				}
+				h.auditOp(audit.IPActor(peerHost(r.RemoteAddr)), audit.ActionInviteDenied,
+					"invite:unknown", true)
+				writeErr(w, codeRedeemErr())
+				return
+			}
+		}
+	} else {
+		if hasEmail {
+			writeErr(w, newErr(ErrInternal, "凭证服务不支持邮箱注册"))
 			return
 		}
-		inviteID = invID
-	} else {
 		id, e := h.insertUser(r.Context(), req.Username, req.Password, "member")
 		if e != nil {
 			writeErr(w, e)

@@ -40,6 +40,7 @@ import (
 	"imtree/internal/config"
 	"imtree/internal/files"
 	"imtree/internal/httpx"
+	"imtree/internal/mail"
 	"imtree/internal/ops"
 	"imtree/internal/pki"
 	"imtree/internal/ratelimit"
@@ -236,6 +237,13 @@ func run() error {
 		"dataDir", cfg.DataDir,
 		"quota", cfg.Files.UserQuotaBytes)
 
+	// 邮件发送通道(验证码):未配置返回 nil(端点回 503/capabilities=false);
+	// 配错在启动期直接失败,不静默降级。
+	mailer, err := mail.NewFromConfig(cfg.Mail)
+	if err != nil {
+		return fmt.Errorf("邮件发送器初始化: %w", err)
+	}
+
 	// SchemaDir 兜底:默认相对 "db"(部署约定=二进制旁);CWD 找不到时退到
 	// 可执行文件同目录 db/(systemd/任意 cwd 下可跑)。bootstrap 子命令共用。
 	resolveSchemaDir(cfg)
@@ -339,6 +347,8 @@ func run() error {
 	overrideRule(rules, ratelimit.KindMsg, os.Getenv("IMTREE_LIMIT_MSG"))
 	overrideRule(rules, ratelimit.KindLogin, os.Getenv("IMTREE_LIMIT_LOGIN"))
 	overrideRule(rules, ratelimit.KindHTTP, os.Getenv("IMTREE_LIMIT_HTTP"))
+	overrideRule(rules, ratelimit.KindEmailCode, os.Getenv("IMTREE_LIMIT_EMAIL_CODE"))
+	overrideRule(rules, ratelimit.KindEmailCodeIP, os.Getenv("IMTREE_LIMIT_EMAIL_CODE_IP"))
 	lim := ratelimit.New(rules)
 	bgWG.Add(1)
 	go func() {
@@ -647,6 +657,7 @@ func run() error {
 		adminapi.WithSessionKicker(apiSrv.Registry()), // 管理端停用/踢线立即断连(§3.4)
 		adminapi.WithAudit(auditor),                   // Q9:管理面操作落审计 + GET /v1/admin/audit 查询面
 		adminapi.WithLimiter(lim),                     // 补线:/v1/* 端点防刷(KindHTTP,按操作者)
+		adminapi.WithMailer(mailer),                   // 邮箱验证码发信通道(nil=未启用)
 		adminapi.WithTempShareStore(db),
 		adminapi.WithTempAgentIssuer(authSvc),
 		adminapi.WithTempShareCloser(apiSrv),
@@ -861,6 +872,8 @@ func run() error {
 	case <-bgCtx.Done():
 		logger.Warn("后台任务(GC/冷备)退出超时,继续关停 store")
 	}
+	// 等异步邮箱验证码发信收敛(10s 超时),再关 store/退出。
+	adminH.WaitMail()
 	if err := db.Close(); err != nil { // 显式关 store(同步屏障落地);defer 仅作错误路径兜底
 		logger.Warn("store 关闭出错", "err", err)
 	}
@@ -888,6 +901,7 @@ func resolveSchemaDir(cfg *config.Config) {
 // bootstrapFirstAdmin 空库首次启动建首个管理员。
 //
 //	IMTREE_BOOTSTRAP_ADMIN=admin  IMTREE_BOOTSTRAP_PASSWORD=<≥8 位>
+//	IMTREE_BOOTSTRAP_EMAIL=<可选邮箱>
 //
 // 只认环境变量(不写进 config.json:口令不该落在可提交的文件里);建成功后
 // 每次启动都会因"已有用户"而跳过,等价于自动失效。
@@ -909,8 +923,19 @@ func bootstrapFirstAdmin(ctx context.Context, db *store.DB, logger *slog.Logger)
 			"hint", "首次部署请设置这两个环境变量后启动一次")
 		return nil
 	}
+	if err := auth.ValidateUsername(user); err != nil {
+		return fmt.Errorf("bootstrap: IMTREE_BOOTSTRAP_ADMIN 非法: %w", err)
+	}
 	if len([]rune(pass)) < 8 {
 		return fmt.Errorf("bootstrap: IMTREE_BOOTSTRAP_PASSWORD 至少 8 个字符")
+	}
+	var emailArg any
+	if raw := strings.TrimSpace(os.Getenv("IMTREE_BOOTSTRAP_EMAIL")); raw != "" {
+		normEmail, err := auth.NormalizeEmail(raw)
+		if err != nil {
+			return fmt.Errorf("bootstrap: IMTREE_BOOTSTRAP_EMAIL 非法: %w", err)
+		}
+		emailArg = normEmail
 	}
 	hash, err := auth.HashPassword(pass)
 	if err != nil {
@@ -924,8 +949,8 @@ func bootstrapFirstAdmin(ctx context.Context, db *store.DB, logger *slog.Logger)
 	id := hex.EncodeToString(rb)
 	if err := db.InTx(ctx, func(tx *sql.Tx) error {
 		_, e := tx.ExecContext(ctx,
-			`INSERT INTO users(id,name,pass_hash,role,created_at) VALUES(?,?,?,'admin',?)`,
-			id, user, hash, time.Now().Unix())
+			`INSERT INTO users(id,name,email,pass_hash,role,created_at) VALUES(?,?,?,?,'admin',?)`,
+			id, user, emailArg, hash, time.Now().Unix())
 		return e
 	}); err != nil {
 		return fmt.Errorf("bootstrap: 建首个管理员: %w", err)

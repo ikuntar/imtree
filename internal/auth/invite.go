@@ -107,6 +107,86 @@ func (s *Service) RegisterWithInvite(ctx context.Context, code, userID, username
 	return id, nil
 }
 
+// RegisterWithInviteEmail 邮箱验证码 + 邀请码单事务原子建号:
+// 验证码失败仅提交错误尝试计数(不建号不核销邀请);邀请核销失败整体回滚。
+func (s *Service) RegisterWithInviteEmail(ctx context.Context, code, userID, username, email, emailCode, passHash, role string, createdAt int64) (string, error) {
+	if err := ValidateUsername(username); err != nil {
+		return "", err
+	}
+	if userID == "" || passHash == "" || role == "" {
+		return "", newErr(ErrCodeBadRequest, "注册参数缺失")
+	}
+	var normEmail string
+	if email != "" {
+		ne, err := NormalizeEmail(email)
+		if err != nil {
+			return "", err
+		}
+		normEmail = ne
+		if strings.TrimSpace(emailCode) == "" {
+			return "", newErr(ErrCodeBadRequest, "缺少邮箱验证码")
+		}
+	}
+	hash := HashCode(code)
+	var id string
+	var verifyErr error
+	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
+		now := s.Now().Unix()
+		if email != "" {
+			ok, e := verifyAndConsumeEmailCodeTx(ctx, tx, normEmail, "", EmailPurposeRegister, emailCode, now)
+			if e != nil {
+				return e
+			}
+			if !ok {
+				verifyErr = ErrEmailCodeInvalid
+				return nil
+			}
+		}
+		var emailArg any
+		if normEmail != "" {
+			emailArg = normEmail
+		}
+		if _, e := tx.ExecContext(ctx, `INSERT INTO users
+			(id, name, email, pass_hash, role, quota_bytes, created_at)
+			VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+			userID, username, emailArg, passHash, role, createdAt); e != nil {
+			lower := strings.ToLower(e.Error())
+			if strings.Contains(lower, "unique constraint") {
+				if strings.Contains(lower, "email") {
+					return ErrEmailConflict
+				}
+				return ErrUserConflict
+			}
+			return newErr(ErrCodeInternal, "建号落库: %v", e)
+		}
+		res, e := tx.ExecContext(ctx, `UPDATE invites
+			SET use_count=use_count+1, status='redeemed', redeemed_by=?, redeemed_at=?
+			WHERE code_hash=? AND status='pending' AND use_count<max_uses AND expires_at>?`,
+			userID, now, hash, now)
+		if e != nil {
+			return newErr(ErrCodeInternal, "核销邀请: %v", e)
+		}
+		n, e := res.RowsAffected()
+		if e != nil {
+			return newErr(ErrCodeInternal, "核销影响行: %v", e)
+		}
+		if n == 0 {
+			return ErrInviteInvalid
+		}
+		if e := tx.QueryRowContext(ctx, `SELECT id FROM invites WHERE code_hash=?`, hash).Scan(&id); e != nil {
+			return newErr(ErrCodeInternal, "查邀请: %v", e)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if verifyErr != nil {
+		return "", verifyErr
+	}
+	return id, nil
+}
+
 // RedeemInvite 核销(单事务防并发双花,Q10):affected=0 即失败。
 func (s *Service) RedeemInvite(ctx context.Context, code, redeemedBy string) (string, error) {
 	// 核销记录必须有主体(G-16,2026-10-21):invites.redeemed_by REFERENCES

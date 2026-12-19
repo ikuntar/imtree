@@ -53,8 +53,8 @@
 残余攻击面(防不住,明示):凭证被偷后时效内被用、网关/后端 0day、云主机被入侵、
 七层代理处明文可见、元数据(谁/何时/多大)不防护。
 
-## 7. 数据模型(12 表 + 运行期 2 表:auth 层 l1_codes/issued_tokens,共 14,见 db/schema.sql)
-users(id,name,pass_hash) · devices(id,user_id,token_hash,last_seen,ua) ·
+## 7. 数据模型(13 表 + 运行期 2 表:auth 层 l1_codes/issued_tokens,共 15,见 db/schema.sql)
+users(id,name,email,pass_hash) · email_codes(id,email,user_id,purpose,code_hash,salt,attempts,max_attempts,expires_at,consumed_at,created_at) · devices(id,user_id,token_hash,last_seen,ua) ·
 conversations(id,type[p2p|grp],seq) · conversation_members(conv_id,user_id,role,last_read_seq) ·
 messages(conv_id,seq,sender_id,client_msg_id,body,head) PK(conv_id,seq) ·
 files(id,owner_id,conv_id,size,sha256,path,status) · file_chunks(file_id,idx,size,hash) ·
@@ -75,6 +75,7 @@ grants(id,principal,resource,perm,exp,jti) · audit_log(id,ts,actor,action,targe
 | 项 | 默认 |
 |---|---|
 | 账号来源 | 邀请制,管理员发邀请码;**注册只经邀请码**(码 + 用户名 + 口令,2026-10-21 拍板:G-16 移除纯核销模式);管理员直建号是管理手段、bootstrap 只用于首管理员 |
+| 账号登录与邮箱验证(2026-12-19 拍板) | 密码登录支持 `users.name`(唯一且禁 `@`)/ `users.id` / `users.email`(小写规范、部分唯一索引 `ux_users_email`);邮箱+验证码登录走 `POST /v1/auth/email-code` + 帧面 `AUTH(method="email_code")`(只增可选字段,保持协议 v1 兼容);修改密码支持「旧口令」或「绑定邮箱验证码」互斥二选一,成功后除当前设备外全端下线;首次绑定邮箱需「当前口令 + 新邮箱验证码」,修改邮箱支持「当前口令」或「原邮箱验证码」二选一 + 必验「新邮箱验证码」,改绑成功后作废未用验证码并除当前设备外全端下线;邀请注册邮箱选填(填了必验 `purpose="register"` 验证码);不做独立未登录忘记密码入口;SMTP 走标准库 `net/smtp`(支持 465 隐式 TLS / 587 STARTTLS,开发可选 `provider="log"`);软件未发布不考虑存量用户迁移 |
 | 服务互信与分享(2026-10-17 用户拍板) | **互信与否由用户自行控制,系统不做默认**:服务属主可把服务「转发到群/会话」,该会话全体成员即有权使用(入群生效、退群失效、撤销即止,持久至撤销);也可单独授权某人(2h 限时)。系统默认=属主独享,分享是用户动作 |
 | 设备访问控制(2026-10-17 用户拍板) | **仅账号层够用**:设备列表/单设备吊销/改密全端下线;授权绑设备、设备白名单**不做**(grant cnf 机制保留为预留,不接通设备公钥) |
 | 群上限 | 50 人 |

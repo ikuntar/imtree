@@ -54,6 +54,7 @@
 CREATE TABLE users (
   id           TEXT PRIMARY KEY,               -- 应用生成 UUID/ULID
   name         TEXT NOT NULL,                  -- 展示名;**唯一**(ux_users_name,2026-10-21 G-17 拍板:重名建号 409、存量重名拒绝启动)
+  email        TEXT,                           -- 可空;规范小写
   pass_hash    TEXT NOT NULL,                  -- argon2id/bcrypt 编码串,格式由应用约定
   role         TEXT NOT NULL DEFAULT 'member'
                CHECK (role IN ('admin','member')),
@@ -66,6 +67,7 @@ CREATE TABLE users (
 -- 用户名唯一(2026-10-21 拍板,G-17):登录按 name 查用户,重名即歧义登录。
 -- 存量库由 store.migrateUsersNameUnique 补建(遇重名会拒绝启动并点名,先改名再启)。
 CREATE UNIQUE INDEX ux_users_name ON users(name);
+CREATE UNIQUE INDEX ux_users_email ON users(email) WHERE email IS NOT NULL AND email <> '';
 
 -- ----------------------------------------------------------------------------
 -- devices —— 骨架 DESIGN §7(id,user_id,token_hash,last_seen,ua)。
@@ -609,6 +611,27 @@ CREATE TABLE IF NOT EXISTS l1_codes (
   expires_at  INTEGER NOT NULL,
   bound_at    INTEGER
 );
+
+-- ------------------------------------------------------------------ 邮箱验证码
+-- 邮箱验证码簿记:一次性码只存 hash+salt,purpose 枚举限定使用场景;
+-- 存量库由 store.migrateUserEmailAndCodes 幂等补建。
+CREATE TABLE IF NOT EXISTS email_codes (
+  id           TEXT PRIMARY KEY,
+  email        TEXT NOT NULL,
+  user_id      TEXT,
+  purpose      TEXT NOT NULL
+               CHECK (purpose IN ('login','register','change_password','change_email_old','change_email_new','bind_email')),
+  code_hash    TEXT NOT NULL,
+  salt         TEXT NOT NULL,
+  attempts     INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts >= 1),
+  expires_at   INTEGER NOT NULL,
+  consumed_at  INTEGER,
+  created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_email_codes_lookup ON email_codes(email, purpose, consumed_at, created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_email_codes_user ON email_codes(user_id, consumed_at) WHERE user_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_email_codes_expires ON email_codes(expires_at);
 
 -- ------------------------------------------------------------------ 迁移簿
 -- store.Open 的显式版本迁移表(internal/store/migrations.go):每应用一条迁移记录

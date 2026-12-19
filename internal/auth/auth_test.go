@@ -49,6 +49,7 @@ func newTestDB(t *testing.T) *sql.DB {
 
 	for _, ddl := range []string{
 		`CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL,
+			email TEXT,
 			pass_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member',
 			quota_bytes INTEGER, disabled INTEGER NOT NULL DEFAULT 0,
 			disabled_at INTEGER, created_at INTEGER NOT NULL)`,
@@ -69,6 +70,12 @@ func newTestDB(t *testing.T) *sql.DB {
 		if _, err := db.Exec(ddl); err != nil {
 			t.Fatalf("建表: %v", err)
 		}
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS ux_users_name ON users(name)`); err != nil {
+		t.Fatalf("建用户名唯一索引: %v", err)
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS ux_users_email ON users(email) WHERE email IS NOT NULL AND email <> ''`); err != nil {
+		t.Fatalf("建邮箱唯一索引: %v", err)
 	}
 	if _, err := db.Exec(
 		`INSERT INTO users(id,name,pass_hash,created_at) VALUES('u1','alice','x',1)`); err != nil {

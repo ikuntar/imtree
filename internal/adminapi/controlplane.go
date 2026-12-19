@@ -464,14 +464,14 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request, uid, deviceID strin
 	if !checkGET(w, r) {
 		return
 	}
-	var name, role string
+	var name, email, role string
 	// quota_bytes 按**文本**读再自行解析:SQLite 是动态类型,历史/测试库里该列
 	// 出现过 ''(空串)这种非 NULL 的空值,直接扫进 NullInt64 会在运行时炸
 	// (2026-10-23 契约 e2e 抓到)。空串与 NULL 一律视为「未单独配额」。
 	var quotaRaw sql.NullString
 	err := h.users.QueryRow(r.Context(),
-		`SELECT COALESCE(name,''), role, quota_bytes FROM users WHERE id=?`, uid).
-		Scan(&name, &role, &quotaRaw)
+		`SELECT COALESCE(name,''), COALESCE(email,''), role, quota_bytes FROM users WHERE id=?`, uid).
+		Scan(&name, &email, &role, &quotaRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, newErr(ErrNotAuthenticated, "用户 %q 不存在", uid))
 		return
@@ -481,7 +481,7 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request, uid, deviceID strin
 		return
 	}
 	resp := map[string]any{
-		"user_id": uid, "name": name, "role": role, "device_id": deviceID,
+		"user_id": uid, "name": name, "email": email, "role": role, "device_id": deviceID,
 	}
 	if h.storage != nil {
 		var used int64

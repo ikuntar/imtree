@@ -153,3 +153,95 @@ func TestMsgMissingClientMsgID_ValidateIsBadFrame(t *testing.T) {
 		t.Fatalf("缺 client_msg_id 应 ErrBadFrame,实际 %v", err)
 	}
 }
+
+// TestAuthPayloadNewFieldsRoundTrip 2C 新字段编解码与省略:
+// password 携带 identifier(不序列化 email/code);email_code 携带 email/code
+// (不序列化 identifier);两者经帧编解码往返后字段一致且 Validate 通过。
+func TestAuthPayloadNewFieldsRoundTrip(t *testing.T) {
+	v := int(Version)
+	tests := []struct {
+		name        string
+		payload     AuthPayload
+		wantPresent map[string]string
+		wantAbsent  []string
+	}{
+		{
+			name: "password+identifier",
+			payload: AuthPayload{
+				ProtoVersion: iptr(v), Method: sptr("password"), DeviceID: sptr("d"),
+				Identifier: "alice@example.com", Password: "pw",
+			},
+			wantPresent: map[string]string{"identifier": "alice@example.com"},
+			wantAbsent:  []string{"email", "code"},
+		},
+		{
+			name: "email_code",
+			payload: AuthPayload{
+				ProtoVersion: iptr(v), Method: sptr("email_code"), DeviceID: sptr("d"),
+				Email: "alice@example.com", Code: "123456",
+			},
+			wantPresent: map[string]string{"email": "alice@example.com", "code": "123456"},
+			wantAbsent:  []string{"identifier"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := MustJSONFrame(TypeAuth, 0, &tc.payload)
+			var raw map[string]any
+			if err := f.DecodeJSON(&raw); err != nil {
+				t.Fatalf("载荷非合法 JSON 对象: %v", err)
+			}
+			for k, want := range tc.wantPresent {
+				if got, ok := raw[k]; !ok || got != want {
+					t.Fatalf("字段 %s 期望 %q,实际 %v(present=%v)", k, want, got, ok)
+				}
+			}
+			for _, k := range tc.wantAbsent {
+				if _, ok := raw[k]; ok {
+					t.Fatalf("字段 %s 应省略,实际出现", k)
+				}
+			}
+			var got AuthPayload
+			if err := f.DecodeJSON(&got); err != nil {
+				t.Fatalf("解码失败: %v", err)
+			}
+			if got.Identifier != tc.payload.Identifier || got.Email != tc.payload.Email || got.Code != tc.payload.Code {
+				t.Fatalf("往返字段不一致: got=%+v", got)
+			}
+			if err := got.Validate(); err != nil {
+				t.Fatalf("new fields should not break Validate: %v", err)
+			}
+		})
+	}
+}
+
+// TestAuthPayloadLegacyClientCompat 旧客户端不带新字段:解码成功、新字段为空,
+// 重新序列化不出现 identifier/email/code;method=email_code 在帧层也不校验 email/code。
+func TestAuthPayloadLegacyClientCompat(t *testing.T) {
+	const legacy = `{"proto_version":1,"method":"password","username":"alice","password":"pw","device_id":"d"}`
+	var p AuthPayload
+	if err := jsonDecode(legacy, &p); err != nil {
+		t.Fatalf("旧客户端载荷解码失败: %v", err)
+	}
+	if p.Identifier != "" || p.Email != "" || p.Code != "" {
+		t.Fatalf("旧载荷新字段应为空: %+v", p)
+	}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("旧载荷应通过 Validate: %v", err)
+	}
+	f := MustJSONFrame(TypeAuth, 0, &p)
+	var raw map[string]any
+	if err := f.DecodeJSON(&raw); err != nil {
+		t.Fatalf("重编码载荷非合法 JSON: %v", err)
+	}
+	for _, k := range []string{"identifier", "email", "code"} {
+		if _, ok := raw[k]; ok {
+			t.Fatalf("旧客户端序列化不应出现 %s", k)
+		}
+	}
+	if err := (&AuthPayload{
+		ProtoVersion: iptr(int(Version)), Method: sptr("email_code"), DeviceID: sptr("d"),
+	}).Validate(); err != nil {
+		t.Fatalf("Validate 不校验 method 专属必填(email_code 缺 email/code 应通过帧层): %v", err)
+	}
+}

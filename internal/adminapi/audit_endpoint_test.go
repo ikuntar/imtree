@@ -46,7 +46,7 @@ func newAuditTestHandler(t *testing.T) (*Handler, *sql.DB, *audit.Logger) {
 
 	for _, ddl := range []string{
 		`CREATE TABLE users (
-			id TEXT PRIMARY KEY, name TEXT NOT NULL, pass_hash TEXT NOT NULL,
+			id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT, pass_hash TEXT NOT NULL,
 			role TEXT NOT NULL CHECK (role IN ('admin','member')),
 			quota_bytes INTEGER, created_at INTEGER NOT NULL)`,
 		auditLogDDL,

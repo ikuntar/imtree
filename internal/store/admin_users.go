@@ -32,6 +32,7 @@ var (
 type AdminUserRow struct {
 	ID          string
 	Name        string
+	Email       string
 	Role        string
 	Disabled    bool
 	CreatedAt   int64 // 秒
@@ -57,7 +58,7 @@ type AdminUserDetail struct {
 	QuotaBytes int64 // 0=未单独配置(前端回落到 /v1/me 的全局值)
 }
 
-// ListAdminUsers 用户列表(q=名字前缀,role/status 过滤)。返回下一页游标与
+// ListAdminUsers 用户列表(q=名字或邮箱前缀,role/status 过滤)。返回下一页游标与
 // 未停用管理员数(meta.admin_count:前端据此禁用"降级最后一个管理员"按钮)。
 func (d *DB) ListAdminUsers(ctx context.Context, q, role, status string,
 	limit int, cursor string) (rows []AdminUserRow, nextCursor string, adminCount int, err error) {
@@ -66,8 +67,8 @@ func (d *DB) ListAdminUsers(ctx context.Context, q, role, status string,
 	where := []string{"1=1"}
 	args := []any{}
 	if q = strings.TrimSpace(q); q != "" {
-		where = append(where, `name LIKE ? ESCAPE '\'`)
-		args = append(args, escapeLike(q)+"%") // 前缀匹配,不给全站模糊搜索留口子
+		where = append(where, `(name LIKE ? ESCAPE '\' OR email LIKE ? ESCAPE '\')`)
+		args = append(args, escapeLike(q)+"%", strings.ToLower(escapeLike(q))+"%") // 前缀匹配,不给全站模糊搜索留口子
 	}
 	switch role {
 	case "admin", "member":
@@ -94,7 +95,7 @@ func (d *DB) ListAdminUsers(ctx context.Context, q, role, status string,
 		}
 	}
 
-	q2 := `SELECT u.id, COALESCE(u.name,''), u.role, u.disabled, u.created_at,
+	q2 := `SELECT u.id, COALESCE(u.name,''), COALESCE(u.email,''), u.role, u.disabled, u.created_at,
 	              COALESCE((SELECT MAX(d.last_seen) FROM devices d WHERE d.user_id=u.id), 0),
 	              (SELECT COUNT(*) FROM devices d WHERE d.user_id=u.id)
 	         FROM users u
@@ -110,7 +111,7 @@ func (d *DB) ListAdminUsers(ctx context.Context, q, role, status string,
 	for res.Next() {
 		var r AdminUserRow
 		var dis int
-		if err := res.Scan(&r.ID, &r.Name, &r.Role, &dis, &r.CreatedAt, &r.LastSeen, &r.DeviceCount); err != nil {
+		if err := res.Scan(&r.ID, &r.Name, &r.Email, &r.Role, &dis, &r.CreatedAt, &r.LastSeen, &r.DeviceCount); err != nil {
 			return nil, "", 0, err
 		}
 		r.Disabled = dis == 1
@@ -134,8 +135,8 @@ func (d *DB) CountAdminUsers(ctx context.Context, q, role, status string) (int, 
 	where := []string{"1=1"}
 	args := []any{}
 	if q = strings.TrimSpace(q); q != "" {
-		where = append(where, `name LIKE ? ESCAPE '\'`)
-		args = append(args, escapeLike(q)+"%")
+		where = append(where, `(name LIKE ? ESCAPE '\' OR email LIKE ? ESCAPE '\')`)
+		args = append(args, escapeLike(q)+"%", strings.ToLower(escapeLike(q))+"%")
 	}
 	if role == "admin" || role == "member" {
 		where = append(where, "role = ?")
@@ -170,10 +171,10 @@ func (d *DB) AdminUserDetail(ctx context.Context, id string) (AdminUserDetail, b
 	var dis int
 	var disAt sql.NullInt64
 	var quota sql.NullString
-	e := d.QueryRow(ctx, `SELECT id, COALESCE(name,''), role, disabled, disabled_at, created_at,
+	e := d.QueryRow(ctx, `SELECT id, COALESCE(name,''), COALESCE(email,''), role, disabled, disabled_at, created_at,
 	                             quota_bytes
 	                        FROM users WHERE id=?`, id).
-		Scan(&out.ID, &out.Name, &out.Role, &dis, &disAt, &out.CreatedAt, &quota)
+		Scan(&out.ID, &out.Name, &out.Email, &out.Role, &dis, &disAt, &out.CreatedAt, &quota)
 	if errors.Is(e, sql.ErrNoRows) {
 		return AdminUserDetail{}, false, nil
 	}

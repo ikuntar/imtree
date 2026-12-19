@@ -9,6 +9,7 @@ import (
 
 	"imtree/internal/audit"
 	"imtree/internal/auth"
+	"imtree/internal/mail"
 	"imtree/internal/ratelimit"
 	"imtree/internal/store"
 )
@@ -24,6 +25,24 @@ func WithAudit(a *audit.Logger) Option {
 // WithLimiter 注入限速器(端点防刷,KindHTTP 档按操作者计;见 allowIn)。
 func WithLimiter(l *ratelimit.Limiter) Option {
 	return func(h *Handler) { h.limiter = l }
+}
+
+// WithMailer 注入邮件发送通道(nil 安全:未配置=邮箱验证码端点 503)。
+func WithMailer(m mail.Sender) Option {
+	return func(h *Handler) { h.mailer = m }
+}
+
+// WithEmailAuth 注入邮箱验证码服务面(nil 安全:默认由 NewHandler 从 cred 断言)。
+func WithEmailAuth(ea EmailAuthService) Option {
+	return func(h *Handler) { h.emailAuth = ea }
+}
+
+// WaitMail 等待异步发信 goroutine 收敛(优雅退出在 db.Close 之前调用)。
+func (h *Handler) WaitMail() {
+	if h == nil {
+		return
+	}
+	h.mailWG.Wait()
 }
 
 // SessionKicker 可选:把某设备当前活跃会话立即踢下线(§3.4)。
