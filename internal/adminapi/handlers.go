@@ -48,9 +48,11 @@ type Store interface {
 
 // 编译期接线断言:真实依赖必须满足上面两个小接口(签名漂移在编译期暴露)。
 var (
-	_ CredService      = (*auth.Service)(nil)
-	_ EmailAuthService = (*auth.Service)(nil)
-	_ Store            = (*store.DB)(nil)
+	_ CredService             = (*auth.Service)(nil)
+	_ EmailAuthService        = (*auth.Service)(nil)
+	_ EmailCodeTrackedService = (*auth.Service)(nil)
+	_ Store                   = (*store.DB)(nil)
+	_ MailSendLogStore        = (*store.DB)(nil)
 )
 
 // EmailAuthService 邮箱验证码可选面(测试 stub 可不实现;*auth.Service 天然满足)。
@@ -60,6 +62,22 @@ type EmailAuthService interface {
 	ChangePasswordByEmailCode(ctx context.Context, userID, currentDeviceID, code, newPassword string) error
 	ChangeEmailByPassword(ctx context.Context, userID, currentDeviceID, password, newEmail, newEmailCode string) (oldEmail string, err error)
 	ChangeEmailByEmailCode(ctx context.Context, userID, currentDeviceID, oldEmailCode, newEmail, newEmailCode string) (oldEmail string, err error)
+}
+
+// EmailCodeTrackedService 可追踪验证码行 id 的邮箱验证码服务面(测试 stub 可不实现)。
+// 发送失败时按 id 回滚验证码行并释放冷却;单独成接口避免破坏既有测试桩。
+type EmailCodeTrackedService interface {
+	CreateEmailCodeTracked(ctx context.Context, email, userID, purpose string) (id, code string, expiresAt int64, cooldownSecs int, err error)
+	DeleteEmailCode(ctx context.Context, id string) error
+}
+
+// MailSendLogStore 邮件发送预占/完成与日用量统计面(生产=*store.DB;测试 stub 可不实现)。
+// 单独成接口避免给 Store 加方法破坏既有测试桩。
+type MailSendLogStore interface {
+	ReserveMailSend(ctx context.Context, req store.ReserveMailReq) (reason string, err error)
+	FinishMailSend(ctx context.Context, id, status string) error
+	CancelMailSend(ctx context.Context, id string) error
+	MailDailyCounts(ctx context.Context, dayUTC string, now int64) (sentToday, failedToday int64, err error)
 }
 
 // emailRegisterRegistrar 邮箱验证码 + 邀请码原子注册面(*auth.Service 实现)。
@@ -72,27 +90,30 @@ type emailRegisterRegistrar interface {
 // (测试拨表用;零值/nil=时间走 time.Now);auditor/limiter 见 options.go,
 // kicker 为可选会话踢线面(设备吊销时尽力踢活跃会话,见 options.go)。
 type Handler struct {
-	cred      CredService
-	users     Store
-	Now       func() time.Time
-	auditor   *audit.Logger
-	limiter   *ratelimit.Limiter
-	kicker    SessionKicker
-	mailer    mail.Sender        // 邮件发送通道(nil=邮箱验证码不可用)
-	emailAuth EmailAuthService   // 邮箱验证码服务面(NewHandler 从 cred 自动断言)
-	mailWG    sync.WaitGroup     // 异步发信收敛屏障(优雅退出 WaitMail)
-	ownerOf   ServiceOwnerLookup // 资源属主查询(grants 校验;见 options.go)
-	grants    GrantsStore        // 授权持久面(nil=回退 h.users 断言)
-	shares    SharesStore        // 共享目录数据面(nil=回退 h.users 断言;见 options.go)
-	convs     ConvStore          // 控制面会话/用户数据面(nil=回退 h.users 断言;见 controlplane.go)
-	logouts   LogoutService      // 单设备登出面(nil=回退 h.cred 断言;见 controlplane.go)
-	svcList   ServiceListFunc    // 服务注册表活表快照(nil=只有 DB 数据源;见 services_list.go)
-	storage   *StorageLimits     // 云盘额度口径(nil=不下发 storage;见 options.go)
-	refresh   TokenRefresher     // HTTP 续期面(nil=端点回 501;见 options.go)
-	admin     AdminStore         // 管理端数据面(nil=回退 h.users 类型断言)
-	acct      AccountAdmin       // 账号治理面(nil=回退 h.cred 类型断言)
-	ukicker   UserKicker         // 按用户踢线面(nil=不即时断连)
-	uekicker  UserExceptKicker   // 按用户踢线(保留指定设备)
+	cred             CredService
+	users            Store
+	Now              func() time.Time
+	auditor          *audit.Logger
+	limiter          *ratelimit.Limiter
+	kicker           SessionKicker
+	mailer           mail.Sender             // 静态邮件发送通道(nil=邮箱验证码不可用;向后兼容)
+	mailMgr          *mail.Manager           // 动态邮件管理器(nil=回落 mailer)
+	emailAuth        EmailAuthService        // 邮箱验证码服务面(NewHandler 从 cred 自动断言)
+	emailCodeTracked EmailCodeTrackedService // 可回滚的验证码行 id 面(NewHandler 自动断言)
+	mailLog          MailSendLogStore        // 邮件发送日志/配额面(NewHandler 从 users 自动断言)
+	mailWG           sync.WaitGroup          // 异步发信收敛屏障(优雅退出 WaitMail)
+	ownerOf          ServiceOwnerLookup      // 资源属主查询(grants 校验;见 options.go)
+	grants           GrantsStore             // 授权持久面(nil=回退 h.users 断言)
+	shares           SharesStore             // 共享目录数据面(nil=回退 h.users 断言;见 options.go)
+	convs            ConvStore               // 控制面会话/用户数据面(nil=回退 h.users 断言;见 controlplane.go)
+	logouts          LogoutService           // 单设备登出面(nil=回退 h.cred 断言;见 controlplane.go)
+	svcList          ServiceListFunc         // 服务注册表活表快照(nil=只有 DB 数据源;见 services_list.go)
+	storage          *StorageLimits          // 云盘额度口径(nil=不下发 storage;见 options.go)
+	refresh          TokenRefresher          // HTTP 续期面(nil=端点回 501;见 options.go)
+	admin            AdminStore              // 管理端数据面(nil=回退 h.users 类型断言)
+	acct             AccountAdmin            // 账号治理面(nil=回退 h.cred 类型断言)
+	ukicker          UserKicker              // 按用户踢线面(nil=不即时断连)
+	uekicker         UserExceptKicker        // 按用户踢线(保留指定设备)
 	// 临时服务转发（独立于 grants；见 temp_options.go）
 	tempShares    TempShareStore  // 持久面(nil=端点 503)
 	tempCloser    TempShareCloser // 活跃流关闭钩子(nil=只撤库)
@@ -113,8 +134,14 @@ func NewHandler(cred CredService, users Store, opts ...Option) *Handler {
 	if ea, ok := cred.(EmailAuthService); ok {
 		h.emailAuth = ea // 生产=*auth.Service;stub 未实现则邮箱验证码面不可用
 	}
+	if ect, ok := cred.(EmailCodeTrackedService); ok {
+		h.emailCodeTracked = ect
+	}
 	if a, ok := users.(AdminStore); ok {
 		h.admin = a // 生产=*store.DB
+	}
+	if ml, ok := users.(MailSendLogStore); ok {
+		h.mailLog = ml
 	}
 	for _, o := range opts {
 		o(h)

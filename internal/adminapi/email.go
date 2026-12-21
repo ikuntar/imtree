@@ -23,6 +23,7 @@ import (
 	"imtree/internal/auth"
 	"imtree/internal/mail"
 	"imtree/internal/ratelimit"
+	"imtree/internal/store"
 )
 
 const (
@@ -52,32 +53,211 @@ func (h *Handler) allowEmailCode(r *http.Request, targetEmail string) (bool, int
 	return h.limiter.Allow(ratelimit.KindEmailCode, "ec:"+targetEmail)
 }
 
-// sendEmailCodeSync 同步发信(注册/自助发码失败必须回 503)。
-func (h *Handler) sendEmailCodeSync(ctx context.Context, to, purpose, code string, ttl time.Duration) *APIError {
-	sendCtx, cancel := context.WithTimeout(ctx, emailCodeSendTimeout)
-	defer cancel()
-	if err := h.mailer.Send(sendCtx, mail.BuildCodeMessage(to, purpose, code, ttl)); err != nil {
-		log.Printf("adminapi: 发送邮箱验证码失败(purpose=%s): %v", purpose, err)
-		return newErr(ErrMailUnavailable, "邮件服务暂不可用,请稍后重试或联系管理员")
+// activeMailer 返回当前生效的发信通道与 provider:优先动态邮件管理器
+// (热切换),否则回落静态 WithMailer 注入(向后兼容旧装配与测试)。
+func (h *Handler) activeMailer() (mail.Sender, string) {
+	if h.mailMgr != nil {
+		return h.mailMgr.CurrentSender()
+	}
+	if h.mailer != nil {
+		return h.mailer, ""
+	}
+	return nil, ""
+}
+
+// mailEnabled 当前是否有可用发信通道。
+func (h *Handler) mailEnabled() bool {
+	s, _ := h.activeMailer()
+	return s != nil
+}
+
+// emailLoginEnabled 是否允许邮箱验证码登录(动态配置可单独关闭登录通道)。
+func (h *Handler) emailLoginEnabled() bool {
+	if h.mailMgr != nil {
+		return h.mailMgr.LoginCodeEnabled()
+	}
+	return h.mailer != nil
+}
+
+// mailDayUTC 当前时钟对应的 UTC 日键(与 mail_send_log.day_utc 对齐)。
+func (h *Handler) mailDayUTC() string {
+	return h.now().UTC().Format("2006-01-02")
+}
+
+// recordSendOK/recordSendFail/recordQuotaBlocked 管理邮件指标(nil 安全)。
+func (h *Handler) recordSendOK() {
+	if h.mailMgr != nil {
+		h.mailMgr.RecordSendOK()
+	}
+}
+
+func (h *Handler) recordSendFail() {
+	if h.mailMgr != nil {
+		h.mailMgr.RecordSendFail()
+	}
+}
+
+func (h *Handler) recordQuotaBlocked(reason string) {
+	if h.mailMgr != nil {
+		h.mailMgr.RecordQuotaBlocked(reason)
+	}
+}
+
+// createEmailCodeWithID 生成验证码并尽量拿到数据库行 id(发送失败可回滚);
+// 优先可追踪服务面,未装配时回落旧 EmailAuthService(返回空 id)。
+func (h *Handler) createEmailCodeWithID(ctx context.Context, email, userID, purpose string) (
+	id, code string, expiresAt int64, cooldownSecs int, err error) {
+	if h.emailCodeTracked != nil {
+		return h.emailCodeTracked.CreateEmailCodeTracked(ctx, email, userID, purpose)
+	}
+	if h.emailAuth == nil {
+		return "", "", 0, 0, newErr(ErrInternal, "邮箱验证码服务未装配")
+	}
+	code, expiresAt, cooldownSecs, err = h.emailAuth.CreateEmailCode(ctx, email, userID, purpose)
+	return "", code, expiresAt, cooldownSecs, err
+}
+
+// rollbackEmailCode 发送失败时删除验证码行(nil 安全;同时释放同邮箱同用途冷却)。
+func (h *Handler) rollbackEmailCode(ctx context.Context, codeID string) {
+	if codeID == "" || h.emailCodeTracked == nil {
+		return
+	}
+	if err := h.emailCodeTracked.DeleteEmailCode(ctx, codeID); err != nil {
+		log.Printf("adminapi: 回滚邮箱验证码失败(id=%s): %v", codeID, err)
+	}
+}
+
+// mailSendTimeout 返回当前生效的发信超时(动态配置 timeout_secs,否则默认 10s)。
+func (h *Handler) mailSendTimeout() time.Duration {
+	if h.mailMgr != nil {
+		if secs := h.mailMgr.View().TimeoutSecs; secs > 0 {
+			return time.Duration(secs) * time.Second
+		}
+	}
+	return emailCodeSendTimeout
+}
+
+// finishMailLog 落邮件发送最终状态 sent|failed(nil/空 id 安全)。
+func (h *Handler) finishMailLog(ctx context.Context, logID, status string) {
+	if logID == "" || h.mailLog == nil {
+		return
+	}
+	if err := h.mailLog.FinishMailSend(ctx, logID, status); err != nil {
+		log.Printf("adminapi: 完成邮件发送日志失败(id=%s,status=%s): %v", logID, status, err)
+	}
+}
+
+// cancelMailLog 删除尚未真正发信的 pending 预占行(避免冷却拦截污染 failed_today)。
+func (h *Handler) cancelMailLog(ctx context.Context, logID string) {
+	if logID == "" || h.mailLog == nil {
+		return
+	}
+	if err := h.mailLog.CancelMailSend(ctx, logID); err != nil {
+		log.Printf("adminapi: 取消邮件发送预占失败(id=%s): %v", logID, err)
+	}
+}
+
+// reserveMailQuota 预占一次发信配额(未装配管理器/日志面时直通,不做配额控制)。
+// 非空 reason 表示被配额拦截(已记指标);apiErr 非空表示内部错误。
+func (h *Handler) reserveMailQuota(ctx context.Context, email, purpose, inviteHash string, bypass bool) (logID, reason string, apiErr *APIError) {
+	if h.mailMgr == nil || h.mailLog == nil {
+		return "", "", nil
+	}
+	logID, err := newID()
+	if err != nil {
+		return "", "", newErr(ErrInternal, "生成邮件日志 id: %v", err)
+	}
+	pol := h.mailMgr.QuotaPolicy()
+	reason, err = h.mailLog.ReserveMailSend(ctx, store.ReserveMailReq{
+		ID:                 logID,
+		DayUTC:             h.mailDayUTC(),
+		Email:              email,
+		Purpose:            purpose,
+		InviteHash:         inviteHash,
+		Now:                h.now().Unix(),
+		DailyLimit:         pol.DailyLimit,
+		DailySoftRatioPct:  pol.DailySoftRatioPct,
+		PerEmailDailyLimit: pol.PerEmailDailyLimit,
+		PerInviteSendLimit: pol.PerInviteSendLimit,
+		BypassQuotas:       bypass,
+	})
+	if err != nil {
+		return "", "", newErr(ErrInternal, "预留邮件发送配额: %v", err)
+	}
+	if reason != store.QuotaOK {
+		h.recordQuotaBlocked(reason)
+		return "", reason, nil
+	}
+	return logID, "", nil
+}
+
+// checkRecipientMX 收件域名 MX 预检(仅动态管理器装配时启用;域名无效回 400)。
+func (h *Handler) checkRecipientMX(ctx context.Context, email string) *APIError {
+	if h.mailMgr == nil {
+		return nil
+	}
+	if _, err := h.mailMgr.CheckRecipientDomain(ctx, email); errors.Is(err, mail.ErrDomainInvalid) {
+		return newErr(CodeBadRequest, "收件邮箱域名无效或未配置邮件服务器")
 	}
 	return nil
 }
 
-// sendEmailCodeAsync 登录发码异步投递(独立 10s 超时 + recover;mailWG 供优雅退出等待)。
-func (h *Handler) sendEmailCodeAsync(to, purpose, code string, ttl time.Duration) {
+// sendEmailCodeSync 同步发信(注册/自助发码失败必须回 503)。sender 由调用方在
+// 发送前从 activeMailer 取快照,避免热切换瞬间取到 nil。
+func (h *Handler) sendEmailCodeSync(ctx context.Context, sender mail.Sender, to, purpose, code string, ttl time.Duration) *APIError {
+	if sender == nil {
+		return newErr(ErrMailUnavailable, "邮件服务未配置或不可用")
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, h.mailSendTimeout())
+	defer cancel()
+	if err := sender.Send(sendCtx, mail.BuildCodeMessage(to, purpose, code, ttl)); err != nil {
+		h.recordSendFail()
+		log.Printf("adminapi: 发送邮箱验证码失败(purpose=%s): %v", purpose, err)
+		return newErr(ErrMailUnavailable, "邮件服务暂不可用,请稍后重试或联系管理员")
+	}
+	h.recordSendOK()
+	return nil
+}
+
+// sendEmailCodeAsync 登录发码异步投递(独立 timeout_secs 超时 + recover;mailWG 供优雅退出等待)。
+// sender 为调用方投递前取的快照;失败或 panic 时回滚验证码行并释放日志预占,供后续重试。
+func (h *Handler) sendEmailCodeAsync(sender mail.Sender, to, purpose, code string, ttl time.Duration, codeID, logID string) {
+	timeout := h.mailSendTimeout()
 	h.mailWG.Add(1)
 	go func() {
 		defer h.mailWG.Done()
+		done := false
 		defer func() {
 			if rec := recover(); rec != nil {
+				if !done {
+					h.finishMailLog(context.Background(), logID, "failed")
+					h.rollbackEmailCode(context.Background(), codeID)
+					h.recordSendFail()
+				}
 				log.Printf("adminapi: 异步发信 panic: %v", rec)
 			}
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), emailCodeSendTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		if err := h.mailer.Send(ctx, mail.BuildCodeMessage(to, purpose, code, ttl)); err != nil {
-			log.Printf("adminapi: 异步发送邮箱验证码失败(purpose=%s): %v", purpose, err)
+		if sender == nil {
+			h.finishMailLog(context.Background(), logID, "failed")
+			h.rollbackEmailCode(context.Background(), codeID)
+			h.recordSendFail()
+			done = true
+			log.Printf("adminapi: 异步发送邮箱验证码失败(purpose=%s): 发信通道不可用", purpose)
+			return
 		}
+		if err := sender.Send(ctx, mail.BuildCodeMessage(to, purpose, code, ttl)); err != nil {
+			h.finishMailLog(context.Background(), logID, "failed")
+			h.rollbackEmailCode(context.Background(), codeID)
+			h.recordSendFail()
+			done = true
+			log.Printf("adminapi: 异步发送邮箱验证码失败(purpose=%s): %v", purpose, err)
+			return
+		}
+		h.finishMailLog(context.Background(), logID, "sent")
+		h.recordSendOK()
+		done = true
 	}()
 }
 
@@ -114,7 +294,10 @@ func (h *Handler) authCapabilities(w http.ResponseWriter, r *http.Request) {
 	if !checkGET(w, r) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"email_code_enabled": h.mailer != nil})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"email_code_enabled":  h.mailEnabled(),
+		"email_login_enabled": h.emailLoginEnabled(),
+	})
 }
 
 // authEmailCode POST /v1/auth/email-code(无需登录):登录/注册邮箱验证码发码。
@@ -124,11 +307,12 @@ func (h *Handler) authEmailCode(w http.ResponseWriter, r *http.Request) {
 	if !checkPOST(w, r) {
 		return
 	}
-	if h.mailer == nil {
+	sender, _ := h.activeMailer()
+	if sender == nil {
 		writeErr(w, newErr(ErrMailUnavailable, "邮件服务未配置或不可用"))
 		return
 	}
-	if h.emailAuth == nil {
+	if h.emailAuth == nil && h.emailCodeTracked == nil {
 		writeErr(w, newErr(ErrInternal, "邮箱验证码服务未装配"))
 		return
 	}
@@ -146,6 +330,10 @@ func (h *Handler) authEmailCode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, mapAuthErr(err))
 		return
 	}
+	if req.Purpose == auth.EmailPurposeLogin && !h.emailLoginEnabled() {
+		writeErr(w, newErr(ErrMailUnavailable, "邮箱验证码登录已关闭，请使用密码登录"))
+		return
+	}
 	if ok, afterMs := h.allowEmailCode(r, normEmail); !ok {
 		writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
 		return
@@ -154,6 +342,27 @@ func (h *Handler) authEmailCode(w http.ResponseWriter, r *http.Request) {
 	switch req.Purpose {
 	case auth.EmailPurposeLogin:
 		cooldownSecs := emailCodeDefaultCooldown
+		// 全局日用量检查必须在查 users 之前:无论账号是否存在统一按配额拒绝,
+		// 避免通过配额状态差异枚举账号存在性。
+		if h.mailMgr != nil && h.mailLog != nil {
+			pol := h.mailMgr.QuotaPolicy()
+			sentToday, _, qerr := h.mailLog.MailDailyCounts(r.Context(), h.mailDayUTC(), h.now().Unix())
+			if qerr != nil {
+				writeErr(w, newErr(ErrInternal, "查今日邮件用量: %v", qerr))
+				return
+			}
+			if pol.DailyLimit > 0 && sentToday >= int64(pol.DailyLimit) {
+				h.recordQuotaBlocked(store.QuotaDailyHard)
+				writeErr(w, newErr(ErrMailUnavailable, "今日邮件发送已达上限，请明日再试或使用密码登录"))
+				return
+			}
+			if pol.DailyLimit > 0 && pol.DailySoftRatioPct > 0 &&
+				sentToday >= int64((pol.DailyLimit*pol.DailySoftRatioPct)/100) {
+				h.recordQuotaBlocked(store.QuotaDailySoft)
+				writeErr(w, newErr(ErrMailUnavailable, "今日邮件额度紧张，已暂停验证码登录，请使用密码登录"))
+				return
+			}
+		}
 		var uid string
 		var disabled int
 		qerr := h.users.QueryRow(r.Context(),
@@ -163,22 +372,32 @@ func (h *Handler) authEmailCode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if qerr == nil && disabled == 0 {
-			code, expiresAt, cd, cerr := h.emailAuth.CreateEmailCode(
-				r.Context(), normEmail, uid, auth.EmailPurposeLogin)
-			if cerr != nil {
-				// 防枚举:同邮箱 DB 冷却期只影响真实活跃账号,若回 429 会泄露账号存在性;
-				// 外层 allowEmailCode 已按 IP/邮箱统一限速。冷却期内静默不重发,仍回 200。
-				if auth.CodeOf(cerr) != auth.ErrCodeRateLimited {
-					writeErr(w, mapAuthErr(cerr))
-					return
-				}
-			} else {
-				if cd > 0 {
-					cooldownSecs = cd
-				}
-				h.sendEmailCodeAsync(normEmail, auth.EmailPurposeLogin, code,
-					emailCodeTTL(expiresAt, h.now()))
+			logID, reason, rerr := h.reserveMailQuota(r.Context(), normEmail,
+				auth.EmailPurposeLogin, "", false)
+			if rerr != nil {
+				writeErr(w, rerr)
+				return
 			}
+			if reason == "" {
+				codeID, code, expiresAt, cd, cerr := h.createEmailCodeWithID(
+					r.Context(), normEmail, uid, auth.EmailPurposeLogin)
+				if cerr != nil {
+					h.cancelMailLog(r.Context(), logID)
+					// 防枚举:同邮箱 DB 冷却期只影响真实活跃账号,若回 429 会泄露账号存在性;
+					// 外层 allowEmailCode 已按 IP/邮箱统一限速。冷却期内静默不重发,仍回 200。
+					if auth.CodeOf(cerr) != auth.ErrCodeRateLimited {
+						writeErr(w, mapAuthErr(cerr))
+						return
+					}
+				} else {
+					if cd > 0 {
+						cooldownSecs = cd
+					}
+					h.sendEmailCodeAsync(sender, normEmail, auth.EmailPurposeLogin, code,
+						emailCodeTTL(expiresAt, h.now()), codeID, logID)
+				}
+			}
+			// reason != "" 时静默不发信(配额拦截),仍走下方统一 200 防枚举响应。
 		}
 		// 防枚举:无论邮箱是否存在/停用/真实投递,统一 200 同形态。
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -218,17 +437,44 @@ func (h *Handler) authEmailCode(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, newErr(ErrConflict, "邮箱已被占用"))
 			return
 		}
-		code, expiresAt, cooldownSecs, cerr := h.emailAuth.CreateEmailCode(
+		if me := h.checkRecipientMX(r.Context(), normEmail); me != nil {
+			writeErr(w, me)
+			return
+		}
+		logID, reason, rerr := h.reserveMailQuota(r.Context(), normEmail,
+			auth.EmailPurposeRegister, auth.HashCode(invCode), false)
+		if rerr != nil {
+			writeErr(w, rerr)
+			return
+		}
+		if reason != "" {
+			switch reason {
+			case store.QuotaDailyHard:
+				writeErr(w, newErr(ErrMailUnavailable, "今日邮件发送已达上限，请明日再试"))
+			case store.QuotaPerEmail:
+				writeErr(w, newErr(ErrRateLimited, "该邮箱今日验证码发送已达上限，请明日再试"))
+			case store.QuotaPerInvite:
+				writeErr(w, newErr(ErrRateLimited, "该邀请码验证码发送已达上限"))
+			default:
+				writeErr(w, newErr(ErrRateLimited, "验证码发送过于频繁，请稍后重试"))
+			}
+			return
+		}
+		codeID, code, expiresAt, cooldownSecs, cerr := h.createEmailCodeWithID(
 			r.Context(), normEmail, "", auth.EmailPurposeRegister)
 		if cerr != nil {
+			h.cancelMailLog(r.Context(), logID)
 			writeErr(w, mapAuthErr(cerr))
 			return
 		}
-		if e := h.sendEmailCodeSync(r.Context(), normEmail, auth.EmailPurposeRegister,
+		if e := h.sendEmailCodeSync(r.Context(), sender, normEmail, auth.EmailPurposeRegister,
 			code, emailCodeTTL(expiresAt, h.now())); e != nil {
+			h.finishMailLog(r.Context(), logID, "failed")
+			h.rollbackEmailCode(r.Context(), codeID)
 			writeErr(w, e)
 			return
 		}
+		h.finishMailLog(r.Context(), logID, "sent")
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":        "sent",
 			"cooldown_secs": cooldownSecs,
@@ -246,11 +492,12 @@ func (h *Handler) accountEmailCode(w http.ResponseWriter, r *http.Request, uid s
 	if !checkPOST(w, r) {
 		return
 	}
-	if h.mailer == nil {
+	sender, _ := h.activeMailer()
+	if sender == nil {
 		writeErr(w, newErr(ErrMailUnavailable, "邮件服务未配置或不可用"))
 		return
 	}
-	if h.emailAuth == nil {
+	if h.emailAuth == nil && h.emailCodeTracked == nil {
 		writeErr(w, newErr(ErrInternal, "邮箱验证码服务未装配"))
 		return
 	}
@@ -336,17 +583,44 @@ func (h *Handler) accountEmailCode(w http.ResponseWriter, r *http.Request, uid s
 		writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
 		return
 	}
-	code, expiresAt, cooldownSecs, cerr := h.emailAuth.CreateEmailCode(
+	// 目标为新邮箱的用途在发码前做 MX 预检(旧邮箱目标已知可用,不重复预检)。
+	if req.Purpose == auth.EmailPurposeBindEmail || req.Purpose == auth.EmailPurposeChangeEmailNew {
+		if me := h.checkRecipientMX(r.Context(), target); me != nil {
+			writeErr(w, me)
+			return
+		}
+	}
+	logID, reason, rerr := h.reserveMailQuota(r.Context(), target, req.Purpose, "", false)
+	if rerr != nil {
+		writeErr(w, rerr)
+		return
+	}
+	if reason != "" {
+		switch reason {
+		case store.QuotaDailyHard:
+			writeErr(w, newErr(ErrMailUnavailable, "今日邮件发送已达上限，请明日再试"))
+		case store.QuotaPerEmail:
+			writeErr(w, newErr(ErrRateLimited, "该邮箱今日验证码发送已达上限，请明日再试"))
+		default:
+			writeErr(w, newErr(ErrRateLimited, "验证码发送过于频繁，请稍后重试"))
+		}
+		return
+	}
+	codeID, code, expiresAt, cooldownSecs, cerr := h.createEmailCodeWithID(
 		r.Context(), target, uid, req.Purpose)
 	if cerr != nil {
+		h.cancelMailLog(r.Context(), logID)
 		writeErr(w, mapAuthErr(cerr))
 		return
 	}
-	if e := h.sendEmailCodeSync(r.Context(), target, req.Purpose, code,
+	if e := h.sendEmailCodeSync(r.Context(), sender, target, req.Purpose, code,
 		emailCodeTTL(expiresAt, h.now())); e != nil {
+		h.finishMailLog(r.Context(), logID, "failed")
+		h.rollbackEmailCode(r.Context(), codeID)
 		writeErr(w, e)
 		return
 	}
+	h.finishMailLog(r.Context(), logID, "sent")
 	h.auditOpDetail(uid, audit.ActionEmailCodeSend, "user:"+uid,
 		map[string]any{"purpose": req.Purpose}, true)
 	writeJSON(w, http.StatusOK, map[string]any{

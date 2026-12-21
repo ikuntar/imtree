@@ -111,3 +111,7 @@
 - 时效与防爆破:`mail.timeout` 默认 `10s`;`mail.code_ttl` 默认 `10m`;`mail.code_cooldown` 默认 `60s`;`mail.max_attempts` 默认 `5`。验证码 6 位数字,库中存 `code_hash` + 独立 `salt`。
 - 环境变量:`IMTREE_MAIL_PROVIDER`;SMTP 各项由 `IMTREE_SMTP_*` 覆盖(`IMTREE_SMTP_HOST`、`IMTREE_SMTP_PORT`、`IMTREE_SMTP_TLS_MODE`、`IMTREE_SMTP_USERNAME`、`IMTREE_SMTP_PASSWORD`、`IMTREE_SMTP_FROM`、`IMTREE_SMTP_FROM_NAME` 等)。取值优先级:环境变量 > 配置文件 > 默认。
 - 限速档:`KindEmailCode` = **5/小时/邮箱 + 60s 冷却**(超冷却或超小时配额均 429 `ERR_RATE_LIMITED`);`KindEmailCodeIP` = **15/小时/IP**;`POST /v1/email` 绑定/换绑提交复用 `KindLogin` 双键限速(账号 + IP)。
+- 配额与开关(2026-12-21 新增):`mail.daily_limit`(默认 `200`,`0`=不限)、`mail.daily_soft_ratio_pct`(默认 `80`,`0`=不软降级,取值 `0..100`)、`mail.per_email_daily_limit`(默认 `10`,`0`=不限)、`mail.per_invite_send_limit`(默认 `5`,`0`=不限;按未核销邀请码跨天累计)、`mail.mx_check`(默认 `true`;仅 `provider="smtp"` 生效,`log` 自动跳过)、`mail.login_code_enabled`(默认 `true`;false 时同时拒 HTTP `login` 发码与帧面 `AUTH(method="email_code")`)。
+- 环境变量(2026-12-21 新增):`IMTREE_MAIL_DAILY_LIMIT`、`IMTREE_MAIL_DAILY_SOFT_RATIO_PCT`、`IMTREE_MAIL_PER_EMAIL_DAILY_LIMIT`、`IMTREE_MAIL_PER_INVITE_SEND_LIMIT`、`IMTREE_MAIL_MX_CHECK`、`IMTREE_MAIL_LOGIN_CODE_ENABLED`。
+- 配置优先级(2026-12-21):DB 动态配置(`system_settings` 表 `key='mail'`,经 `<DataDir>/pki/settings.key` AES-256-GCM 加密 SMTP 密码)> 环境变量 > `config.json` > 默认值。
+- 保留与 GC:`mail_send_log` 由 `PruneExpired` 保留 **30 天**后物理清理。

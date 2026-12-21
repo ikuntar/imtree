@@ -79,6 +79,17 @@ var codeTemplates = map[string]codeTemplate{
 	"bind_email":       {"【imtree】绑定邮箱验证码", "您正在绑定 imtree 账号邮箱"},
 }
 
+// BuildTestMessage 生成管理员发起的邮件服务连通性测试邮件。
+func BuildTestMessage(to string, now time.Time) Message {
+	text := fmt.Sprintf("您好：\n\n这是管理员发起的邮件服务连通性测试邮件，收到即表明 SMTP 配置正常。\n\n发送时间（UTC）：%s\n",
+		now.UTC().Format(time.RFC3339))
+	return Message{
+		To:      to,
+		Subject: "【imtree】邮件服务测试邮件",
+		Text:    text,
+	}
+}
+
 // BuildCodeMessage 按用途生成验证码邮件;有效期分钟数至少显示 1 分钟。
 func BuildCodeMessage(to, purpose, code string, ttl time.Duration) Message {
 	tpl, ok := codeTemplates[purpose]

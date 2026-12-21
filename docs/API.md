@@ -80,6 +80,10 @@
 | POST | `/v1/admin/invites` | Admin | [EXT] |
 | DELETE | `/v1/admin/invites/{id}` | Admin | [EXT] |
 | GET | `/v1/admin/audit` | Admin | [EXT] |
+| GET | `/v1/admin/mail` | Admin | [EXT] |
+| PUT | `/v1/admin/mail` | Admin | [EXT] |
+| DELETE | `/v1/admin/mail` | Admin | [EXT] |
+| POST | `/v1/admin/mail/test` | Admin | [EXT] |
 | GET | `/v1/shares` | L2 | [EXT] |
 | POST | `/v1/grants` | L2(须资源属主) | [P§3.5] |
 | GET | `/v1/grants` | L2 | [P§3.5] |
@@ -1117,10 +1121,11 @@ Query 参数:
 响应 `200`:
 
 ```json
-{ "email_code_enabled": true }
+{ "email_code_enabled": true, "email_login_enabled": true }
 ```
 
 - `email_code_enabled` 为 bool,表示服务端已配置可用邮件通道(`mail.provider` 非空)。
+- `email_login_enabled` 为 bool(新增只增字段),等于 `email_code_enabled && login_code_enabled`;当其为 `false` 时客户端隐藏/置灰邮箱验证码登录入口,改用密码登录(但注册/改密/绑定/换绑仍可在 `email_code_enabled=true` 时使用)。
 - `email_code_enabled=false` 时客户端隐藏/置灰邮箱验证码入口,不发起验证码请求(否则回 503 `ERR_MAIL_UNAVAILABLE`)。
 
 错误:405(非 GET);500。
@@ -1144,6 +1149,10 @@ Query 参数:
 - `email` 必填,去首尾空白并转小写;`purpose` 必填,取值 `login` | `register`。
 - `purpose=register` **必带 `invite_code`**(缺失/空 → 400 `ERR_BAD_REQUEST`),先只读校验邀请码有效(无效 → 400)并检查邮箱未被占用(已占用 → **409 `ERR_CONFLICT`**),随后同步发信。
 - `purpose=login` **防枚举**:无论邮箱是否已绑定、账号是否存在、已停用或处于同邮箱 DB 冷却期,统一返回 `200 { "status": "sent", "cooldown_secs": 60 }`;仅对真实绑定的活跃账号异步投递验证码。
+  - 入口在查 `users` 之前先检查 `login_code_enabled` 与全局日用量:已关闭、达全局日硬顶(`daily_limit`)、或达软阈值(`daily_limit * daily_soft_ratio_pct / 100`)均统一返回 `503 ERR_MAIL_UNAVAILABLE`(保持防枚举)。
+  - 命中单邮箱日限时仅对真实活跃账号静默跳过不发信、仍返回 `200` 防枚举。
+- `purpose=register` 校验邀请码与邮箱占用后,在 `provider="smtp"` 且 `mx_check=true` 时执行 DNS MX 预检(无 MX/A 记录或 RFC 7505 Null MX → `400 ERR_BAD_REQUEST`,瞬时 DNS 错误 fail-open,`log` 模式跳过);随后原子预留配额:达全局日硬顶 → `503 ERR_MAIL_UNAVAILABLE`,达单邮箱日限或单邀请码累计上限(`per_invite_send_limit`,跨天累计)→ `429 ERR_RATE_LIMITED`。
+- 发信失败时自动释放日配额预留并回滚本次 `email_codes` 记录,**不占用 60s 冷却**。
 - 验证码 6 位数字,TTL 10 分钟、同邮箱冷却 60s、最多尝试 5 次。
 - 限速:`KindEmailCode` 5/小时/邮箱 + `KindEmailCodeIP` 15/小时/IP(对存在与不存在邮箱一视同仁),超限 429 `ERR_RATE_LIMITED`。
 - 邮件通道未配置(SMTP/log)或发信失败 → 503 `ERR_MAIL_UNAVAILABLE`(提示管理员配置邮件服务,不自动重试)。
@@ -1154,7 +1163,7 @@ Query 参数:
 { "status": "sent", "cooldown_secs": 60 }
 ```
 
-错误:400(字段非法/`register` 缺 `invite_code` 或邀请码无效);409(`register` 邮箱已被占用);429;503 `ERR_MAIL_UNAVAILABLE`;500。
+错误:400(字段非法/`register` 缺 `invite_code` 或邀请码无效/域名无效);409(`register` 邮箱已被占用);429(单邮箱日限/单邀请码上限);503 `ERR_MAIL_UNAVAILABLE`(全局日上限/软降级/验证码登录已关闭);500。
 
 ### 1.39 POST `/v1/account/email-code` — 账号自助验证码 [P§3.5]
 
@@ -1173,6 +1182,7 @@ Query 参数:
   - `change_email_new`:给 `new_email` 发换绑新邮箱验证码。
 - `change_password` / `change_email_old` **不接受客户端传邮箱**(不得传 `new_email`/`email`,传了 → 400 `ERR_BAD_REQUEST`;服务端取当前账号绑定邮箱,未绑定 → 400 `ERR_BAD_REQUEST`)。
 - `bind_email` / `change_email_new` **必传 `new_email`**(去首尾空白并转小写);缺失/格式非法 → 400;已被其他用户占用 → 409 `ERR_CONFLICT`。`bind_email` 仅适用于当前未绑定邮箱;`change_email_new` 仅适用于当前已绑定邮箱。
+- 对新目标邮箱(`bind_email` / `change_email_new`),在 `provider="smtp"` 且 `mx_check=true` 时执行 DNS MX 预检(无效 → `400 ERR_BAD_REQUEST`);全局日硬顶 → `503 ERR_MAIL_UNAVAILABLE`,单邮箱日限 → `429 ERR_RATE_LIMITED`;发信失败自动释放配额并回滚本次 60s 冷却。
 - 响应 `200`:`{ "status": "sent", "cooldown_secs": 60 }`;验证码 6 位数字、TTL 10 分钟、冷却 60s、最多尝试 5 次;限速同 `KindEmailCode` + `KindEmailCodeIP`;邮件通道不可用/发信失败 → 503 `ERR_MAIL_UNAVAILABLE`。
 
 错误:400;401;409;429;503 `ERR_MAIL_UNAVAILABLE`;500。
@@ -1210,3 +1220,87 @@ Query 参数:
 - `revoked_others`:bool(换绑为 `true`,首次绑定为 `false`)。
 
 错误:400(字段/组合非法/未绑定时传 `old_email_code`/新邮箱与当前相同);401(未认证/当前口令错误/验证码无效);409(邮箱已占用);429;500。
+
+### 1.41 GET / PUT / DELETE `/v1/admin/mail` — 邮件服务配置与配额管理 [EXT]
+
+鉴权:Admin(未登录 401,非 admin 403 `ERR_SCOPE_DENIED`)。
+
+优先级:DB 动态配置 > 环境变量 > `config.json` > 默认值。
+
+`GET /v1/admin/mail` 返回 `200` JSON:
+
+```json
+{
+  "source": "db",
+  "enabled": true,
+  "provider": "smtp",
+  "host": "smtp.example.com",
+  "port": 465,
+  "tls_mode": "implicit",
+  "username": "noreply@example.com",
+  "password_set": true,
+  "password_decrypt_error": false,
+  "from": "noreply@example.com",
+  "from_name": "imtree",
+  "timeout_secs": 10,
+  "daily_limit": 200,
+  "daily_soft_ratio_pct": 80,
+  "per_email_daily_limit": 10,
+  "per_invite_send_limit": 5,
+  "mx_check": true,
+  "login_code_enabled": true,
+  "updated_by": "u-admin",
+  "updated_at": 1760000000,
+  "usage": {
+    "day_utc": "2026-12-21",
+    "sent_today": 12,
+    "failed_today": 1,
+    "daily_limit": 200,
+    "remaining_today": 188,
+    "soft_degraded": false
+  }
+}
+```
+
+- 永不回传明文密码;`password_decrypt_error=true` 表示 `settings.key` 丢失或损坏导致无法解密旧密文,需重新保存密码;`usage.remaining_today` 在 `daily_limit=0`(不限)时为 `-1`。
+
+`PUT /v1/admin/mail` 请求体字段:
+
+- `provider`:`"" | "smtp" | "log"`;
+- `host`、`port`(1..65535)、`tls_mode`(`"" | "implicit" | "starttls" | "none"`,`none` 仅允许回环);
+- `username`、`password`(留空则保留当前生效密码)、`clear_password`(bool,与非空 `password` 互斥)、`from`、`from_name`;
+- `timeout_secs`(0=10s,1..60);
+- `daily_limit`(≥0,0=不限)、`daily_soft_ratio_pct`(0..100,0=不软降级)、`per_email_daily_limit`(≥0,0=不限)、`per_invite_send_limit`(≥0,0=不限);
+- `mx_check`(可选 bool,省略沿用当前值)、`login_code_enabled`(可选 bool,省略沿用当前值)。
+
+校验并预构造发送器通过后,SMTP 密码经 `<DataDir>/pki/settings.key` AES-256-GCM 加密写入 `system_settings` 表,**热切换生效无需重启**;落安全审计 `mail_config_update`(detail 严禁含密码);返回同 `GET` 的 `200` JSON。
+
+`DELETE /v1/admin/mail` 删除 DB 动态配置并热切回启动配置(环境变量 > `config.json` > 默认值);落安全审计 `mail_config_update`(`action="reset"`);返回同 `GET` 的 `200` JSON。
+
+错误:400(参数非法/密码与 `clear_password` 冲突);401;403;405;500。
+
+### 1.42 POST `/v1/admin/mail/test` — 发送测试邮件诊断 [EXT]
+
+鉴权:Admin;限速复用 `KindLogin`(10/小时/管理员)。
+
+请求:
+
+```json
+{ "to": "admin@example.com" }
+```
+
+- `to` 可选,缺省取当前管理员绑定邮箱;无可用邮箱 → 400 `ERR_BAD_REQUEST`。
+- 邮件通道未启用 → `503 ERR_MAIL_UNAVAILABLE`。
+- 绕过日配额/冷却(`purpose="admin_test"` 记录 `mail_send_log`),同步发信并落安全审计 `mail_test`。
+
+响应 `200`:
+
+`{ "ok": true, "to": "admin@example.com", "provider": "smtp", "elapsed_ms": 128 }`
+
+或失败诊断:
+
+`{ "ok": false, "to": "admin@example.com", "provider": "smtp", "elapsed_ms": 305, "stage": "auth", "error": "…" }`
+
+- `stage` 取值 `connect|tls|auth|mail_from|rcpt_to|data|quit|config|unknown`;`error` 脱敏不含密码。
+
+错误:400;401;403;405;429;503 `ERR_MAIL_UNAVAILABLE`;500。

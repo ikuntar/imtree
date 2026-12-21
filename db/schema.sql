@@ -633,6 +633,31 @@ CREATE INDEX IF NOT EXISTS ix_email_codes_lookup ON email_codes(email, purpose, 
 CREATE INDEX IF NOT EXISTS ix_email_codes_user ON email_codes(user_id, consumed_at) WHERE user_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_email_codes_expires ON email_codes(expires_at);
 
+-- ------------------------------------------------------------------ 系统设置与邮件发送
+-- 系统设置键值表与邮件发送审计/配额簿记;存量库由 store.migrateMailAdminAndQuotas 幂等补建。
+CREATE TABLE IF NOT EXISTS system_settings (
+  key        TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_by TEXT,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mail_send_log (
+  id          TEXT PRIMARY KEY,
+  day_utc     TEXT NOT NULL,
+  email       TEXT NOT NULL,
+  purpose     TEXT NOT NULL
+              CHECK (purpose IN ('login','register','change_password','change_email_old','change_email_new','bind_email','admin_test')),
+  invite_hash TEXT,
+  status      TEXT NOT NULL DEFAULT 'pending'
+              CHECK (status IN ('pending','sent','failed')),
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_mail_send_day_status ON mail_send_log(day_utc, status);
+CREATE INDEX IF NOT EXISTS ix_mail_send_day_email  ON mail_send_log(day_utc, email, status);
+CREATE INDEX IF NOT EXISTS ix_mail_send_invite     ON mail_send_log(invite_hash, status) WHERE invite_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_mail_send_created    ON mail_send_log(created_at);
+
 -- ------------------------------------------------------------------ 迁移簿
 -- store.Open 的显式版本迁移表(internal/store/migrations.go):每应用一条迁移记录
 -- 一行,version 从 1 连续;未记录版本按序执行 Up,已记录跳过。新建库由本段直接

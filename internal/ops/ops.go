@@ -22,6 +22,19 @@ import (
 	"imtree/internal/backup"
 )
 
+// MailStats 邮件发送与配额指标快照。
+type MailStats struct {
+	Enabled          bool
+	LoginCodeEnabled bool
+	DailyLimit       int64
+	DailySent        int64
+	DailyFailed      int64
+	SendOK           int64
+	SendFail         int64
+	QuotaBlocked     map[string]int64
+	MXChecks         map[string]int64
+}
+
 // Deps 运维面依赖(全部只读;nil 回调在测试/最小装配下可用)。
 type Deps struct {
 	DataDir   string
@@ -31,6 +44,7 @@ type Deps struct {
 	Now       func() time.Time
 	StartedAt time.Time
 	Pprof     bool
+	MailStats func(context.Context) *MailStats
 }
 
 // Server 已启动的运维面监听。
@@ -223,6 +237,40 @@ func RenderMetrics(d Deps) string {
 		ready = 1
 	}
 	b.WriteString(metricInt("imtree_ready", "只读 DB 探测是否就绪", int64(ready)))
+	if d.MailStats != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if ms := d.MailStats(ctx); ms != nil {
+			enabled, loginEnabled := 0, 0
+			if ms.Enabled {
+				enabled = 1
+			}
+			if ms.LoginCodeEnabled {
+				loginEnabled = 1
+			}
+			ratio := 0.0
+			if ms.DailyLimit > 0 {
+				ratio = float64(ms.DailySent) / float64(ms.DailyLimit)
+			}
+			b.WriteString(metricInt("imtree_mail_enabled", "是否启用邮件发送", int64(enabled)))
+			b.WriteString(metricInt("imtree_mail_login_code_enabled", "是否启用邮箱验证码登录", int64(loginEnabled)))
+			b.WriteString(metricInt("imtree_mail_daily_limit", "全局每日邮件发送上限(0=不限)", ms.DailyLimit))
+			b.WriteString(metricInt("imtree_mail_daily_sent", "今日已成功发送邮件数", ms.DailySent))
+			b.WriteString(metricInt("imtree_mail_daily_failed", "今日发送失败邮件数", ms.DailyFailed))
+			b.WriteString(metricFloat("imtree_mail_daily_usage_ratio", "每日邮件额度使用率", ratio))
+			b.WriteString("# HELP imtree_mail_send_total 邮件发送次数\n# TYPE imtree_mail_send_total counter\n")
+			fmt.Fprintf(&b, "imtree_mail_send_total{result=\"ok\"} %d\n", ms.SendOK)
+			fmt.Fprintf(&b, "imtree_mail_send_total{result=\"fail\"} %d\n", ms.SendFail)
+			b.WriteString("# HELP imtree_mail_quota_blocked_total 因配额被拦截的邮件发送次数\n# TYPE imtree_mail_quota_blocked_total counter\n")
+			for _, reason := range []string{"daily_hard", "daily_soft", "per_email_daily", "per_invite"} {
+				fmt.Fprintf(&b, "imtree_mail_quota_blocked_total{reason=\"%s\"} %d\n", reason, ms.QuotaBlocked[reason])
+			}
+			b.WriteString("# HELP imtree_mail_mx_check_total 收件域 MX 校验次数\n# TYPE imtree_mail_mx_check_total counter\n")
+			for _, result := range []string{"ok", "rejected", "error", "skipped"} {
+				fmt.Fprintf(&b, "imtree_mail_mx_check_total{result=\"%s\"} %d\n", result, ms.MXChecks[result])
+			}
+		}
+	}
 	return b.String()
 }
 

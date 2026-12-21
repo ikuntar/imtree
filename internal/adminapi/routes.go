@@ -335,6 +335,31 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, errEnvelope{
 				Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})
 		}
+	case rest == "admin/mail":
+		switch r.Method {
+		case http.MethodGet:
+			h.getAdminMail(w, r)
+		case http.MethodPut:
+			h.putAdminMail(w, r, uid)
+		case http.MethodDelete:
+			h.deleteAdminMail(w, r, uid)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, errEnvelope{
+				Error: newErr(ErrMethodNotAllowed, "method must be GET|PUT|DELETE, got %s", r.Method)})
+		}
+	case rest == "admin/mail/test":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, errEnvelope{
+				Error: newErr(ErrMethodNotAllowed, "method must be POST, got %s", r.Method)})
+			return
+		}
+		if h.limiter != nil {
+			if ok, afterMs := h.limiter.Allow(ratelimit.KindLogin, "mtest:"+uid); !ok {
+				writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
+				return
+			}
+		}
+		h.testAdminMail(w, r, uid)
 	case rest == "admin/audit":
 		h.listAudit(w, r) // Q9 审计可查:审计行 + 链完整性(见 audit.go)
 	default:

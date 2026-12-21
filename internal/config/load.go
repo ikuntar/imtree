@@ -14,6 +14,9 @@ import (
 	"time"
 )
 
+// boolPtr 返回布尔值指针(用于 *bool 可选配置字段的默认值)。
+func boolPtr(v bool) *bool { return &v }
+
 // Default 返回与 PARAMS.md 逐条对齐的默认配置。
 // 每个非零魔数都注锚点;改值先改 PARAMS.md。
 func Default() *Config {
@@ -112,6 +115,13 @@ func Default() *Config {
 		CodeTTL:      Duration{10 * time.Minute}, // 验证码有效期 10m
 		CodeCooldown: Duration{60 * time.Second}, // 同邮箱同用途发码冷却 60s
 		MaxAttempts:  5,                          // 单码最大错误尝试次数 5
+
+		DailyLimit:         200,           // 全局每日发信上限(UTC)
+		DailySoftRatioPct:  80,            // 软阈值百分比
+		PerEmailDailyLimit: 10,            // 单邮箱每日发信上限
+		PerInviteSendLimit: 5,             // 单未核销邀请码累计发码上限
+		MXCheck:            boolPtr(true), // 发信前 DNS MX 预检(仅 smtp 生效)
+		LoginCodeEnabled:   boolPtr(true), // 是否允许邮箱验证码登录
 	}
 	return c
 }
@@ -215,6 +225,48 @@ func Load(path string) (*Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("IMTREE_SMTP_FROM_NAME")); v != "" {
 		cfg.Mail.FromName = v
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_MAIL_DAILY_LIMIT")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return nil, fmt.Errorf("解析 IMTREE_MAIL_DAILY_LIMIT %q 失败(须为整数): %w", v, err)
+		}
+		cfg.Mail.DailyLimit = n
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_MAIL_DAILY_SOFT_RATIO_PCT")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return nil, fmt.Errorf("解析 IMTREE_MAIL_DAILY_SOFT_RATIO_PCT %q 失败(须为整数): %w", v, err)
+		}
+		cfg.Mail.DailySoftRatioPct = n
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_MAIL_PER_EMAIL_DAILY_LIMIT")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return nil, fmt.Errorf("解析 IMTREE_MAIL_PER_EMAIL_DAILY_LIMIT %q 失败(须为整数): %w", v, err)
+		}
+		cfg.Mail.PerEmailDailyLimit = n
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_MAIL_PER_INVITE_SEND_LIMIT")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return nil, fmt.Errorf("解析 IMTREE_MAIL_PER_INVITE_SEND_LIMIT %q 失败(须为整数): %w", v, err)
+		}
+		cfg.Mail.PerInviteSendLimit = n
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_MAIL_MX_CHECK")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("解析 IMTREE_MAIL_MX_CHECK %q 失败(须为布尔值): %w", v, err)
+		}
+		cfg.Mail.MXCheck = boolPtr(b)
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_MAIL_LOGIN_CODE_ENABLED")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("解析 IMTREE_MAIL_LOGIN_CODE_ENABLED %q 失败(须为布尔值): %w", v, err)
+		}
+		cfg.Mail.LoginCodeEnabled = boolPtr(b)
 	}
 	// 只配了 host 没写 provider:按 SMTP 启用(与 internal/mail.NewFromConfig 一致)。
 	if strings.TrimSpace(cfg.Mail.Provider) == "" && strings.TrimSpace(cfg.Mail.Host) != "" {
@@ -323,6 +375,18 @@ func (c *Config) Validate() error {
 	}
 	if c.Mail.MaxAttempts < 0 {
 		return fmt.Errorf("config: mail.max_attempts=%d 非法(须 ≥0)", c.Mail.MaxAttempts)
+	}
+	if c.Mail.DailyLimit < 0 {
+		return fmt.Errorf("config: mail.daily_limit=%d 非法(须 ≥0,0=不限)", c.Mail.DailyLimit)
+	}
+	if c.Mail.DailySoftRatioPct < 0 || c.Mail.DailySoftRatioPct > 100 {
+		return fmt.Errorf("config: mail.daily_soft_ratio_pct=%d 非法(须 0..100)", c.Mail.DailySoftRatioPct)
+	}
+	if c.Mail.PerEmailDailyLimit < 0 {
+		return fmt.Errorf("config: mail.per_email_daily_limit=%d 非法(须 ≥0,0=不限)", c.Mail.PerEmailDailyLimit)
+	}
+	if c.Mail.PerInviteSendLimit < 0 {
+		return fmt.Errorf("config: mail.per_invite_send_limit=%d 非法(须 ≥0,0=不限)", c.Mail.PerInviteSendLimit)
 	}
 	if c.Mail.Provider == "smtp" {
 		if err := rejectHeaderControl("mail.host", c.Mail.Host); err != nil {

@@ -21,6 +21,12 @@ func clearMailEnv(t *testing.T) {
 		"IMTREE_SMTP_PASSWORD",
 		"IMTREE_SMTP_FROM",
 		"IMTREE_SMTP_FROM_NAME",
+		"IMTREE_MAIL_DAILY_LIMIT",
+		"IMTREE_MAIL_DAILY_SOFT_RATIO_PCT",
+		"IMTREE_MAIL_PER_EMAIL_DAILY_LIMIT",
+		"IMTREE_MAIL_PER_INVITE_SEND_LIMIT",
+		"IMTREE_MAIL_MX_CHECK",
+		"IMTREE_MAIL_LOGIN_CODE_ENABLED",
 	} {
 		t.Setenv(k, "")
 	}
@@ -541,6 +547,190 @@ func TestConfigValidateMail(t *testing.T) {
 			c.Mail.Provider, c.Mail.Host, c.Mail.Port, c.Mail.From =
 				"smtp", "smtp.example.com\r\nX: y", 587, "a@example.com"
 		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Default()
+			tc.mutate(c)
+			if err := c.Validate(); err == nil {
+				t.Fatalf("%s: 期望 Validate 拒绝,实际通过", tc.name)
+			}
+		})
+	}
+}
+
+// TestMailConfigLimitDefaults:Default() 的新增邮件配额/开关默认值。
+func TestMailConfigLimitDefaults(t *testing.T) {
+	c := Default()
+	if c.Mail.DailyLimit != 200 {
+		t.Errorf("mail.daily_limit = %d,期望 200", c.Mail.DailyLimit)
+	}
+	if c.Mail.DailySoftRatioPct != 80 {
+		t.Errorf("mail.daily_soft_ratio_pct = %d,期望 80", c.Mail.DailySoftRatioPct)
+	}
+	if c.Mail.PerEmailDailyLimit != 10 {
+		t.Errorf("mail.per_email_daily_limit = %d,期望 10", c.Mail.PerEmailDailyLimit)
+	}
+	if c.Mail.PerInviteSendLimit != 5 {
+		t.Errorf("mail.per_invite_send_limit = %d,期望 5", c.Mail.PerInviteSendLimit)
+	}
+	if !c.Mail.MXCheckEnabled() {
+		t.Error("mail.MXCheckEnabled() = false,期望 true")
+	}
+	if !c.Mail.AllowLoginCode() {
+		t.Error("mail.AllowLoginCode() = false,期望 true")
+	}
+	// 显式 nil 时方法须回落默认 true(与 JSON 未配置语义一致)。
+	empty := Mail{}
+	if !empty.MXCheckEnabled() || !empty.AllowLoginCode() {
+		t.Error("nil *bool 应默认 true")
+	}
+}
+
+// TestLoad_MailJSONExplicitZeroAndFalse:JSON 显式写 0/false 必须覆盖默认值
+// (不能被 omitempty 或默认填充吞掉)。
+func TestLoad_MailJSONExplicitZeroAndFalse(t *testing.T) {
+	clearMailEnv(t)
+	dir := t.TempDir()
+	t.Setenv("IMTREE_DATA_DIR", dir)
+	path := filepath.Join(dir, "config.json")
+	raw := `{"mail":{
+		"daily_limit":0,
+		"daily_soft_ratio_pct":0,
+		"per_email_daily_limit":0,
+		"per_invite_send_limit":0,
+		"mx_check":false,
+		"login_code_enabled":false
+	}}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.Mail.DailyLimit != 0 || c.Mail.DailySoftRatioPct != 0 ||
+		c.Mail.PerEmailDailyLimit != 0 || c.Mail.PerInviteSendLimit != 0 {
+		t.Errorf("JSON 显式 0 未生效: daily=%d soft=%d per_email=%d per_invite=%d",
+			c.Mail.DailyLimit, c.Mail.DailySoftRatioPct,
+			c.Mail.PerEmailDailyLimit, c.Mail.PerInviteSendLimit)
+	}
+	if c.Mail.MXCheckEnabled() {
+		t.Error("JSON mx_check=false 未生效")
+	}
+	if c.Mail.AllowLoginCode() {
+		t.Error("JSON login_code_enabled=false 未生效")
+	}
+}
+
+// TestLoad_MailLimitEnvOverrides:6 个 IMTREE_MAIL_* 环境变量覆盖默认值,
+// 且优先级高于 JSON 文件。
+func TestLoad_MailLimitEnvOverrides(t *testing.T) {
+	t.Run("env overrides defaults", func(t *testing.T) {
+		clearMailEnv(t)
+		t.Setenv("IMTREE_DATA_DIR", t.TempDir())
+		t.Setenv("IMTREE_MAIL_DAILY_LIMIT", "150")
+		t.Setenv("IMTREE_MAIL_DAILY_SOFT_RATIO_PCT", "55")
+		t.Setenv("IMTREE_MAIL_PER_EMAIL_DAILY_LIMIT", "20")
+		t.Setenv("IMTREE_MAIL_PER_INVITE_SEND_LIMIT", "8")
+		t.Setenv("IMTREE_MAIL_MX_CHECK", "false")
+		t.Setenv("IMTREE_MAIL_LOGIN_CODE_ENABLED", "false")
+		c, err := Load("")
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if c.Mail.DailyLimit != 150 || c.Mail.DailySoftRatioPct != 55 ||
+			c.Mail.PerEmailDailyLimit != 20 || c.Mail.PerInviteSendLimit != 8 {
+			t.Errorf("env 覆盖未生效: daily=%d soft=%d per_email=%d per_invite=%d",
+				c.Mail.DailyLimit, c.Mail.DailySoftRatioPct,
+				c.Mail.PerEmailDailyLimit, c.Mail.PerInviteSendLimit)
+		}
+		if c.Mail.MXCheckEnabled() {
+			t.Error("IMTREE_MAIL_MX_CHECK=false 未生效")
+		}
+		if c.Mail.AllowLoginCode() {
+			t.Error("IMTREE_MAIL_LOGIN_CODE_ENABLED=false 未生效")
+		}
+	})
+
+	t.Run("env overrides json", func(t *testing.T) {
+		clearMailEnv(t)
+		dir := t.TempDir()
+		t.Setenv("IMTREE_DATA_DIR", dir)
+		path := filepath.Join(dir, "config.json")
+		raw := `{"mail":{
+			"daily_limit":0,
+			"daily_soft_ratio_pct":0,
+			"per_email_daily_limit":0,
+			"per_invite_send_limit":0,
+			"mx_check":false,
+			"login_code_enabled":false
+		}}`
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("IMTREE_MAIL_DAILY_LIMIT", "321")
+		t.Setenv("IMTREE_MAIL_DAILY_SOFT_RATIO_PCT", "42")
+		t.Setenv("IMTREE_MAIL_PER_EMAIL_DAILY_LIMIT", "77")
+		t.Setenv("IMTREE_MAIL_PER_INVITE_SEND_LIMIT", "9")
+		t.Setenv("IMTREE_MAIL_MX_CHECK", "true")
+		t.Setenv("IMTREE_MAIL_LOGIN_CODE_ENABLED", "true")
+		c, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if c.Mail.DailyLimit != 321 || c.Mail.DailySoftRatioPct != 42 ||
+			c.Mail.PerEmailDailyLimit != 77 || c.Mail.PerInviteSendLimit != 9 {
+			t.Errorf("env 未覆盖 JSON: daily=%d soft=%d per_email=%d per_invite=%d",
+				c.Mail.DailyLimit, c.Mail.DailySoftRatioPct,
+				c.Mail.PerEmailDailyLimit, c.Mail.PerInviteSendLimit)
+		}
+		if !c.Mail.MXCheckEnabled() {
+			t.Error("IMTREE_MAIL_MX_CHECK=true 未覆盖 JSON false")
+		}
+		if !c.Mail.AllowLoginCode() {
+			t.Error("IMTREE_MAIL_LOGIN_CODE_ENABLED=true 未覆盖 JSON false")
+		}
+	})
+}
+
+// TestLoad_MailLimitEnvErrors:非法整数/布尔环境变量必须报错,不得静默忽略。
+func TestLoad_MailLimitEnvErrors(t *testing.T) {
+	cases := []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{"daily_limit 非数字", "IMTREE_MAIL_DAILY_LIMIT", "abc"},
+		{"daily_soft_ratio_pct 非数字", "IMTREE_MAIL_DAILY_SOFT_RATIO_PCT", "x"},
+		{"per_email_daily_limit 非数字", "IMTREE_MAIL_PER_EMAIL_DAILY_LIMIT", "1.5"},
+		{"per_invite_send_limit 非数字", "IMTREE_MAIL_PER_INVITE_SEND_LIMIT", "ten"},
+		{"mx_check 非布尔", "IMTREE_MAIL_MX_CHECK", "maybe"},
+		{"login_code_enabled 非布尔", "IMTREE_MAIL_LOGIN_CODE_ENABLED", "2"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearMailEnv(t)
+			t.Setenv("IMTREE_DATA_DIR", t.TempDir())
+			t.Setenv(tc.key, tc.value)
+			if _, err := Load(""); err == nil {
+				t.Fatalf("%s=%q 应报错", tc.key, tc.value)
+			}
+		})
+	}
+}
+
+// TestConfigValidateMailLimits:新增邮件配额字段负数与比例越界必须被 Validate 拒绝。
+func TestConfigValidateMailLimits(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"daily_limit 负", func(c *Config) { c.Mail.DailyLimit = -1 }},
+		{"daily_soft_ratio_pct 负", func(c *Config) { c.Mail.DailySoftRatioPct = -1 }},
+		{"daily_soft_ratio_pct 超 100", func(c *Config) { c.Mail.DailySoftRatioPct = 101 }},
+		{"per_email_daily_limit 负", func(c *Config) { c.Mail.PerEmailDailyLimit = -1 }},
+		{"per_invite_send_limit 负", func(c *Config) { c.Mail.PerInviteSendLimit = -1 }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

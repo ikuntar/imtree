@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"imtree/internal/config"
 )
@@ -220,6 +221,60 @@ func (s *SMTPSender) Send(ctx context.Context, msg Message) error {
 		return fmt.Errorf("mail: SMTP QUIT 失败: %w", err)
 	}
 	return nil
+}
+
+// maxClassifyErrorMsgBytes 是 ClassifyError 返回错误文本的最大字节数。
+const maxClassifyErrorMsgBytes = 300
+
+// ClassifyError 根据 SMTPSender.Send 返回的错误文本归类诊断阶段,并返回
+// 去掉首尾空白(最长 300 字节)的安全错误文本。nil 返回 ("","")。
+func ClassifyError(err error) (stage, msg string) {
+	if err == nil {
+		return "", ""
+	}
+	msg = strings.TrimSpace(err.Error())
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(msg, "配置") ||
+		strings.Contains(msg, "不能为空") ||
+		strings.Contains(msg, "非法") ||
+		strings.Contains(msg, "未知 provider") ||
+		strings.Contains(lower, "unknown provider"):
+		stage = "config"
+	case strings.Contains(msg, "连接 SMTP") ||
+		strings.Contains(lower, "连接 smtp") ||
+		strings.Contains(msg, "未建立连接") ||
+		strings.Contains(msg, "SMTP 握手失败") ||
+		strings.Contains(lower, "smtp 握手失败"):
+		stage = "connect"
+	case strings.Contains(lower, "starttls") ||
+		strings.Contains(lower, "tls") ||
+		strings.Contains(lower, "certificate") ||
+		strings.Contains(lower, "x509"):
+		stage = "tls"
+	case strings.Contains(lower, "smtp auth"):
+		stage = "auth"
+	case strings.Contains(lower, "mail from"):
+		stage = "mail_from"
+	case strings.Contains(lower, "rcpt to"):
+		stage = "rcpt_to"
+	case strings.Contains(msg, "DATA 被拒") ||
+		strings.Contains(msg, "写入邮件数据") ||
+		strings.Contains(msg, "提交邮件数据"):
+		stage = "data"
+	case strings.Contains(lower, "smtp quit"):
+		stage = "quit"
+	default:
+		stage = "unknown"
+	}
+	if len(msg) > maxClassifyErrorMsgBytes {
+		cut := maxClassifyErrorMsgBytes
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut]
+	}
+	return stage, msg
 }
 
 // buildMIMEMessage 生成规范纯文本 MIME 邮件(头字段 + 空行 + 正文)。

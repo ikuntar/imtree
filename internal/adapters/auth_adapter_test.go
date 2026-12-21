@@ -225,6 +225,41 @@ func TestAuthenticatePasswordUnknownEmailAndWrongPasswordSameError(t *testing.T)
 	}
 }
 
+// TestAuthEmailCodeDisabled 邮箱验证码登录关闭时回 ERR_MAIL_UNAVAILABLE,且
+// 不得消费验证码;重新开启后同一验证码仍可成功登录。
+func TestAuthEmailCodeDisabled(t *testing.T) {
+	a, db := newRealAuthAdapter(t)
+	seedAuthUser(t, db, "u-mail-off", "mailuser", "mail@example.com", "mail-secret", 0)
+	seedEmailCode(t, db, "ec-login-off", "u-mail-off", "mail@example.com", auth.EmailPurposeLogin,
+		"123456", time.Now().Add(10*time.Minute).Unix())
+	method := "email_code"
+
+	a.AllowEmailLogin = func() bool { return false }
+	dev1 := "dev-mail-off"
+	_, err := a.Authenticate("email_code", &frame.AuthPayload{
+		Method: &method, Email: "mail@example.com", Code: "123456", DeviceID: &dev1,
+	})
+	if err == nil {
+		t.Fatal("邮箱验证码登录关闭时应拒登")
+	}
+	if auth.CodeOf(err) != auth.ErrCodeMailUnavailable {
+		t.Fatalf("邮箱验证码登录关闭应回 ERR_MAIL_UNAVAILABLE,实际 %v", err)
+	}
+
+	// 关闭期间不得消费验证码:重新开启后同一验证码仍可登录。
+	a.AllowEmailLogin = func() bool { return true }
+	dev2 := "dev-mail-on"
+	res, err := a.Authenticate("email_code", &frame.AuthPayload{
+		Method: &method, Email: "mail@example.com", Code: "123456", DeviceID: &dev2,
+	})
+	if err != nil {
+		t.Fatalf("重新开启邮箱验证码登录后验证码应仍有效: %v", err)
+	}
+	if res.AuthResult.UserID != "user:u-mail-off" {
+		t.Fatalf("UserID 应为 user:u-mail-off,得到 %q", res.AuthResult.UserID)
+	}
+}
+
 // TestAuthenticateEmailCodeLogin 邮箱(含大写/首尾空格)+验证码登录成功,且验证码
 // 一次性不可复用。
 func TestAuthenticateEmailCodeLogin(t *testing.T) {

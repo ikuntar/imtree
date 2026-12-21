@@ -124,12 +124,18 @@ func (s *Service) emailCodeMaxAttempts() int {
 
 // CreateEmailCode 生成并落库邮箱验证码;同邮箱同用途冷却期内拒绝。
 func (s *Service) CreateEmailCode(ctx context.Context, email, userID, purpose string) (code string, expiresAt int64, cooldownSecs int, err error) {
+	_, code, expiresAt, cooldownSecs, err = s.CreateEmailCodeTracked(ctx, email, userID, purpose)
+	return code, expiresAt, cooldownSecs, err
+}
+
+// CreateEmailCodeTracked 生成并落库邮箱验证码,返回数据库行 id 供发送失败回滚。
+func (s *Service) CreateEmailCodeTracked(ctx context.Context, email, userID, purpose string) (id, code string, expiresAt int64, cooldownSecs int, err error) {
 	if !validEmailPurpose(purpose) {
-		return "", 0, 0, newErr(ErrCodeBadRequest, "邮箱验证码用途非法: %s", purpose)
+		return "", "", 0, 0, newErr(ErrCodeBadRequest, "邮箱验证码用途非法: %s", purpose)
 	}
 	normEmail, err := NormalizeEmail(email)
 	if err != nil {
-		return "", 0, 0, err
+		return "", "", 0, 0, err
 	}
 	now := s.Now().Unix()
 	cooldown := int64(s.emailCodeCooldown() / time.Second)
@@ -137,18 +143,18 @@ func (s *Service) CreateEmailCode(ctx context.Context, email, userID, purpose st
 	cooldownSecs = int(cooldown)
 	maxAttempts := s.emailCodeMaxAttempts()
 
-	id, err := newID()
+	id, err = newID()
 	if err != nil {
-		return "", 0, 0, err
+		return "", "", 0, 0, err
 	}
 	saltBytes := make([]byte, 16)
 	if _, err := cryptorand.Read(saltBytes); err != nil {
-		return "", 0, 0, fmt.Errorf("auth: 生成验证码盐: %w", err)
+		return "", "", 0, 0, fmt.Errorf("auth: 生成验证码盐: %w", err)
 	}
 	salt := hex.EncodeToString(saltBytes)
 	code, err = GenerateEmailCode()
 	if err != nil {
-		return "", 0, 0, err
+		return "", "", 0, 0, err
 	}
 	var uid any
 	if userID != "" {
@@ -181,9 +187,22 @@ func (s *Service) CreateEmailCode(ctx context.Context, email, userID, purpose st
 		return nil
 	})
 	if err != nil {
-		return "", 0, 0, err
+		return "", "", 0, 0, err
 	}
-	return code, expiresAt, cooldownSecs, nil
+	return id, code, expiresAt, cooldownSecs, nil
+}
+
+// DeleteEmailCode 删除指定验证码行(发送失败时回滚,同时释放同邮箱同用途冷却)。
+func (s *Service) DeleteEmailCode(ctx context.Context, id string) error {
+	if id == "" {
+		return nil
+	}
+	return s.store.InTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM email_codes WHERE id=?`, id); err != nil {
+			return newErr(ErrCodeInternal, "回滚邮箱验证码: %v", err)
+		}
+		return nil
+	})
 }
 
 // findEmailCodeTx 查最新一条未消费验证码(可选按 user_id 过滤)。

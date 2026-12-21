@@ -32,6 +32,16 @@ func WithMailer(m mail.Sender) Option {
 	return func(h *Handler) { h.mailer = m }
 }
 
+// WithMailManager 注入动态邮件管理器(热切换/配额/MX 预检/管理端点)。
+func WithMailManager(m *mail.Manager) Option {
+	return func(h *Handler) { h.mailMgr = m }
+}
+
+// WithMailSendLog 注入邮件发送日志与配额面(nil 安全:未装配则不做配额预占)。
+func WithMailSendLog(s MailSendLogStore) Option {
+	return func(h *Handler) { h.mailLog = s }
+}
+
 // WithEmailAuth 注入邮箱验证码服务面(nil 安全:默认由 NewHandler 从 cred 断言)。
 func WithEmailAuth(ea EmailAuthService) Option {
 	return func(h *Handler) { h.emailAuth = ea }

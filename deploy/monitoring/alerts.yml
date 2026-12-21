@@ -74,3 +74,30 @@ groups:
         annotations:
           summary: "imtree 最新冷备 manifest 落后超过 30 分钟"
           description: "1.5GiB/2C 实测 manifest 约 5 分钟；若持续落后，检查 manifest 生成是否卡住或大库需评估并行优化。"
+
+      - alert: ImtreeMailDailyQuotaWarning
+        expr: imtree_mail_enabled == 1 and imtree_mail_daily_limit > 0 and imtree_mail_daily_usage_ratio >= 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "imtree 每日邮件额度使用率 >= 80%"
+          description: "当前使用率 {{ $value }}。软降级可能暂停验证码登录；检查是否存在异常刷码或提高服务商日配额。"
+
+      - alert: ImtreeMailDailyQuotaExhausted
+        expr: imtree_mail_enabled == 1 and imtree_mail_daily_limit > 0 and imtree_mail_daily_usage_ratio >= 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "imtree 每日邮件额度已耗尽"
+          description: "邮件验证码发送已达全局日上限；密码登录不受影响，请排查滥用或调整日限。"
+
+      - alert: ImtreeMailSendFailures
+        expr: increase(imtree_mail_send_total{result="fail"}[10m]) >= 5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "imtree 近 10 分钟邮件发送失败 >= 5 次"
+          description: "近 10 分钟失败 {{ $value }} 次；检查 SMTP 凭据、TLS、服务商额度或通过 POST /v1/admin/mail/test 诊断。"

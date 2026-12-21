@@ -71,6 +71,7 @@ var migrations = []migration{
 		Verify: grantsSvcForwardApplied, DisableForeignKeys: true},
 	{Version: 14, Name: "migrateTempForwardTables", Up: migrateTempForwardTables},
 	{Version: 15, Name: "migrateUserEmailAndCodes", Up: migrateUserEmailAndCodes},
+	{Version: 16, Name: "migrateMailAdminAndQuotas", Up: migrateMailAdminAndQuotas},
 }
 
 // applyMigrations 建簿记表并按序补齐未记录版本(详见文件头)。

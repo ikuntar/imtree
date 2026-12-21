@@ -53,14 +53,15 @@
 残余攻击面(防不住,明示):凭证被偷后时效内被用、网关/后端 0day、云主机被入侵、
 七层代理处明文可见、元数据(谁/何时/多大)不防护。
 
-## 7. 数据模型(13 表 + 运行期 2 表:auth 层 l1_codes/issued_tokens,共 15,见 db/schema.sql)
+## 7. 数据模型(15 表 + 运行期 2 表:auth 层 l1_codes/issued_tokens,共 17,见 db/schema.sql)
 users(id,name,email,pass_hash) · email_codes(id,email,user_id,purpose,code_hash,salt,attempts,max_attempts,expires_at,consumed_at,created_at) · devices(id,user_id,token_hash,last_seen,ua) ·
 conversations(id,type[p2p|grp],seq) · conversation_members(conv_id,user_id,role,last_read_seq) ·
 messages(conv_id,seq,sender_id,client_msg_id,body,head) PK(conv_id,seq) ·
 files(id,owner_id,conv_id,size,sha256,path,status) · file_chunks(file_id,idx,size,hash) ·
 nodes(id,name,addr,tunnel_status,pubkey) · shares(id,node_id,name,path,mode[dir|cloud],bind_conv) ·
 services(id,node_id,name,proto[tcp|udp|http],local_addr,bind_conv) ·
-grants(id,principal,resource,perm,exp,jti) · audit_log(id,ts,actor,action,target)
+grants(id,principal,resource,perm,exp,jti) · audit_log(id,ts,actor,action,target) ·
+system_settings(key,value_json,updated_by,updated_at) · mail_send_log(id,day_utc,email,purpose,invite_hash,status,created_at)
 
 判定点 → 消费者:
 - conv 内 seq(事务内递增)→ 补拉空洞检测、未读、回执游标(三路共用一个真相)
@@ -76,6 +77,7 @@ grants(id,principal,resource,perm,exp,jti) · audit_log(id,ts,actor,action,targe
 |---|---|
 | 账号来源 | 邀请制,管理员发邀请码;**注册只经邀请码**(码 + 用户名 + 口令,2026-10-21 拍板:G-16 移除纯核销模式);管理员直建号是管理手段、bootstrap 只用于首管理员 |
 | 账号登录与邮箱验证(2026-12-19 拍板) | 密码登录支持 `users.name`(唯一且禁 `@`)/ `users.id` / `users.email`(小写规范、部分唯一索引 `ux_users_email`);邮箱+验证码登录走 `POST /v1/auth/email-code` + 帧面 `AUTH(method="email_code")`(只增可选字段,保持协议 v1 兼容);修改密码支持「旧口令」或「绑定邮箱验证码」互斥二选一,成功后除当前设备外全端下线;首次绑定邮箱需「当前口令 + 新邮箱验证码」,修改邮箱支持「当前口令」或「原邮箱验证码」二选一 + 必验「新邮箱验证码」,改绑成功后作废未用验证码并除当前设备外全端下线;邀请注册邮箱选填(填了必验 `purpose="register"` 验证码);不做独立未登录忘记密码入口;SMTP 走标准库 `net/smtp`(支持 465 隐式 TLS / 587 STARTTLS,开发可选 `provider="log"`);软件未发布不考虑存量用户迁移 |
+| 邮件管理配置与防刷日限(2026-12-21 拍板) | 管理面在线配置(`GET/PUT/DELETE /v1/admin/mail` + `POST /v1/admin/mail/test`):SMTP 密码经 `<DataDir>/pki/settings.key`(0600)AES-256-GCM 加密存 `system_settings` 表,热切换 `mail.Sender` 无需重启;优先级 DB 动态配置 > 环境变量 > `config.json` > 默认值(`DELETE /v1/admin/mail` 可恢复启动配置);邮箱域名有效性预检:对新目标邮箱发码(`register`/`bind_email`/`change_email_new`)在 `provider="smtp"` 且 `mx_check=true` 时执行 DNS MX(无 MX 回落 A/AAAA、拒 RFC 7505 Null MX `0 .`)预检,2s 超时 + 内存 TTL 缓存,瞬时 DNS 故障 fail-open,`provider="log"` 自动跳过;四层持久化防刷配额(`mail_send_log` 按 UTC 自然日计数):全局日上限默认 200、软阈值默认 80%(触发后自动暂停未登录 `login` 验证码,保留注册/改密/换绑)、单邮箱日上限默认 10、单未核销邀请码累计发码上限默认 5;发信失败自动释放配额并回滚本次 60s 冷却;管理员可开关「邮箱验证码登录」(`login_code_enabled`,默认 true),关闭时同时拒绝 HTTP `POST /v1/auth/email-code(purpose=login)` 与帧面 `AUTH(method=email_code)`;运维面 `/metrics` 暴露邮件发信计数、日用量占比、配额拦截与 MX 校验指标并接入 `deploy/monitoring/alerts.yml` |
 | 服务互信与分享(2026-10-17 用户拍板) | **互信与否由用户自行控制,系统不做默认**:服务属主可把服务「转发到群/会话」,该会话全体成员即有权使用(入群生效、退群失效、撤销即止,持久至撤销);也可单独授权某人(2h 限时)。系统默认=属主独享,分享是用户动作 |
 | 设备访问控制(2026-10-17 用户拍板) | **仅账号层够用**:设备列表/单设备吊销/改密全端下线;授权绑设备、设备白名单**不做**(grant cnf 机制保留为预留,不接通设备公钥) |
 | 群上限 | 50 人 |

@@ -237,13 +237,6 @@ func run() error {
 		"dataDir", cfg.DataDir,
 		"quota", cfg.Files.UserQuotaBytes)
 
-	// 邮件发送通道(验证码):未配置返回 nil(端点回 503/capabilities=false);
-	// 配错在启动期直接失败,不静默降级。
-	mailer, err := mail.NewFromConfig(cfg.Mail)
-	if err != nil {
-		return fmt.Errorf("邮件发送器初始化: %w", err)
-	}
-
 	// SchemaDir 兜底:默认相对 "db"(部署约定=二进制旁);CWD 找不到时退到
 	// 可执行文件同目录 db/(systemd/任意 cwd 下可跑)。bootstrap 子命令共用。
 	resolveSchemaDir(cfg)
@@ -268,6 +261,27 @@ func run() error {
 		"migrations", migrationCount,
 		"db", filepath.Join(cfg.DataDir, cfg.DB.Filename))
 
+	// 邮件系统(验证码发送通道 + 动态配置/配额/统计):依赖 store 读取
+	// system_settings 与发信日志,故在 store.Open 之后立即装配。
+	secretBox, err := mail.LoadOrInitSecretBox(filepath.Join(cfg.DataDir, "pki", "settings.key"))
+	if err != nil {
+		return fmt.Errorf("初始化设置加密密钥: %w", err)
+	}
+	mailMgr, err := mail.NewManager(cfg.Mail, db, secretBox)
+	if err != nil {
+		return fmt.Errorf("邮件管理器初始化: %w", err)
+	}
+	if err := mailMgr.LoadFromDB(ctx); err != nil {
+		return fmt.Errorf("加载 DB 邮件配置: %w", err)
+	}
+	v := mailMgr.View()
+	logger.Info("邮件系统就绪",
+		"source", v.Source,
+		"enabled", v.Enabled,
+		"provider", v.Provider,
+		"login_code_enabled", v.LoginCodeEnabled,
+		"password_decrypt_error", v.PasswordDecryptError)
+
 	backupDir := filepath.Join(cfg.DataDir, "backups")
 	var opsSrv *ops.Server
 	if strings.TrimSpace(*opsListen) != "" {
@@ -283,6 +297,25 @@ func run() error {
 				}
 				var one int
 				return db.ReadDB().QueryRowContext(c, `SELECT 1`).Scan(&one)
+			},
+			MailStats: func(c context.Context) *ops.MailStats {
+				now := time.Now().UTC()
+				sent, failed, qerr := db.MailDailyCounts(c, now.Format("2006-01-02"), now.Unix())
+				if qerr != nil {
+					logger.Warn("采集邮件日统计失败", "err", qerr)
+				}
+				snap := mailMgr.MetricsSnapshot()
+				return &ops.MailStats{
+					Enabled:          snap.Enabled,
+					LoginCodeEnabled: snap.LoginCodeEnabled,
+					DailyLimit:       int64(snap.DailyLimit),
+					DailySent:        sent,
+					DailyFailed:      failed,
+					SendOK:           snap.SendOK,
+					SendFail:         snap.SendFail,
+					QuotaBlocked:     snap.QuotaBlocked,
+					MXChecks:         snap.MXChecks,
+				}
 			},
 		})
 		if err != nil {
@@ -321,7 +354,9 @@ func run() error {
 	if err := authSvc.Init(ctx); err != nil {
 		return err
 	}
-	apiSrv := api.NewServer(adapters.NewStoreAdapter(db), adapters.NewAuthAdapter(authSvc, db))
+	authAdapter := adapters.NewAuthAdapter(authSvc, db)
+	authAdapter.AllowEmailLogin = mailMgr.LoginCodeEnabled
+	apiSrv := api.NewServer(adapters.NewStoreAdapter(db), authAdapter)
 	// H-6 TV-07:refresh 重用触发全会话吊销时同步踢掉在线帧会话
 	authSvc.SetUserKicker(apiSrv.Registry())
 	// M-5:附件上限读配置(config.Messages.AttachmentsMax,缺省 8),不在 api 层硬编码。
@@ -657,7 +692,8 @@ func run() error {
 		adminapi.WithSessionKicker(apiSrv.Registry()), // 管理端停用/踢线立即断连(§3.4)
 		adminapi.WithAudit(auditor),                   // Q9:管理面操作落审计 + GET /v1/admin/audit 查询面
 		adminapi.WithLimiter(lim),                     // 补线:/v1/* 端点防刷(KindHTTP,按操作者)
-		adminapi.WithMailer(mailer),                   // 邮箱验证码发信通道(nil=未启用)
+		adminapi.WithMailManager(mailMgr),             // 邮件管理器(动态配置/发信/统计)
+		adminapi.WithMailSendLog(db),                  // 发信日志(日统计/列表)
 		adminapi.WithTempShareStore(db),
 		adminapi.WithTempAgentIssuer(authSvc),
 		adminapi.WithTempShareCloser(apiSrv),

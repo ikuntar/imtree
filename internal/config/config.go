@@ -196,6 +196,29 @@ type Mail struct {
 	CodeTTL      Duration `json:"code_ttl"`      // 验证码有效期(默认 10m)
 	CodeCooldown Duration `json:"code_cooldown"` // 同邮箱同用途发码冷却(默认 60s)
 	MaxAttempts  int      `json:"max_attempts"`  // 单码最大错误尝试次数(默认 5)
+
+	DailyLimit         int   `json:"daily_limit"`                  // 全局每日发信上限(UTC, 默认 200, 0=不限)
+	DailySoftRatioPct  int   `json:"daily_soft_ratio_pct"`         // 软阈值百分比(默认 80, 0=不软降级, 0..100)
+	PerEmailDailyLimit int   `json:"per_email_daily_limit"`        // 单邮箱每日发信上限(默认 10, 0=不限)
+	PerInviteSendLimit int   `json:"per_invite_send_limit"`        // 单未核销邀请码累计发码上限(默认 5, 0=不限)
+	MXCheck            *bool `json:"mx_check,omitempty"`           // 发信前 DNS MX 预检(默认 true; 仅 smtp 生效)
+	LoginCodeEnabled   *bool `json:"login_code_enabled,omitempty"` // 是否允许邮箱验证码登录(默认 true)
+}
+
+// MXCheckEnabled 返回是否启用发信前 DNS MX 预检(默认 true)。
+func (m Mail) MXCheckEnabled() bool {
+	if m.MXCheck == nil {
+		return true
+	}
+	return *m.MXCheck
+}
+
+// AllowLoginCode 返回是否允许邮箱验证码登录(默认 true)。
+func (m Mail) AllowLoginCode() bool {
+	if m.LoginCodeEnabled == nil {
+		return true
+	}
+	return *m.LoginCodeEnabled
 }
 
 // DB —— PARAMS Q8 PRAGMA 与应用侧运维参数。

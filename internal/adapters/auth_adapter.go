@@ -34,6 +34,9 @@ type AuthAdapter struct {
 	// argon2id 编码串校验(兼容旧 sha256 hex 串,过渡期口径见 internal/auth/
 	// argon2.go 文件头)。测试可注入桩替换本字段。
 	VerifyPassword func(passHash, password string) bool
+	// AllowEmailLogin 邮箱验证码登录开关(nil 默认允许,向后兼容);生产注入
+	// mail Manager.LoginCodeEnabled,动态配置关闭后立即拒登。
+	AllowEmailLogin func() bool
 }
 
 var _ api.Authenticator = (*AuthAdapter)(nil)
@@ -159,6 +162,9 @@ func (a *AuthAdapter) authPassword(ctx context.Context, p *frame.AuthPayload, de
 // (不存在/未绑定统一 ErrEmailCodeInvalid 防枚举)→ 校验并一次性消费 login 码
 // → issuePair(停用拦截/设备登记/签发双凭证)。
 func (a *AuthAdapter) authEmailCode(ctx context.Context, p *frame.AuthPayload, deviceID string) (*api.AuthenticateResult, error) {
+	if a.AllowEmailLogin != nil && !a.AllowEmailLogin() {
+		return nil, auth.ErrMailUnavailable
+	}
 	if strings.TrimSpace(p.Email) == "" || strings.TrimSpace(p.Code) == "" {
 		return nil, auth.ErrNotAuthenticated
 	}

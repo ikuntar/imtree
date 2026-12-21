@@ -59,9 +59,78 @@ func TestRenderMetrics(t *testing.T) {
 			t.Errorf("metrics 缺 %q\n%s", want, out)
 		}
 	}
+	if strings.Contains(out, "imtree_mail_enabled") {
+		t.Errorf("未设 MailStats 不应输出 imtree_mail_enabled:\n%s", out)
+	}
 	d.Ready = func(context.Context) error { return errors.New("boom") }
 	if got := RenderMetrics(d); !strings.Contains(got, "imtree_ready 0") {
 		t.Fatalf("ready 失败应出 0:\n%s", got)
+	}
+}
+
+func TestRenderMailMetrics(t *testing.T) {
+	now := time.Unix(1700000100, 0)
+	d := Deps{
+		Now: func() time.Time { return now },
+		MailStats: func(context.Context) *MailStats {
+			return &MailStats{
+				Enabled: true, LoginCodeEnabled: true,
+				DailyLimit: 100, DailySent: 25, DailyFailed: 3,
+				SendOK: 22, SendFail: 3,
+				QuotaBlocked: map[string]int64{
+					"daily_hard": 2, "daily_soft": 4, "per_email_daily": 5, "per_invite": 7,
+				},
+				MXChecks: map[string]int64{
+					"ok": 10, "rejected": 2, "error": 1, "skipped": 3,
+				},
+			}
+		},
+	}
+	out := RenderMetrics(d)
+	for _, want := range []string{
+		"imtree_mail_enabled 1",
+		"imtree_mail_login_code_enabled 1",
+		"imtree_mail_daily_limit 100",
+		"imtree_mail_daily_sent 25",
+		"imtree_mail_daily_failed 3",
+		"imtree_mail_daily_usage_ratio 0.25",
+		"# TYPE imtree_mail_send_total counter",
+		`imtree_mail_send_total{result="ok"} 22`,
+		`imtree_mail_send_total{result="fail"} 3`,
+		`imtree_mail_quota_blocked_total{reason="daily_hard"} 2`,
+		`imtree_mail_quota_blocked_total{reason="daily_soft"} 4`,
+		`imtree_mail_quota_blocked_total{reason="per_email_daily"} 5`,
+		`imtree_mail_quota_blocked_total{reason="per_invite"} 7`,
+		`imtree_mail_mx_check_total{result="ok"} 10`,
+		`imtree_mail_mx_check_total{result="rejected"} 2`,
+		`imtree_mail_mx_check_total{result="error"} 1`,
+		`imtree_mail_mx_check_total{result="skipped"} 3`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("mail metrics 缺 %q\n%s", want, out)
+		}
+	}
+
+	d.MailStats = func(context.Context) *MailStats {
+		return &MailStats{Enabled: true, DailyLimit: 0, DailySent: 5}
+	}
+	out = RenderMetrics(d)
+	for _, want := range []string{
+		"imtree_mail_daily_usage_ratio 0\n",
+		`imtree_mail_send_total{result="ok"} 0`,
+		`imtree_mail_send_total{result="fail"} 0`,
+		`imtree_mail_quota_blocked_total{reason="daily_hard"} 0`,
+		`imtree_mail_quota_blocked_total{reason="daily_soft"} 0`,
+		`imtree_mail_quota_blocked_total{reason="per_email_daily"} 0`,
+		`imtree_mail_quota_blocked_total{reason="per_invite"} 0`,
+		`imtree_mail_mx_check_total{result="ok"} 0`,
+		`imtree_mail_mx_check_total{result="rejected"} 0`,
+		`imtree_mail_mx_check_total{result="error"} 0`,
+		`imtree_mail_mx_check_total{result="skipped"} 0`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("DailyLimit=0 或缺失键应出 0,缺 %q\n%s", want, out)
+		}
 	}
 }
 

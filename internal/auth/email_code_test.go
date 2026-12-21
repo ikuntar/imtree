@@ -645,3 +645,40 @@ func TestRegisterWithInviteEmail(t *testing.T) {
 		}
 	})
 }
+
+func TestEmailCodeTrackedDeleteClearsCooldown(t *testing.T) {
+	s, db, clock := newService(t)
+	ctx := context.Background()
+	const email = "tracked-delete@example.com"
+
+	id, code, expiresAt, cooldownSecs, err := s.CreateEmailCodeTracked(ctx, email, "", EmailPurposeLogin)
+	if err != nil {
+		t.Fatalf("首次发码应成功: %v", err)
+	}
+	if id == "" || len(code) != 6 || cooldownSecs != 60 || expiresAt != clock.Now().Unix()+600 {
+		t.Fatalf("发码返回不符: id=%q code=%q cooldown=%d expiresAt=%d", id, code, cooldownSecs, expiresAt)
+	}
+	if _, _, _, _, err := s.CreateEmailCodeTracked(ctx, email, "", EmailPurposeLogin); errCode(err) != ErrCodeRateLimited {
+		t.Fatalf("冷却期内二次发码应 ERR_RATE_LIMITED,实际 %v [%s]", err, errCode(err))
+	}
+	if err := s.DeleteEmailCode(ctx, id); err != nil {
+		t.Fatalf("删除验证码应成功: %v", err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM email_codes WHERE id=?`, id).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("旧验证码行应已删除,剩余 %d 行", n)
+	}
+	id2, _, _, _, err := s.CreateEmailCodeTracked(ctx, email, "", EmailPurposeLogin)
+	if err != nil {
+		t.Fatalf("删除后不拨表重发应成功: %v", err)
+	}
+	if id2 == id {
+		t.Fatalf("重发应生成新行,id 仍为 %q", id2)
+	}
+	if err := s.DeleteEmailCode(ctx, ""); err != nil {
+		t.Fatalf("空 id 删除应返回 nil,实际 %v", err)
+	}
+}
