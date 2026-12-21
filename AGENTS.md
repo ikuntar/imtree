@@ -24,5 +24,5 @@
   docs/PROTOCOL.md + HTTP 数据面即前端契约,本仓不留前端代码
 
 ## 仓库约定
-- 双分支:dev=开发,master=稳定(ff-only 同步后立即切回 dev);commit 前缀 feat:/fix:/docs:/chore:+中文描述
+- 单分支:dev 为唯一主干(远程 origin/dev),不设长期稳定分支,发布节点用 tag 标记;commit 前缀 feat:/fix:/docs:/chore:+中文描述
 - 一个能跑的状态一提交;TASKS.md 随做随更新,缺漏不落待办不算收尾
