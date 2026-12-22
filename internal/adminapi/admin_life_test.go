@@ -659,3 +659,30 @@ func TestGrants_AgentRestrictionsAndSameIdentity(t *testing.T) {
 		t.Fatalf("agent share 授权应为 kind=token 且 exp=%d,实际 %+v", now.Unix()+agentGrantMaxExpSeconds, out)
 	}
 }
+
+// TestAdminDisableUser_RevokesEmailCodes:停用须在同一事务内把该用户所有未消费
+// 邮箱验证码置 consumed_at(否则停用前发出的登录/改密码在恢复后仍可用)。
+func TestAdminDisableUser_RevokesEmailCodes(t *testing.T) {
+	_, db, svc := cpNewHandler(t)
+	ctx := context.Background()
+	if _, _, _, err := svc.CreateEmailCode(ctx,
+		"alice-disabled@example.com", "u-alice", auth.EmailPurposeLogin); err != nil {
+		t.Fatalf("CreateEmailCode: %v", err)
+	}
+	found, _, _, _, err := db.DisableUserAtomic(ctx, "u-alice", 1760000000)
+	if err != nil {
+		t.Fatalf("DisableUserAtomic: %v", err)
+	}
+	if !found {
+		t.Fatal("DisableUserAtomic 应命中 u-alice(found=true)")
+	}
+	var consumedAt int64
+	if err := db.RawDB().QueryRowContext(ctx,
+		`SELECT COALESCE(consumed_at,0) FROM email_codes WHERE email=? AND purpose='login'`,
+		"alice-disabled@example.com").Scan(&consumedAt); err != nil {
+		t.Fatalf("读 email_codes.consumed_at: %v", err)
+	}
+	if consumedAt <= 0 {
+		t.Fatalf("停用后验证码应置 consumed_at>0,实际 %d", consumedAt)
+	}
+}

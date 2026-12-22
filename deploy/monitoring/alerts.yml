@@ -76,13 +76,13 @@ groups:
           description: "1.5GiB/2C 实测 manifest 约 5 分钟；若持续落后，检查 manifest 生成是否卡住或大库需评估并行优化。"
 
       - alert: ImtreeMailDailyQuotaWarning
-        expr: imtree_mail_enabled == 1 and imtree_mail_daily_limit > 0 and imtree_mail_daily_usage_ratio >= 0.8
+        expr: imtree_mail_enabled == 1 and imtree_mail_daily_limit > 0 and imtree_mail_daily_soft_ratio > 0 and imtree_mail_daily_usage_ratio >= imtree_mail_daily_soft_ratio
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "imtree 每日邮件额度使用率 >= 80%"
-          description: "当前使用率 {{ $value }}。软降级可能暂停验证码登录；检查是否存在异常刷码或提高服务商日配额。"
+          summary: "imtree 每日邮件额度使用率达到软降级阈值"
+          description: "当前使用率 {{ $value }}。软降级可能暂停验证码登录；阈值随邮件配置 daily_soft_ratio_pct 变化（对应 imtree_mail_daily_soft_ratio），检查是否存在异常刷码或提高服务商日配额。"
 
       - alert: ImtreeMailDailyQuotaExhausted
         expr: imtree_mail_enabled == 1 and imtree_mail_daily_limit > 0 and imtree_mail_daily_usage_ratio >= 1

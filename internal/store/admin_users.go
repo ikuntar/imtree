@@ -465,6 +465,9 @@ func (d *DB) DisableUserAtomic(ctx context.Context, id string, now int64) (found
 		if n, _ := res.RowsAffected(); n > 0 {
 			devices = int(n)
 		}
+		if _, e := tx.ExecContext(ctx, `UPDATE email_codes SET consumed_at=? WHERE user_id=? AND consumed_at IS NULL`, now, id); e != nil {
+			return e
+		}
 		return nil
 	})
 	if err != nil {

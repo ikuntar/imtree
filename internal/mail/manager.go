@@ -81,13 +81,14 @@ type UpdateConfigRequest struct {
 
 // MetricsSnapshot 是邮件发送与预检指标快照。
 type MetricsSnapshot struct {
-	Enabled          bool             `json:"enabled"`
-	LoginCodeEnabled bool             `json:"login_code_enabled"`
-	DailyLimit       int              `json:"daily_limit"`
-	SendOK           int64            `json:"send_ok"`
-	SendFail         int64            `json:"send_fail"`
-	QuotaBlocked     map[string]int64 `json:"quota_blocked"`
-	MXChecks         map[string]int64 `json:"mx_checks"`
+	Enabled           bool             `json:"enabled"`
+	LoginCodeEnabled  bool             `json:"login_code_enabled"`
+	DailyLimit        int              `json:"daily_limit"`
+	DailySoftRatioPct int              `json:"daily_soft_ratio_pct"`
+	SendOK            int64            `json:"send_ok"`
+	SendFail          int64            `json:"send_fail"`
+	QuotaBlocked      map[string]int64 `json:"quota_blocked"`
+	MXChecks          map[string]int64 `json:"mx_checks"`
 }
 
 // persistedMailConfig 是 system_settings.key='mail' 的 JSON 落库结构。
@@ -154,7 +155,9 @@ func WithClock(fn func() time.Time) ManagerOption {
 
 // Manager 管理启动配置与 DB 动态邮件配置的热切换、配额策略、MX 预检与指标。
 type Manager struct {
-	mu sync.RWMutex
+	// writeMu 串行化 Update/Reset 的落库与热切换。
+	writeMu sync.Mutex
+	mu      sync.RWMutex
 
 	baseCfg    config.Mail
 	baseSource string
@@ -343,6 +346,8 @@ func (m *Manager) LoadFromDB(ctx context.Context) error {
 
 // Update 校验并热切换动态邮件配置,成功后落库并返回最新视图。
 func (m *Manager) Update(ctx context.Context, req UpdateConfigRequest, actorUID string) (ConfigView, error) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	if req.ClearPassword && req.Password != "" {
 		return ConfigView{}, validationErrorf("mail: clear_password 与 password 不能同时提供")
 	}
@@ -453,6 +458,8 @@ func (m *Manager) Update(ctx context.Context, req UpdateConfigRequest, actorUID 
 
 // Reset 删除 DB 动态配置并热切回启动配置。
 func (m *Manager) Reset(ctx context.Context) (ConfigView, error) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	baseSender, err := NewFromConfig(m.baseCfg)
 	if err != nil {
 		return ConfigView{}, err
@@ -622,13 +629,15 @@ func (m *Manager) MetricsSnapshot() MetricsSnapshot {
 	enabled := m.sender != nil
 	loginEnabled := enabled && m.activeCfg.AllowLoginCode()
 	dailyLimit := m.activeCfg.DailyLimit
+	dailySoftRatioPct := m.activeCfg.DailySoftRatioPct
 	m.mu.RUnlock()
 	return MetricsSnapshot{
-		Enabled:          enabled,
-		LoginCodeEnabled: loginEnabled,
-		DailyLimit:       dailyLimit,
-		SendOK:           m.sendOK.Load(),
-		SendFail:         m.sendFail.Load(),
+		Enabled:           enabled,
+		LoginCodeEnabled:  loginEnabled,
+		DailyLimit:        dailyLimit,
+		DailySoftRatioPct: dailySoftRatioPct,
+		SendOK:            m.sendOK.Load(),
+		SendFail:          m.sendFail.Load(),
 		QuotaBlocked: map[string]int64{
 			"daily_hard":      m.quotaDailyHard.Load(),
 			"daily_soft":      m.quotaDailySoft.Load(),

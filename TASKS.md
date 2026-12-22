@@ -211,3 +211,14 @@
 - [ ] 临时转发残余验收：真机相机实扫二维码、`proto=http` 服务在 ForwardOnly 的浏览器打开按钮实测、熄屏返回键退出清理按键实测（当前仅 UI 停止/代码路径验证）
 - [x] 多方式登录与邮箱验证码体系（2026-12-19）：文档（DESIGN/PROTOCOL/API/ERRORS/PARAMS）先行；迁移 v15（`users.email` 部分唯一索引 + `email_codes` 表 + 过期 GC）；`internal/mail`（标准库 `net/smtp` 支持 465 implicit/587 STARTTLS + 开发 `log`）；密码登录支持 `name`（禁 `@`）/`id`/`email`；WS `AUTH(method="email_code")` + `/v1/auth/capabilities` + `/v1/auth/email-code`（login 防枚举异步发信/register 需邀请码）+ `/v1/account/email-code` + `/v1/password` 双方式（旧口令/邮箱码互斥，全端下线）+ `/v1/email`（首次绑定/换绑双方式，换绑踢其他设备）；全量单测、`-race` 与真进程 E2E `scripts/e2e/email_auth.py` 29/29 通过
 - [x] 邮件系统管理配置、MX 预检与多层防刷日限（2026-12-21）：迁移 v16（`system_settings`/`mail_send_log` + 30d GC）、管理面 `GET/PUT/DELETE /v1/admin/mail`（`<DataDir>/pki/settings.key` AES-256-GCM 加密热生效、`remaining_today=-1` 表不限）与 `POST /v1/admin/mail/test` 诊断、DNS MX/A 预检（RFC 7505 Null MX/fail-open）、四层配额（全局日限/软降级/单邮箱日限/单邀请码上限）与失败不占冷却/冷却拦截不计 `failed_today`、`login_code_enabled` 开关（HTTP+WS）、`/metrics` 邮件指标与 `alerts.yml` 告警规则（共 11 条）；全量 `go test -race ./...` 通过、`email_auth.py` 29/29 通过、真进程 E2E `scripts/e2e/mail_admin.py` 56/56 通过、`alerts.yml` YAML 校验通过（注：本机无 `promtool`）
+
+## 近期提交审计整改（2026-12-22）
+- [x] 改密/重置口令/验证码改密/停用账号同事务作废该用户未消费 `email_codes`（`ChangePassword`/`SetPassword`/`ChangePasswordByEmailCode`/`DisableUserAtomic`），回归测试覆盖
+- [x] 登录发码响应 `cooldown_secs` 统一取 `auth.Service.EmailCodeCooldownSecs()` 配置值，抹平真实/不存在邮箱响应差异；回归测试覆盖
+- [x] `username`/`name` 禁止 32 位十六进制（大小写均拒，保留给 `user_id`）同步到校验与 PROTOCOL/API 文档
+- [x] 软降级阈值统一 `store.SoftThreshold`（向上取整且至少 1，修复小 `daily_limit` 恒软降级）；`/metrics` 新增 `imtree_mail_daily_soft_ratio`，`alerts.yml`/RUNBOOK 去除硬编码 80% 阈值
+- [x] 邮件 `Manager.Update/Reset` 增加 `writeMu` 串行化落库+热切换，消除并发内存/DB 不一致
+- [x] SMTP `DATA` 已成功提交后忽略 `QUIT` 错误，不再误判失败并回滚用户已收到的验证码
+- [x] `docs/PROTOCOL.md` §3.1/§3.5 与实现及 `docs/API.md` 对齐（capabilities 两字段、email-code purpose 必填、绑定/换绑踢线口径、username 约束）
+- [x] 验证：`go build ./...`、`go vet ./...`、`go test ./... -count=1`、目标包 `-race` 全绿；`alerts.yml` YAML 校验通过
+- [ ] 残余风险待评估（本轮未改）：登录发码对真实活跃账号同步执行 SQLite 写事务造成理论时序差；PUT `/v1/admin/mail` 留空密码会把当前生效口令（含 env/config 来源）加密落库导致之后 env 口令轮换不再生效；`KindEmailCode` 每邮箱桶可被未登录请求（purpose=login）耗尽造成受害者登录验证码短时 DoS

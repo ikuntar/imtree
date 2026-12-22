@@ -38,7 +38,7 @@ imtreed --config /var/lib/imtree/config.json --ops-listen 127.0.0.1:6060
 ```
 
 - `GET /healthz`：进程存活；`GET /readyz`：只读 DB `SELECT 1`（失败 503，不泄露错误细节）。
-- `GET /metrics`（Prometheus text）：`imtree_up`、`imtree_ready`、`imtree_uptime_seconds`、`imtree_goroutines`、`imtree_heap_alloc_bytes`、`imtree_rss_bytes`、`imtree_open_fds`、`imtree_db_bytes{kind=db|wal|shm}`、`imtree_disk_used_percent`、`imtree_disk_free_bytes`、`imtree_backup_snapshots`、`imtree_backup_missing_manifests`、`imtree_backup_latest_snapshot_timestamp_seconds`、`imtree_backup_latest_manifest_timestamp_seconds`、`imtree_backup_latest_size_bytes`、`imtree_mail_enabled`、`imtree_mail_login_code_enabled`、`imtree_mail_daily_limit`、`imtree_mail_daily_sent`、`imtree_mail_daily_failed`、`imtree_mail_daily_usage_ratio`、`imtree_mail_send_total{result=ok|fail}`、`imtree_mail_quota_blocked_total{reason=daily_hard|daily_soft|per_email_daily|per_invite}`、`imtree_mail_mx_check_total{result=ok|rejected|error|skipped}`。
+- `GET /metrics`（Prometheus text）：`imtree_up`、`imtree_ready`、`imtree_uptime_seconds`、`imtree_goroutines`、`imtree_heap_alloc_bytes`、`imtree_rss_bytes`、`imtree_open_fds`、`imtree_db_bytes{kind=db|wal|shm}`、`imtree_disk_used_percent`、`imtree_disk_free_bytes`、`imtree_backup_snapshots`、`imtree_backup_missing_manifests`、`imtree_backup_latest_snapshot_timestamp_seconds`、`imtree_backup_latest_manifest_timestamp_seconds`、`imtree_backup_latest_size_bytes`、`imtree_mail_enabled`、`imtree_mail_login_code_enabled`、`imtree_mail_daily_limit`、`imtree_mail_daily_sent`、`imtree_mail_daily_failed`、`imtree_mail_daily_usage_ratio`、`imtree_mail_daily_soft_ratio`、`imtree_mail_send_total{result=ok|fail}`、`imtree_mail_quota_blocked_total{reason=daily_hard|daily_soft|per_email_daily|per_invite}`、`imtree_mail_mx_check_total{result=ok|rejected|error|skipped}`。
 - 可直接部署模板：`deploy/monitoring/{prometheus.yml,alerts.yml,alertmanager.yml.example,README.md}`（11 条规则，`promtool check config/rules`/`amtool check-config` 通过）；本地全链路演练：`PROMETHEUS_BIN=... ALERTMANAGER_BIN=... scripts/ops/monitoring-drill.sh`（杀 imtreed 验证 `ImtreeDown` firing/resolved webhook；2026-12-17 实测 85s firing / 11s resolved）。
 - 最小告警规则（已落 `deploy/monitoring/alerts.yml`，示例按监控系统语法改写）：
   - `up{job="imtreed"} == 0 or imtree_up == 0` 持续 1m（注意：进程/端口不可达时 `imtree_up` 指标会消失，必须用 Prometheus 自动 `up`；单用 `imtree_up==0` 不会触发）；`imtree_ready == 0` 持续 1m。
@@ -47,7 +47,7 @@ imtreed --config /var/lib/imtree/config.json --ops-listen 127.0.0.1:6060
   - `imtree_backup_missing_manifests > 0`；`imtree_backup_latest_snapshot_timestamp_seconds - imtree_backup_latest_manifest_timestamp_seconds > 1800`（manifest 落后 >30m；并行优化后 1.5GiB/2C ECS 实测约 86s，大库按实测放宽）。
   - goroutine/FD 按 7 天基线看持续单调增长；RSS 超物理内存 80%。
   - 另保留：`OFFSITE-FAIL` 日志 grep、登录 429 激增 fail2ban、审计 `chain_ok=false`、每周 `restic check`。
-  - 邮件配额与发信告警：`imtree_mail_daily_usage_ratio >= 0.8` 持续 5m warning、`>= 1` 持续 1m critical、`increase(imtree_mail_send_total{result="fail"}[10m]) >= 5` warning。
+  - 邮件配额与发信告警：`imtree_mail_daily_usage_ratio >= imtree_mail_daily_soft_ratio` 持续 5m warning（软阈值随 `mail.daily_soft_ratio_pct` 配置变化，由 `imtree_mail_daily_soft_ratio` 指标暴露，不再硬编码 80%）、`>= 1` 持续 1m critical、`increase(imtree_mail_send_total{result="fail"}[10m]) >= 5` warning。
 - pprof 默认关闭；即使 `--pprof` 打开也只在运维面且拒绝非回环 IP。采集前先确认运维面监听地址未被公网暴露。
 
 ## 升级与回滚（大库演练口径）

@@ -103,6 +103,11 @@ func (s *Service) SetPassword(ctx context.Context, userID, password string) erro
 			`UPDATE devices SET revoked=1, token_hash='' WHERE user_id=?`, userID); e != nil {
 			return newErr(ErrCodeInternal, "撤销设备: %v", e)
 		}
+		if _, e := tx.ExecContext(ctx,
+			`UPDATE email_codes SET consumed_at=? WHERE user_id=? AND consumed_at IS NULL`,
+			s.Now().Unix(), userID); e != nil {
+			return newErr(ErrCodeInternal, "作废未用邮箱验证码: %v", e)
+		}
 		return nil
 	})
 	if err != nil {

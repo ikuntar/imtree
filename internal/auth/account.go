@@ -114,6 +114,11 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentDeviceID, o
 			userID, currentDeviceID); err != nil {
 			return newErr(ErrCodeInternal, "清其他设备凭证: %v", err)
 		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE email_codes SET consumed_at=? WHERE user_id=? AND consumed_at IS NULL`,
+			s.Now().Unix(), userID); err != nil {
+			return newErr(ErrCodeInternal, "作废未用邮箱验证码: %v", err)
+		}
 		return nil
 	})
 }

@@ -306,15 +306,16 @@ func run() error {
 				}
 				snap := mailMgr.MetricsSnapshot()
 				return &ops.MailStats{
-					Enabled:          snap.Enabled,
-					LoginCodeEnabled: snap.LoginCodeEnabled,
-					DailyLimit:       int64(snap.DailyLimit),
-					DailySent:        sent,
-					DailyFailed:      failed,
-					SendOK:           snap.SendOK,
-					SendFail:         snap.SendFail,
-					QuotaBlocked:     snap.QuotaBlocked,
-					MXChecks:         snap.MXChecks,
+					Enabled:           snap.Enabled,
+					LoginCodeEnabled:  snap.LoginCodeEnabled,
+					DailyLimit:        int64(snap.DailyLimit),
+					DailySoftRatioPct: snap.DailySoftRatioPct,
+					DailySent:         sent,
+					DailyFailed:       failed,
+					SendOK:            snap.SendOK,
+					SendFail:          snap.SendFail,
+					QuotaBlocked:      snap.QuotaBlocked,
+					MXChecks:          snap.MXChecks,
 				}
 			},
 		})

@@ -17,6 +17,19 @@ const (
 	QuotaPerInvite = "per_invite"
 )
 
+// SoftThreshold 计算每日邮件软降级阈值:limit<=0 或 ratioPct<=0 返回 0(不启用);
+// 否则向上取整且至少为 1,避免 limit 很小时截断为 0 导致恒软降级。
+func SoftThreshold(limit, ratioPct int) int {
+	if limit <= 0 || ratioPct <= 0 {
+		return 0
+	}
+	t := (limit*ratioPct + 99) / 100
+	if t < 1 {
+		t = 1
+	}
+	return t
+}
+
 // ReserveMailReq 一次邮件发送预占请求;Limit 字段 ≤0 表示不限。
 type ReserveMailReq struct {
 	ID                 string
@@ -53,7 +66,7 @@ func (d *DB) ReserveMailSend(ctx context.Context, req ReserveMailReq) (reason st
 					return nil
 				}
 				if req.Purpose == "login" && req.DailySoftRatioPct > 0 {
-					softThreshold := (int64(req.DailyLimit) * int64(req.DailySoftRatioPct)) / 100
+					softThreshold := int64(SoftThreshold(req.DailyLimit, req.DailySoftRatioPct))
 					if globalCount >= softThreshold {
 						reason = QuotaDailySoft
 						return nil

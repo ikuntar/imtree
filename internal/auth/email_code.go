@@ -74,12 +74,29 @@ func ValidateUsername(name string) error {
 	if utf8.RuneCountInString(name) > 64 {
 		return newErr(ErrCodeBadRequest, "用户名长度超过 64 字符")
 	}
+	if isHex32(name) {
+		return newErr(ErrCodeBadRequest, "用户名不能为 32 位十六进制(保留给用户 ID)")
+	}
 	for _, r := range name {
 		if r == '@' || r < 0x20 || r == 0x7f {
 			return newErr(ErrCodeBadRequest, "用户名含非法字符")
 		}
 	}
 	return nil
+}
+
+// isHex32 判断是否为 32 位十六进制串(0-9a-fA-F,保留给用户 ID 形态)。
+func isHex32(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 // GenerateEmailCode 生成 6 位十进制邮箱验证码(000000-999999)。
@@ -112,6 +129,11 @@ func (s *Service) emailCodeCooldown() time.Duration {
 		return def
 	}
 	return s.cfg.Mail.CodeCooldown.Duration
+}
+
+// EmailCodeCooldownSecs 返回配置的验证码发送冷却秒数(管理端响应防枚举取配置值)。
+func (s *Service) EmailCodeCooldownSecs() int {
+	return int(s.emailCodeCooldown() / time.Second)
 }
 
 func (s *Service) emailCodeMaxAttempts() int {
@@ -366,6 +388,11 @@ func (s *Service) ChangePasswordByEmailCode(ctx context.Context, userID, current
 			`UPDATE devices SET token_hash='', revoked=1 WHERE user_id=? AND id<>?`,
 			userID, currentDeviceID); err != nil {
 			return newErr(ErrCodeInternal, "清其他设备凭证: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE email_codes SET consumed_at=? WHERE user_id=? AND consumed_at IS NULL`,
+			now, userID); err != nil {
+			return newErr(ErrCodeInternal, "作废未用邮箱验证码: %v", err)
 		}
 		return nil
 	})

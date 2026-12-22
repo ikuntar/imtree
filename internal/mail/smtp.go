@@ -217,9 +217,8 @@ func (s *SMTPSender) Send(ctx context.Context, msg Message) error {
 	if err := w.Close(); err != nil {
 		return fmt.Errorf("mail: 提交邮件数据失败: %w", err)
 	}
-	if err := client.Quit(); err != nil {
-		return fmt.Errorf("mail: SMTP QUIT 失败: %w", err)
-	}
+	// DATA 已通过 w.Close 成功提交;QUIT 失败不改判发送结果。
+	_ = client.Quit()
 	return nil
 }
 

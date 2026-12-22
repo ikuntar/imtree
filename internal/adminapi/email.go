@@ -41,6 +41,16 @@ func emailCodeTTL(expiresAt int64, now time.Time) time.Duration {
 	return emailCodeDefaultTTL
 }
 
+// emailCodeCooldownSecs 配置的验证码冷却秒数(登录发码响应恒定取配置值,防枚举)。
+func (h *Handler) emailCodeCooldownSecs() int {
+	if c, ok := h.emailAuth.(interface{ EmailCodeCooldownSecs() int }); ok {
+		if secs := c.EmailCodeCooldownSecs(); secs > 0 {
+			return secs
+		}
+	}
+	return emailCodeDefaultCooldown
+}
+
 // allowEmailCode 双键限速:先来源 IP(KindEmailCodeIP),再目标邮箱(KindEmailCode)。
 // nil 限速器=全部放行(向后兼容)。
 func (h *Handler) allowEmailCode(r *http.Request, targetEmail string) (bool, int64) {
@@ -341,7 +351,7 @@ func (h *Handler) authEmailCode(w http.ResponseWriter, r *http.Request) {
 
 	switch req.Purpose {
 	case auth.EmailPurposeLogin:
-		cooldownSecs := emailCodeDefaultCooldown
+		cooldownSecs := h.emailCodeCooldownSecs()
 		// 全局日用量检查必须在查 users 之前:无论账号是否存在统一按配额拒绝,
 		// 避免通过配额状态差异枚举账号存在性。
 		if h.mailMgr != nil && h.mailLog != nil {
@@ -357,7 +367,7 @@ func (h *Handler) authEmailCode(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if pol.DailyLimit > 0 && pol.DailySoftRatioPct > 0 &&
-				sentToday >= int64((pol.DailyLimit*pol.DailySoftRatioPct)/100) {
+				sentToday >= int64(store.SoftThreshold(pol.DailyLimit, pol.DailySoftRatioPct)) {
 				h.recordQuotaBlocked(store.QuotaDailySoft)
 				writeErr(w, newErr(ErrMailUnavailable, "今日邮件额度紧张，已暂停验证码登录，请使用密码登录"))
 				return
@@ -379,7 +389,7 @@ func (h *Handler) authEmailCode(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if reason == "" {
-				codeID, code, expiresAt, cd, cerr := h.createEmailCodeWithID(
+				codeID, code, expiresAt, _, cerr := h.createEmailCodeWithID(
 					r.Context(), normEmail, uid, auth.EmailPurposeLogin)
 				if cerr != nil {
 					h.cancelMailLog(r.Context(), logID)
@@ -390,9 +400,6 @@ func (h *Handler) authEmailCode(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 				} else {
-					if cd > 0 {
-						cooldownSecs = cd
-					}
 					h.sendEmailCodeAsync(sender, normEmail, auth.EmailPurposeLogin, code,
 						emailCodeTTL(expiresAt, h.now()), codeID, logID)
 				}

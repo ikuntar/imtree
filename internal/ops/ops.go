@@ -24,15 +24,16 @@ import (
 
 // MailStats 邮件发送与配额指标快照。
 type MailStats struct {
-	Enabled          bool
-	LoginCodeEnabled bool
-	DailyLimit       int64
-	DailySent        int64
-	DailyFailed      int64
-	SendOK           int64
-	SendFail         int64
-	QuotaBlocked     map[string]int64
-	MXChecks         map[string]int64
+	Enabled           bool
+	LoginCodeEnabled  bool
+	DailyLimit        int64
+	DailySoftRatioPct int
+	DailySent         int64
+	DailyFailed       int64
+	SendOK            int64
+	SendFail          int64
+	QuotaBlocked      map[string]int64
+	MXChecks          map[string]int64
 }
 
 // Deps 运维面依赖(全部只读;nil 回调在测试/最小装配下可用)。
@@ -252,12 +253,17 @@ func RenderMetrics(d Deps) string {
 			if ms.DailyLimit > 0 {
 				ratio = float64(ms.DailySent) / float64(ms.DailyLimit)
 			}
+			softRatio := 0.0
+			if ms.DailyLimit > 0 && ms.DailySoftRatioPct > 0 {
+				softRatio = float64(ms.DailySoftRatioPct) / 100
+			}
 			b.WriteString(metricInt("imtree_mail_enabled", "是否启用邮件发送", int64(enabled)))
 			b.WriteString(metricInt("imtree_mail_login_code_enabled", "是否启用邮箱验证码登录", int64(loginEnabled)))
 			b.WriteString(metricInt("imtree_mail_daily_limit", "全局每日邮件发送上限(0=不限)", ms.DailyLimit))
 			b.WriteString(metricInt("imtree_mail_daily_sent", "今日已成功发送邮件数", ms.DailySent))
 			b.WriteString(metricInt("imtree_mail_daily_failed", "今日发送失败邮件数", ms.DailyFailed))
 			b.WriteString(metricFloat("imtree_mail_daily_usage_ratio", "每日邮件额度使用率", ratio))
+			b.WriteString(metricFloat("imtree_mail_daily_soft_ratio", "每日邮件软降级阈值比例(0=不启用)", softRatio))
 			b.WriteString("# HELP imtree_mail_send_total 邮件发送次数\n# TYPE imtree_mail_send_total counter\n")
 			fmt.Fprintf(&b, "imtree_mail_send_total{result=\"ok\"} %d\n", ms.SendOK)
 			fmt.Fprintf(&b, "imtree_mail_send_total{result=\"fail\"} %d\n", ms.SendFail)

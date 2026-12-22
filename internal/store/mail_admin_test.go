@@ -611,3 +611,19 @@ func TestCancelMailSend(t *testing.T) {
 		t.Fatalf("已 sent 的行不应被 CancelMailSend 删除,实际 %d 行", n)
 	}
 }
+
+func TestSoftThreshold(t *testing.T) {
+	cases := []struct {
+		limit, ratioPct, want int
+	}{
+		{1, 80, 1},
+		{200, 80, 160},
+		{0, 80, 0},
+		{100, 0, 0},
+	}
+	for _, tc := range cases {
+		if got := SoftThreshold(tc.limit, tc.ratioPct); got != tc.want {
+			t.Errorf("SoftThreshold(%d, %d)=%d, want %d", tc.limit, tc.ratioPct, got, tc.want)
+		}
+	}
+}

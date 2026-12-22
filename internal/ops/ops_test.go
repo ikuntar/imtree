@@ -75,7 +75,7 @@ func TestRenderMailMetrics(t *testing.T) {
 		MailStats: func(context.Context) *MailStats {
 			return &MailStats{
 				Enabled: true, LoginCodeEnabled: true,
-				DailyLimit: 100, DailySent: 25, DailyFailed: 3,
+				DailyLimit: 100, DailySent: 25, DailyFailed: 3, DailySoftRatioPct: 80,
 				SendOK: 22, SendFail: 3,
 				QuotaBlocked: map[string]int64{
 					"daily_hard": 2, "daily_soft": 4, "per_email_daily": 5, "per_invite": 7,
@@ -94,6 +94,7 @@ func TestRenderMailMetrics(t *testing.T) {
 		"imtree_mail_daily_sent 25",
 		"imtree_mail_daily_failed 3",
 		"imtree_mail_daily_usage_ratio 0.25",
+		"imtree_mail_daily_soft_ratio 0.8",
 		"# TYPE imtree_mail_send_total counter",
 		`imtree_mail_send_total{result="ok"} 22`,
 		`imtree_mail_send_total{result="fail"} 3`,
@@ -117,6 +118,7 @@ func TestRenderMailMetrics(t *testing.T) {
 	out = RenderMetrics(d)
 	for _, want := range []string{
 		"imtree_mail_daily_usage_ratio 0\n",
+		"imtree_mail_daily_soft_ratio 0\n",
 		`imtree_mail_send_total{result="ok"} 0`,
 		`imtree_mail_send_total{result="fail"} 0`,
 		`imtree_mail_quota_blocked_total{reason="daily_hard"} 0`,

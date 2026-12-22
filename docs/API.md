@@ -139,7 +139,7 @@
 ```
 
 - `invite_code` 必填;归一化容忍 Crockford 大小写与分隔符。
-- `username` / `password` **必填**(注册只经邀请码建号,2026-10-21 拍板):先建 `member` 账号,再单事务核销(`invites.redeemed_by` 需要真实 user id);核销失败会回补删除本次新建账号。`username` **禁止包含 `@`**(与密码登录标识路由区分),违规 → 400 `ERR_BAD_REQUEST`。
+- `username` / `password` **必填**(注册只经邀请码建号,2026-10-21 拍板):先建 `member` 账号,再单事务核销(`invites.redeemed_by` 需要真实 user id);核销失败会回补删除本次新建账号。`username` **禁止包含 `@`**(与密码登录标识路由区分),且**禁止为 32 位十六进制**(大小写均拒,保留给用户 ID),违规 → 400 `ERR_BAD_REQUEST`。
 - `email` / `email_code` **选填**,但须**成对提交**(只给其一 → 400 `ERR_BAD_REQUEST`):`email` 去首尾空白并转小写;填了必验 `purpose="register"` 的 6 位邮箱验证码(经 `POST /v1/auth/email-code` 获取;不存在/过期/已消费/超尝试次数 → **401 `ERR_NOT_AUTHENTICATED`**);不填则账号邮箱未绑定(空串)。
 - 邮箱重名(已被其他用户绑定)→ **409 `ERR_CONFLICT`**(部分唯一索引 `ux_users_email`)。
 - **已移除「只核销不建号」模式**:该模式核销记录无主体(FK 必失败),现直接 400 `ERR_BAD_REQUEST`。
@@ -157,7 +157,7 @@
 
 | 状态 | 码 | 场景 |
 |---|---|---|
-| 400 | `ERR_BAD_REQUEST` | JSON 非法/未知字段/缺 `invite_code`/用户名口令只给一个/`username` 含 `@`/`email` 与 `email_code` 不成对;以及**不存在、过期、用完、已吊销、字符非法**统一此响应 |
+| 400 | `ERR_BAD_REQUEST` | JSON 非法/未知字段/缺 `invite_code`/用户名口令只给一个/`username` 含 `@` 或为 32 位十六进制/`email` 与 `email_code` 不成对;以及**不存在、过期、用完、已吊销、字符非法**统一此响应 |
 | 401 | `ERR_NOT_AUTHENTICATED` | `email_code` 无效、过期、已消费或超过尝试次数 |
 | 409 | `ERR_CONFLICT` | 用户名或邮箱已被占用 |
 | 429 | `ERR_RATE_LIMITED` | 固定键限速 |
@@ -245,13 +245,13 @@
 { "name": "alice", "password": "…", "role": "member", "email": "alice@example.com" }
 ```
 
-- `name` / `password` 必填;`name` 禁止包含 `@`;`role` 省略时 `member`,只接受 `admin|member`。
+- `name` / `password` 必填;`name` 禁止包含 `@`,且禁止为 32 位十六进制(大小写均拒,保留给用户 ID),违规 → 400 `ERR_BAD_REQUEST`;`role` 省略时 `member`,只接受 `admin|member`。
 - `email` 可选:省略/空串 = 未绑定;非空时去首尾空白并转小写,格式非法 → 400;已被其他用户占用 → 409 `ERR_CONFLICT`(部分唯一索引 `ux_users_email`)。
 - 口令以 argon2id 编码存储。
 
 响应 `200`:`{ "user_id": "…" }`
 
-错误:400(字段非法);401;403;**409 `ERR_CONFLICT`(用户名或邮箱已存在)**;429;500(落库失败)。用户名唯一由 `users.name` 的 UNIQUE 索引保证(2026-10-21 拍板,G-17),重名直接 409,不会建出同名账号。
+错误:400(字段非法,含 `name` 含 `@` 或为 32 位十六进制);401;403;**409 `ERR_CONFLICT`(用户名或邮箱已存在)**;429;500(落库失败)。用户名唯一由 `users.name` 的 UNIQUE 索引保证(2026-10-21 拍板,G-17),重名直接 409,不会建出同名账号。
 
 ### 1.7 POST `/v1/admin/convs` — 管理员建会话 [EXT]
 

@@ -18,6 +18,7 @@ import (
 	"imtree/internal/audit"
 	"imtree/internal/auth"
 	"imtree/internal/mail"
+	"imtree/internal/store"
 )
 
 // adminMailUsage 今日发信用量视图(day_utc 对齐 mail_send_log 日键)。
@@ -55,7 +56,7 @@ func (h *Handler) buildAdminMailResponse(ctx context.Context, view mail.ConfigVi
 		}
 	}
 	softDegraded := view.DailyLimit > 0 && view.DailySoftRatioPct > 0 &&
-		sentToday >= int64((view.DailyLimit*view.DailySoftRatioPct)/100)
+		sentToday >= int64(store.SoftThreshold(view.DailyLimit, view.DailySoftRatioPct))
 	return adminMailView{
 		ConfigView: view,
 		Usage: adminMailUsage{
