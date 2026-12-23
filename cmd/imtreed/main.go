@@ -856,6 +856,20 @@ func run() error {
 		}
 	}()
 
+	// 内置资源节点(config.node,可选):与云节点同进程的局域网资源节点。
+	// 复用 internal/noded + sharewebdav,经本机 :8445 mTLS 走标准 SVC_REG 注册,
+	// 不绕过隧道/注册表;节点监听就绪后才启动(避免启动瞬间退避重试)。
+	var stopEmbeddedNode func()
+	if cfg.Node.Enabled {
+		en, eerr := startEmbeddedNode(ctx, cfg, db, ca, logger)
+		if eerr != nil {
+			return fmt.Errorf("启动内置资源节点: %w", eerr)
+		}
+		stopEmbeddedNode = en.Stop
+		// 兜底:错误分支提前 return 时也先停内置节点再关 store(正常路径已显式停过,Stop 幂等).
+		defer stopEmbeddedNode()
+	}
+
 	// ---- 5. 优雅退出:SIGINT/SIGTERM → 关 HTTP → 取消 ctx → 关 store ----
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -869,6 +883,9 @@ func run() error {
 
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout())
 	defer shutCancel()
+	if stopEmbeddedNode != nil {
+		stopEmbeddedNode() // 先停内置节点(取消隧道/WebDAV 并等待),避免关闭监听期间反复重连
+	}
 	_ = nodeLn.Close() // 停收新节点隧道
 	nodeMu.Lock()
 	nodeClosed = true

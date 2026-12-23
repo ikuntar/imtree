@@ -413,6 +413,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: mail.tls_mode=none 仅允许回环主机(127.0.0.1/localhost/::1),实际 %q", c.Mail.Host)
 		}
 	}
+	if err := validateEmbeddedNode(&c.Node); err != nil {
+		return err
+	}
 	return nil
 }
 

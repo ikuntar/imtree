@@ -63,12 +63,54 @@ type Config struct {
 	Mail           Mail     `json:"mail"`       // 验证码/通知邮件发送(Task 2A)
 	Shutdown       Duration `json:"shutdown_timeout"`
 
+	// Node 内置资源节点(同机模式;config.json "node" 节):imtreed 进程内起
+	// noded.NodeCore,经本机 mTLS 节点口走标准协议注册/桥接;默认关闭。
+	// 远程局域网主机仍用独立 imtree-node + node.json。
+	Node EmbeddedNode `json:"node"`
+
 	// NodeServiceBinds 节点侧「服务 → 绑定会话」配置(节点程序读,imtreed 不使用):
 	// map[service_id]conv_id,如 {"node:webdav":"c-xxxx"}。命中的服务在 SVC_REG
 	// 条目里带 v1.1 可选字段 bind_conv(该会话成员即可连接);缺省/空值=不绑会话,
 	// 与 v1 行为完全一致。环境变量 IMTREE_SVC_BINDS(同形 JSON)可整体覆盖。
 	// 仅影响节点进程装配(见 internal/noded),不进任何鉴权判定。
 	NodeServiceBinds map[string]string `json:"node_service_binds,omitempty"`
+}
+
+// EmbeddedNode 内置资源节点配置(config.json "node" 节,默认关闭)。
+//   - Enabled=true 时 imtreed 同进程起 noded.NodeCore:自动签发节点客户端证书,
+//     经本机 node_addr 走 mTLS/标准隧道协议注册服务与共享目录;
+//   - Username/Password 留空 → 自动维护内部账号(users.name=imtree-node),每次启动
+//     刷新随机口令;填写则使用既有账号(services 属主=该账号,需先建号);
+//   - Services:service_id → 本地 host:port;WebDAV.Root 非空额外自动起内置
+//     sharewebdav 并注册 node:webdav;
+//   - SVCLan 按服务 opt-in 同局域网直传地址(不配=direct_hint=relay 走云端中继);
+//   - Shares 声明共享目录元数据;SvcBinds 声明服务绑群(可空)。
+type EmbeddedNode struct {
+	Enabled  bool              `json:"enabled"`
+	ID       string            `json:"id,omitempty"`
+	Username string            `json:"username,omitempty"`
+	Password string            `json:"password,omitempty"`
+	Services map[string]string `json:"services,omitempty"`
+	SVCLan   map[string]string `json:"svc_lan_map,omitempty"`
+	SvcBinds map[string]string `json:"svc_binds,omitempty"`
+	Shares   []EmbeddedShare   `json:"shares,omitempty"`
+	WebDAV   *EmbeddedWebDAV   `json:"webdav,omitempty"`
+}
+
+// EmbeddedShare 内置节点声明的一条共享目录元数据(实际文件访问由 WebDAV.Root 提供)。
+type EmbeddedShare struct {
+	Name     string `json:"name"`
+	Path     string `json:"path,omitempty"`
+	BindConv string `json:"bind_conv,omitempty"`
+}
+
+// EmbeddedWebDAV 内置共享目录 WebDAV 服务设置(零鉴权:访问控制在流平面)。
+// 默认只绑回环;非回环绑定必须显式 AllowNonLoopback=true(与 imtree-node 同边界)。
+type EmbeddedWebDAV struct {
+	Root             string `json:"root"`
+	Addr             string `json:"addr,omitempty"`
+	ReadOnly         bool   `json:"read_only,omitempty"`
+	AllowNonLoopback bool   `json:"allow_nonloopback,omitempty"`
 }
 
 // Disk —— PARAMS Q14 水位阈值:75 提示 / 85(或<4G)预测告警 /

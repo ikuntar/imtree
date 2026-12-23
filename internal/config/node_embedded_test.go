@@ -1,0 +1,127 @@
+// node_embedded_test.go:config.json "node" 节(内置资源节点)解析与校验回归。
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestLoadEmbeddedNodeConfig 文件解析 + 默认值(未配 id → embedded;webdav.addr 默认回环).
+func TestLoadEmbeddedNodeConfig(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("IMTREE_DATA_DIR", dir)
+	t.Setenv("IMTREE_LISTEN_ADDR", "")
+	t.Setenv("IMTREE_SVC_BINDS", "")
+	path := filepath.Join(dir, "config.json")
+	body := `{
+	  "node": {
+	    "enabled": true,
+	    "services": {"node:echo": "127.0.0.1:9000"},
+	    "svc_lan_map": {"node:echo": "192.168.1.10:9000"},
+	    "svc_binds": {"node:echo": "c-1"},
+	    "shares": [{"name": "docs", "path": "/srv/docs", "bind_conv": "c-2"}],
+	    "webdav": {"root": "/srv/dav", "read_only": true}
+	  }
+	}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	nd := c.Node
+	if !nd.Enabled || nd.ID != "embedded" {
+		t.Fatalf("node.enabled/id = %v/%q,期望 true/embedded", nd.Enabled, nd.ID)
+	}
+	if got := nd.Services["node:echo"]; got != "127.0.0.1:9000" {
+		t.Fatalf("services[node:echo] = %q", got)
+	}
+	if got := nd.SVCLan["node:echo"]; got != "192.168.1.10:9000" {
+		t.Fatalf("svc_lan_map[node:echo] = %q", got)
+	}
+	if got := nd.SvcBinds["node:echo"]; got != "c-1" {
+		t.Fatalf("svc_binds[node:echo] = %q", got)
+	}
+	if len(nd.Shares) != 1 || nd.Shares[0].Name != "docs" || nd.Shares[0].Path != "/srv/docs" || nd.Shares[0].BindConv != "c-2" {
+		t.Fatalf("shares = %+v", nd.Shares)
+	}
+	if nd.WebDAV == nil || nd.WebDAV.Root != "/srv/dav" || !nd.WebDAV.ReadOnly || nd.WebDAV.Addr != "127.0.0.1:0" {
+		t.Fatalf("webdav = %+v", nd.WebDAV)
+	}
+	if Default().Node.Enabled {
+		t.Fatal("默认配置不应启用内置节点")
+	}
+}
+
+// TestEmbeddedNodeValidate 覆盖合法/非法边界(半残配置必须启动前拒绝)。
+func TestEmbeddedNodeValidate(t *testing.T) {
+	ok := func() *Config {
+		c := Default()
+		c.Node = EmbeddedNode{Enabled: true, Services: map[string]string{"node:echo": "127.0.0.1:9000"}}
+		return c
+	}
+	c := ok()
+	if err := c.Validate(); err != nil {
+		t.Fatalf("合法内置节点配置应通过: %v", err)
+	}
+	if c.Node.ID != "embedded" {
+		t.Fatalf("空 id 应归一为 embedded,实际 %q", c.Node.ID)
+	}
+	if c.Node.Services["node:echo"] != "127.0.0.1:9000" {
+		t.Fatalf("services 归一后丢失: %+v", c.Node.Services)
+	}
+
+	bad := []struct {
+		name string
+		mut  func(*Config)
+		want string
+	}{
+		{"非法 id 字符", func(c *Config) { c.Node.ID = "bad id" }, "node.id"},
+		{"只配 username", func(c *Config) { c.Node.Username = "u" }, "username"},
+		{"只配 password", func(c *Config) { c.Node.Password = "p" }, "username"},
+		{"无服务无共享", func(c *Config) { c.Node.Services = nil }, "未配置"},
+		{"服务地址为空", func(c *Config) { c.Node.Services = map[string]string{"node:x": " "} }, "本地地址为空"},
+		{"共享 name 为空", func(c *Config) { c.Node.Shares = []EmbeddedShare{{Name: " "}} }, "name 为空"},
+		{"共享重名", func(c *Config) {
+			c.Node.Shares = []EmbeddedShare{{Name: "a"}, {Name: "a"}}
+		}, "重复 name"},
+		{"webdav 空 root", func(c *Config) { c.Node.WebDAV = &EmbeddedWebDAV{} }, "webdav.root"},
+		{"webdav 非法 addr", func(c *Config) {
+			c.Node.WebDAV = &EmbeddedWebDAV{Root: "/srv/d", Addr: "bad"}
+		}, "webdav.addr"},
+		{"webdav 非回环未 opt-in", func(c *Config) {
+			c.Node.WebDAV = &EmbeddedWebDAV{Root: "/srv/d", Addr: "0.0.0.0:8080"}
+		}, "allow_nonloopback"},
+		{"webdav 空 host 未 opt-in", func(c *Config) {
+			c.Node.WebDAV = &EmbeddedWebDAV{Root: "/srv/d", Addr: ":8080"}
+		}, "allow_nonloopback"},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			c := ok()
+			tc.mut(c)
+			err := c.Validate()
+			if err == nil {
+				t.Fatalf("期望校验失败(%s),实际通过", tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("错误 %q 未包含 %q", err.Error(), tc.want)
+			}
+		})
+	}
+
+	// 非回环 WebDAV 显式 opt-in 可通过;未启用时字段不校验。
+	c = ok()
+	c.Node.WebDAV = &EmbeddedWebDAV{Root: "/srv/d", Addr: "0.0.0.0:8080", AllowNonLoopback: true}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("显式 opt-in 的非回环 WebDAV 应通过: %v", err)
+	}
+	c = Default()
+	c.Node = EmbeddedNode{Enabled: false, Username: "only-user", WebDAV: &EmbeddedWebDAV{}}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("未启用时不应校验 node 节: %v", err)
+	}
+}

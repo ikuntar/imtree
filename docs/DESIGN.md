@@ -105,6 +105,7 @@ system_settings(key,value_json,updated_by,updated_at) · mail_send_log(id,day_ut
 | 引擎库化(2026-10-21/22 拍板) | `internal/clid` → `pkg/imtreeclient`(StateStore/运行期映射/结构化事件/daemon 守护模式);**module 路径不改**(2026-10-22 定档:自用,前端 go.work+replace,tag 锁版本;需外地 go get 时再做全局改名)。pkg 在仓库根下可 import `internal/*`,故 frame/auth/pki 不迁移 |
 | 编辑/撤回权限(2026-10-21 拍板,G-14) | 撤回=作者或管理员;**作者撤回窗口 120 秒**,管理员不受窗口限制(治理动作落审计);**编辑仅作者**;机制沿用 PROTOCOL §4.3 墓碑原地更新(二期实现) |
 | 服务绑群(2026-10-22 拍板,协议 v1.1) | 服务可绑定会话(`SvcEntry.bind_conv`,可选字段,旧节点字节不变);该会话成员即可连接(SVC_LIST/STREAM_OPEN/代理同口径,退群即失效);绑定会话不存在时注册照常成功、绑定丢弃 |
+| 内置资源节点(2026-12-23 默认) | 同机部署在 imtreed `config.json` 增 `node` 节:进程内起 `noded.NodeCore`,自动签发节点客户端证书(CN=node.id),经本机 `node_addr` mTLS + 标准 `SVC_REG` 注册(复用 `internal/noded`/`internal/services`/`internal/sharewebdav`,不直写注册表);`username/password` 留空自动维护内部账号(`u-imtree-node`/`imtree-node`,每次启动刷新随机口令)否则复用既有账号(属主=该账号);`services`/`shares`/`webdav`(默认仅回环)按节点配置语义;`svc_lan_map` 按服务 opt-in 直传(不配=relay,同机中继仅本机回环一跳);同局域网直传仍须本地服务真的监听 LAN 地址且显式 opt-in;远程局域网主机仍用独立 `imtree-node`+`node.json`,不做云端在线编辑节点本机路径/证书 |
 | 用户名唯一(2026-10-21 拍板,G-17) | `users.name` 加 UNIQUE;建号/邀请核销重名 → 409 `ERR_CONFLICT`;存量库重名时拒绝启动并点名(改名后重启) |
 | 隧道复用 | yamux v0.1.2 over TLS1.3,显式配置(KeepAlive 15-30s/流窗口分级/流 deadline);bulk 与交互分两条 TCP;Transport 接口首字节协商预留 QUIC(quic-go 二期,需 Go≥1.24,300ms 回退) |
 | 共享目录挂载 | WebDAV 仅 Class 1+Range+ETag(不宣告锁);Windows=小客户端内置挂载为主、WebClient 映射为 fallback(.reg 包);安卓=App 内 SAF DocumentsProvider;imtree 根 CA 配对时装入系统信任根 |
