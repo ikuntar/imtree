@@ -38,15 +38,14 @@ const (
 	webdavReadyTimeout = 3 * time.Second
 )
 
-// Options 启动内置节点所需依赖(由 imtreed 装配:证书路径、本机拨号地址、凭证)。
+// Options 启动内置节点所需依赖(由 imtreed 装配:证书路径、本机拨号地址、属主)。
+// 节点身份=mTLS 客户端证书(CN=id),不再携带用户名/口令。
 type Options struct {
-	Node      config.EmbeddedNode
-	CloudAddr string // 本机节点隧道拨号地址(如 127.0.0.1:8445)
-	CAPath    string // 根 CA PEM(节点 pin 根)
-	CertFile  string // 节点客户端叶 PEM(ClientAuth)
-	KeyFile   string // 节点客户端叶私钥 PEM(0600)
-	Username  string // AUTH(password) 账号(v1 过渡,同 imtree-node)
-	Password  string
+	Node      config.EmbeddedNode // Node.Owner=解析后的真实属主 uid(启动前由 imtreed 填)
+	CloudAddr string              // 本机节点隧道拨号地址(如 127.0.0.1:8445)
+	CAPath    string              // 根 CA PEM(节点 pin 根)
+	CertFile  string              // 节点客户端叶 PEM(ClientAuth)
+	KeyFile   string              // 节点客户端叶私钥 PEM(0600)
 	Logger    *slog.Logger
 }
 
@@ -75,8 +74,9 @@ func Start(parent context.Context, opts Options) (*Node, error) {
 	if id == "" {
 		id = "embedded"
 	}
-	if opts.Username == "" || opts.Password == "" {
-		return nil, errors.New("embeddednode: Username/Password 不能为空")
+	owner := strings.TrimSpace(opts.Node.Owner)
+	if owner == "" {
+		return nil, errors.New("embeddednode: 节点资源属主 Owner 不能为空(须为真实账号 id)")
 	}
 	log := opts.Logger
 	if log == nil {
@@ -159,8 +159,7 @@ func Start(parent context.Context, opts Options) (*Node, error) {
 		CloudAddr:      opts.CloudAddr,
 		CAPath:         opts.CAPath,
 		NodeID:         id,
-		Username:       opts.Username,
-		Password:       opts.Password,
+		Owner:          owner,
 		ClientCertPath: opts.CertFile,
 		ClientKeyPath:  opts.KeyFile,
 		Services:       services,

@@ -9,7 +9,7 @@
 - **邀请制账号**:首管理员离线自举 → 管理员签发邀请码 → 成员核销建号;无公开注册。
 - **消息**:WS/裸 TCP 同一帧协议;会话内 `seq` 单调、`client_msg_id` 30 天幂等、断线补拉、已读游标(含对端已读)、群名;编辑仅作者,撤回=作者 120 秒内或管理员(墓碑原地改写)。
 - **云盘**:initiate → 分片 PUT → complete(整体 sha256)→ ready/linked;断点续传、hold 续命、GC、两档缩略图(256/1024 JPEG)。
-- **服务转发**:局域网节点出站 yamux 隧道接入;`STREAM_OPEN` 或 `GET /proxy/<service_id>/...` 七层代理;授权 = 属主 / 显式 grant / **服务绑群(`bind_conv`)** / 会话分享(`conv:` principal)/ 共享目录会话 ACL。同机部署可在 `config.json` 的 `node` 节启用**内置资源节点**(imtreed 进程内跑节点,自动签发节点证书与内部账号,免单独 `imtree-node`/`node.json`);远程局域网主机仍用独立 `imtree-node`。
+- **服务转发**:局域网节点出站 yamux 隧道接入;`STREAM_OPEN` 或 `GET /proxy/<service_id>/...` 七层代理;授权 = 属主 / 显式 grant / **服务绑群(`bind_conv`)** / 会话分享(`conv:` principal)/ 共享目录会话 ACL。同机部署可在 `config.json` 的 `node` 节启用**内置资源节点**(imtreed 进程内跑节点,自动签发节点证书、资源属主落真实账号,免单独 `imtree-node`/`node.json`);远程局域网主机仍用独立 `imtree-node`。
 - **控制面 HTTP**:会话列表(未读/对端已读/群名)、用户查找、自助建私聊(幂等)/建群、自助签发 L1、登出、CORS 白名单;独立域名前端直连即可。
 - **引擎公共包**:`pkg/imtreeclient`(桌面壳/安卓/Linux 复用):L1 登录、运行期端口映射、直传短路、WebDAV 挂载、状态持久化(重启免新 L1)、结构化事件、`imtree-cli daemon` 守护模式(unix socket / Windows 命名管道)。
 - **账号安全**:L2 access 2h + refresh 7d 滑动轮换;改密全端下线;设备列表/单设备吊销;argon2id 口令;TLS 1.3(客户端 pin 根 CA SPKI)。
@@ -207,12 +207,13 @@ store: 读 DDL db/schema.sql: no such file or directory
 
 ### 2.6 内置资源节点 `node`
 
-同机部署(云节点与资源在同一台机器)可不跑独立 `imtree-node`:在 `config.json` 写 `node` 节,imtreed 在进程内启动 `noded.NodeCore`,**自动签发节点客户端证书(CN=node.id)并经本机 `node_addr`(:8445)走 mTLS + 标准 `SVC_REG` 注册**,复用 `internal/noded`、`internal/services` 与 `internal/sharewebdav`。默认关闭(`enabled=false`)。远程局域网主机仍用独立 `imtree-node` + `node.json`(独立节点边界不变)。
+同机部署(云节点与资源在同一台机器)可不跑独立 `imtree-node`:在 `config.json` 写 `node` 节,imtreed 在进程内启动 `noded.NodeCore`,**自动签发节点客户端证书(CN=node.id)并经本机 `node_addr`(:8445)走 mTLS + 标准 `SVC_REG` 注册**,复用 `internal/noded`、`internal/services` 与 `internal/sharewebdav`。默认关闭(`enabled=false`)。**节点身份=证书,不是账号**:服务/共享归属由 `owner` 指向的真实账号决定。远程局域网主机仍用独立 `imtree-node` + `node.json`(独立节点边界不变)。
 
 ```json
 "node": {
   "enabled": true,
   "id": "embedded",
+  "owner": "u-admin",
   "services": { "node:echo": "127.0.0.1:9000" },
   "shares": [ { "name": "docs", "path": "/srv/docs" } ],
   "webdav": { "root": "/srv/dav", "addr": "127.0.0.1:0", "read_only": false }
@@ -223,7 +224,7 @@ store: 读 DDL db/schema.sql: no such file or directory
 |---|---|---|
 | `enabled` | `false` | 是否在 imtreed 进程内启动内置资源节点。 |
 | `id` | `embedded` | 节点 ID(1..64 字符,`[A-Za-z0-9._-]`);进客户端证书 CN 与 SVC_REG.node_id。 |
-| `username` / `password` | 空 | 节点 AUTH 账号。**留空**=自动维护内部账号 `users.id=u-imtree-node` / `name=imtree-node`(每次启动生成随机口令,只更新 `pass_hash`,明文只活在进程内);**填写**=使用既有账号(name 或 id 定位,启动前校验存在/未停用/口令匹配),注册的服务属主=该账号。 |
+| `owner` | 空 | 资源属主**真实账号**(用户 id 或用户名;1..128 字符)。留空取库内首个活跃 admin;不存在/已停用启动报错。服务/共享归属落该账号(`services.registered_by` / `shares.owner_id` / `nodes.owner_id`)。 |
 | `services` | 空 | `service_id → 本地 host:port` 静态服务映射;本地服务需自行监听该地址。 |
 | `svc_lan_map` | 空 | 按服务 opt-in 同局域网直传地址;`{"node:echo":"192.168.1.10:9000"}` 才通告 `direct_hint=lan`,不配=恒 `relay`。 |
 | `svc_binds` | 空 | 服务绑群(`service_id → conv_id`,v1.1 可选字段 `bind_conv`),空=不绑会话。 |
@@ -237,7 +238,8 @@ store: 读 DDL db/schema.sql: no such file or directory
 - 默认 `direct_hint=relay`:客户端经云端网关中继;内嵌节点与云同机时中继只多一段本机回环,不绕公网。
 - 要同局域网直传必须同时满足:① 本地服务**真的监听**客户端可达的 LAN 地址(WebDAV 需 `allow_nonloopback=true` + 非回环 `addr`,直传建议用固定端口而非 `:0`);② `svc_lan_map` 填该地址。否则客户端直传失败会按协议自动回落 `relay`(用户无感,只多一点中继开销)。
 - 内置节点仍是独立节点身份/隧道(不直写云端注册表),`nodes.tunnel_status`、心跳离线、节点级限速、属主归属与审计语义与独立 `imtree-node` 完全一致。
-- 自动内部账号注册的服务属主为 `imtree-node` 账号:普通账号要在 `/v1/services` 看到/使用这些服务,可配 `svc_binds` 绑到会话,或把 `node.username/password` 指向自己的既有账号(属主=该账号)。`node.password` 写在 `config.json` 时请将配置文件权限收紧为 `0600`。
+- 服务/共享跟随 `owner` 真实账号:要在 `/v1/services` 看到/使用这些服务,用属主账号登录,配 `svc_binds` 绑到会话,或把 `owner` 改为自己的账号后重启。不存在“节点账号/节点口令”,也无需在 `config.json` 写口令。
+- 独立 `imtree-node` 同理:`-owner` / `IMTREE_NODE_OWNER` / `node.json` 的 `owner` 必填(真实账号 id 或用户名),认证走节点证书 `AUTH(method=node_cert,device_id=node:<证书CN>)`;旧的 `-user`/`-pass`/`IMTREE_NODE_USER`/`IMTREE_NODE_PASS` 已移除。
 
 ### 2.7 环境变量
 

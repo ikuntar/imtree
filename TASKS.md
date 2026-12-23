@@ -113,7 +113,7 @@
 - [x] 共享目录:WebDAV 网关(sharewebdav 内置,IMTREE_WEBDAV_ROOT 一键启用;HTTP-over-stream 真链贯通)
 - [x] 流式转发(STREAM 哑管道,旅程三验)+ 带宽配额(Q15 三层限速接 DATA 路径)
 - [x] 节点共享目录声明:config 文件 `shares` / `IMTREE_NODE_SHARES` → SVC_REG.shares → 云端 shares 表;开发网关 `--with-node` 实测 node:webdav 与 docs 在线(2026-12-10)
-- [x] 内置资源节点(2026-12-23):`config.json` `node` 节在同进程起 `noded.NodeCore`(自动建/复用节点账号、签发 ClientAuth 节点证书,经本机 `:8445` mTLS 走标准 `SVC_REG`);复用 `internal/sharewebdav`(默认回环)与既有服务注册表;`svc_lan_map` 按服务 opt-in 直传,未配恒 relay(同机中继仅回环一跳);单测覆盖配置校验/账号维护/证书/协议注册(`internal/config`、`internal/embeddednode`、`cmd/imtreed`),真进程冒烟两场景通过(显式 admin 账号:节点注册/共享/HTTP+WebDAV 双服务穿流转发/优雅退出;自动内部账号 `u-imtree-node`/`imtree-node` 注册)
+- [x] 内置资源节点(2026-12-23;2026-12-24 归属修正):`config.json` `node` 节在同进程起 `noded.NodeCore`,自动签发 ClientAuth 节点证书(CN=node.id),经本机 `:8445` mTLS 走 `AUTH(method=node_cert)` + 标准 `SVC_REG`;节点身份=证书(主体 `node:<id>`),不建节点账号/口令;资源属主=`node.owner` 真实账号(缺省首个活跃 admin),经 `SVC_REG.owner` 解析落 `services.registered_by`/`shares.owner_id`/`nodes.owner_id`(migration v17);独立 `imtree-node` 同改 `-owner`/`IMTREE_NODE_OWNER` 并移除 user/pass;复用 `internal/sharewebdav`(默认回环)与既有服务注册表;`svc_lan_map` 按服务 opt-in 直传,未配恒 relay;测试覆盖配置校验/属主解析/node_cert 鉴权/owner 落库/migration v17/协议注册(`internal/config`、`internal/embeddednode`、`cmd/imtreed`、`internal/api`、`internal/store`、`cmd/imtree-node`)、全量 `go test ./...` 通过
 
 ## P3 消费件(进行中)
 - [x] 小客户端 imtree-cli:L1 口令委托、服务表输出、本地端口映射(旅程一真链贯通 2026-10-13)

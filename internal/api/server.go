@@ -8,6 +8,7 @@ import (
 	"log"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -341,10 +342,6 @@ func (srv *Server) handleAuth(sess *Session, f *frame.Frame) {
 		sess.Enqueue(errFromCode(ErrProtocolStateCode, "连接已鉴权,禁止重复 AUTH", f.RID))
 		return
 	}
-	if srv.auth == nil {
-		sess.Enqueue(errFromCode(ErrInternalCode, "服务端未配置鉴权面", f.RID))
-		return
-	}
 	var p frame.AuthPayload
 	if err := f.DecodeJSON(&p); err != nil {
 		sess.Enqueue(errFromCode(ErrBadFrameCode, err.Error(), f.RID))
@@ -353,6 +350,15 @@ func (srv *Server) handleAuth(sess *Session, f *frame.Frame) {
 	if err := p.Validate(); err != nil {
 		code, msg := authErrToCode(err)
 		sess.Enqueue(errFromCode(code, msg, f.RID))
+		return
+	}
+	// 节点证书鉴权(§3.3):mTLS 通道已证明节点身份,不走口令鉴权面/限速桶。
+	if *p.Method == "node_cert" {
+		srv.handleNodeCertAuth(sess, &p, f.RID)
+		return
+	}
+	if srv.auth == nil {
+		sess.Enqueue(errFromCode(ErrInternalCode, "服务端未配置鉴权面", f.RID))
 		return
 	}
 	// 限速闸(接线① + M-2 修复):AUTH 前按双键(IP 主 + device_id 辅)Allow;
@@ -388,9 +394,50 @@ func (srv *Server) handleAuth(sess *Session, f *frame.Frame) {
 			srv.limiter.ReportSuccess(ratelimit.KindLogin, key)
 		}
 	}
-	// 已认证:actor=user:<uid>(schema 语义,Q9)。
-	srv.auditLogin(audit.UserActor(res.UserID), ActionLoginOk)
+	srv.finishAuth(sess, &p, res, f.RID)
+}
 
+// handleNodeCertAuth 节点证书鉴权(PROTOCOL §3.3):只接受经 mTLS 节点口
+// (:8445)校验过客户端证书的连接;证书 CN 即节点 ID,主体 node:<CN>,
+// 不依赖 users 账号/口令;device_id 固定 node:<CN>。
+func (srv *Server) handleNodeCertAuth(sess *Session, p *frame.AuthPayload, rid uint32) {
+	cn := sess.NodeCN()
+	if cn == "" {
+		srv.auditLogin(audit.IPActor(sess.RemoteIP()), audit.ActionLoginFail)
+		sess.Enqueue(errFromCode(ErrNotAuthenticated,
+			"node_cert 仅允许经 mTLS 节点口(:8445)接入", rid))
+		return
+	}
+	if strings.TrimSpace(cn) != cn || strings.ContainsAny(cn, " 	\r\n\x00") {
+		srv.auditLogin(audit.IPActor(sess.RemoteIP()), audit.ActionLoginFail)
+		sess.Enqueue(errFromCode(ErrNotAuthenticated, "节点证书 CN 非法", rid))
+		return
+	}
+	wantDev := "node:" + cn
+	if p.DeviceID == nil || *p.DeviceID != wantDev {
+		srv.auditLogin(audit.IPActor(sess.RemoteIP()), audit.ActionLoginFail)
+		sess.Enqueue(errFromCode(ErrScopeDenied,
+			"node_cert 的 device_id 必须为 "+wantDev, rid))
+		return
+	}
+	// AUTH_OK.expires_at 必填;节点会话生命周期=隧道连接本身(不作过期驱逐)。
+	exp := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	res := &AuthenticateResult{
+		AuthResult: AuthResult{UserID: "node:" + cn, ExpiresAt: exp},
+		OK:         &frame.AuthOKPayload{ExpiresAt: &exp},
+	}
+	srv.finishAuth(sess, p, res, rid)
+}
+
+// finishAuth 鉴权成功公共收尾:审计 → 设 agent scope → markAuthed →
+// 注册表登记/顶号 → 回 AUTH_OK。
+func (srv *Server) finishAuth(sess *Session, p *frame.AuthPayload, res *AuthenticateResult, rid uint32) {
+	if strings.HasPrefix(res.UserID, "node:") {
+		srv.auditLoginTarget(audit.NodeActor(sess.NodeCN()), ActionLoginOk, "node")
+	} else {
+		// 已认证:actor=user:<uid>(schema 语义,Q9)。
+		srv.auditLogin(audit.UserActor(res.UserID), ActionLoginOk)
+	}
 	sess.setAgentScopes(res.IsAgent, res.Scopes)
 	sess.markAuthed(res.UserID, *p.DeviceID, res.DevicePubkey)
 	if rlc, ok := sess.conn.(readLimitConn); ok {
@@ -402,7 +449,7 @@ func (srv *Server) handleAuth(sess *Session, f *frame.Frame) {
 		// closeAfter = 先入队帧再调度关闭,保证帧写在线上)。
 		old.closeAfter(errFromCode(ErrSessionSuperseded, "同 device_id 新会话接管(§3.4)", 0))
 	}
-	sess.Enqueue(frame.MustJSONFrame(frame.TypeAuthOK, f.RID, authOKPayload(srv, sess, res)))
+	sess.Enqueue(frame.MustJSONFrame(frame.TypeAuthOK, rid, authOKPayload(srv, sess, res)))
 }
 
 // authOKPayload 组装 AUTH_OK:优先用 auth 实现自填的 OK;缺失的必填字段

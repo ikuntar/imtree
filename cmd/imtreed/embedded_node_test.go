@@ -1,4 +1,4 @@
-// embedded_node_test.go:内置节点启动装配的单元回归(凭证解析/账号维护/证书签发/拨号地址)。
+// embedded_node_test.go:内置节点启动装配的单元回归(属主解析/证书签发/拨号地址)。
 package main
 
 import (
@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"imtree/internal/auth"
 	"imtree/internal/config"
 	"imtree/internal/pki"
 )
@@ -42,99 +41,45 @@ func TestEmbeddedNodeDialAddr(t *testing.T) {
 	}
 }
 
-// TestProvisionEmbeddedNodeAccount 自动内部账号:建号/刷新随机口令/停用拒绝/占用拒绝。
-func TestProvisionEmbeddedNodeAccount(t *testing.T) {
+// TestResolveEmbeddedNodeOwner 节点属主解析:显式 id/用户名/停用/不存在 + 缺省首个活跃 admin。
+func TestResolveEmbeddedNodeOwner(t *testing.T) {
 	db := newBootstrapTestDB(t)
 	ctx := context.Background()
 
-	user, pass1, err := provisionEmbeddedNodeAccount(ctx, db)
-	if err != nil {
-		t.Fatalf("首次 provision: %v", err)
+	// 库内无 admin:留空必须明确失败(提示初始化或显式 owner)。
+	if _, err := resolveEmbeddedNodeOwner(ctx, db, ""); err == nil || !strings.Contains(err.Error(), "无活跃 admin") {
+		t.Fatalf("无 admin 且未配 owner 应报错,实际 %v", err)
 	}
-	if user != embeddedNodeAccountName || len(pass1) < 32 {
-		t.Fatalf("账号/口令形态不符: user=%q passlen=%d", user, len(pass1))
-	}
-	var (
-		name, role, hash string
-		disabled         int
-	)
-	if err := db.QueryRow(ctx,
-		`SELECT name, role, pass_hash, COALESCE(disabled,0) FROM users WHERE id=?`,
-		embeddedNodeAccountID).Scan(&name, &role, &hash, &disabled); err != nil {
-		t.Fatalf("读内部账号: %v", err)
-	}
-	if name != embeddedNodeAccountName || role != "member" || disabled != 0 {
-		t.Fatalf("内部账号行不符: name=%q role=%q disabled=%d", name, role, disabled)
-	}
-	if !auth.VerifyPasswordHash(hash, pass1) {
-		t.Fatal("内部账号哈希无法用返回口令校验")
-	}
-
-	// 二次启动:刷新口令(旧口令失效),不重复建号。
-	_, pass2, err := provisionEmbeddedNodeAccount(ctx, db)
-	if err != nil {
-		t.Fatalf("二次 provision: %v", err)
-	}
-	if pass2 == pass1 {
-		t.Fatal("每次启动应刷新随机口令")
-	}
-	if err := db.QueryRow(ctx, `SELECT pass_hash FROM users WHERE id=?`, embeddedNodeAccountID).Scan(&hash); err != nil {
-		t.Fatal(err)
-	}
-	if !auth.VerifyPasswordHash(hash, pass2) || auth.VerifyPasswordHash(hash, pass1) {
-		t.Fatal("二次启动应只接受新口令")
-	}
-	var n int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE id=?`, embeddedNodeAccountID).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("内部账号应恰 1 行: n=%d err=%v", n, err)
-	}
-
-	// 内部账号被停用 → 拒绝启动(由人决定恢复或改配）。
-	if _, err := db.ExecRaw(ctx, `UPDATE users SET disabled=1 WHERE id=?`, embeddedNodeAccountID); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := provisionEmbeddedNodeAccount(ctx, db); err == nil || !strings.Contains(err.Error(), "停用") {
-		t.Fatalf("停用的内部账号应报错,实际 %v", err)
-	}
-	// 保留 id 被他人占用 → 拒绝启动。
-	if _, err := db.ExecRaw(ctx, `UPDATE users SET name='someone-else' WHERE id=?`, embeddedNodeAccountID); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := provisionEmbeddedNodeAccount(ctx, db); err == nil || !strings.Contains(err.Error(), "占用") {
-		t.Fatalf("保留 id 被占用应报错,实际 %v", err)
-	}
-}
-
-// TestVerifyEmbeddedNodeAccount 显式节点账号:存在/口令/停用/不存在四条路径。
-func TestVerifyEmbeddedNodeAccount(t *testing.T) {
-	db := newBootstrapTestDB(t)
-	ctx := context.Background()
-	hash, err := auth.HashPassword("nodepw-123")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// 种子:停用 admin(更早)、活跃 member、活跃 admin u-admin、第二活跃 admin。
 	if _, err := db.ExecRaw(ctx,
-		`INSERT INTO users(id,name,pass_hash,role,disabled,created_at) VALUES('u-node','nodeagent',?,'member',0,1)`,
-		hash); err != nil {
+		`INSERT INTO users(id,name,pass_hash,role,disabled,created_at) VALUES
+		 ('u-dead','dead-admin','x','admin',1,1),
+		 ('u-owner','owner','x','member',0,5),
+		 ('u-admin','admin','x','admin',0,10),
+		 ('u-admin2','admin2','x','admin',0,20)`); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyEmbeddedNodeAccount(ctx, db, "nodeagent", "nodepw-123"); err != nil {
-		t.Fatalf("正确账号口令应通过: %v", err)
+	// 留空 → 首个活跃 admin(跳过停用 admin 与普通 member)。
+	if got, err := resolveEmbeddedNodeOwner(ctx, db, "  "); err != nil || got != "u-admin" {
+		t.Fatalf("默认属主 = (%q, %v),期望 u-admin", got, err)
 	}
-	if err := verifyEmbeddedNodeAccount(ctx, db, "u-node", "nodepw-123"); err != nil {
-		t.Fatalf("按用户 id 也应定位: %v", err)
+	for _, tc := range []struct{ ident, want string }{
+		{"u-owner", "u-owner"},      // 用户 id
+		{"owner", "u-owner"},        // 用户名
+		{"admin", "u-admin"},        // 用户名命中 admin
+		{"user:u-owner", "u-owner"}, // 带 user: 前缀
+		{" u-admin2 ", "u-admin2"},  // 去空白
+	} {
+		got, err := resolveEmbeddedNodeOwner(ctx, db, tc.ident)
+		if err != nil || got != tc.want {
+			t.Errorf("resolve(%q) = (%q, %v),期望 %q", tc.ident, got, err, tc.want)
+		}
 	}
-	if err := verifyEmbeddedNodeAccount(ctx, db, "nodeagent", "wrong"); err == nil || !strings.Contains(err.Error(), "不匹配") {
-		t.Fatalf("错口令应报错,实际 %v", err)
-	}
-	if err := verifyEmbeddedNodeAccount(ctx, db, "ghost", "x"); err == nil || !strings.Contains(err.Error(), "不存在") {
-		t.Fatalf("不存在账号应报错,实际 %v", err)
-	}
-	if _, err := db.ExecRaw(ctx, `UPDATE users SET disabled=1 WHERE id='u-node'`); err != nil {
-		t.Fatal(err)
-	}
-	if err := verifyEmbeddedNodeAccount(ctx, db, "nodeagent", "nodepw-123"); err == nil || !strings.Contains(err.Error(), "停用") {
-		t.Fatalf("停用账号应报错,实际 %v", err)
+	for _, ident := range []string{"ghost", "u-dead", "dead-admin"} {
+		if _, err := resolveEmbeddedNodeOwner(ctx, db, ident); err == nil ||
+			!strings.Contains(err.Error(), "不存在或已停用") {
+			t.Errorf("无效属主 %q 应明确报错,实际 %v", ident, err)
+		}
 	}
 }
 

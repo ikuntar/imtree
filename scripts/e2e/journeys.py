@@ -91,8 +91,7 @@ def start_node():
         "IMTREE_CLOUD_ADDR": "127.0.0.1:%d" % PORTS["node"],
         "IMTREE_CA": os.path.join(BASE, "data", "pki", "root_ca.crt"),
         "IMTREE_NODE_ID": "n1",
-        "IMTREE_NODE_USER": "nodeagent",
-        "IMTREE_NODE_PASS": "nodepw",
+        "IMTREE_NODE_OWNER": "nodeagent",  # 资源属主=真实账号(id 或用户名);节点走 mTLS 证书,无节点口令
         "IMTREE_WEBDAV_ROOT": share,
         "IMTREE_WEBDAV_ADDR": "127.0.0.1:18099",  # 直传用固定口(lan 指向它)
         "IMTREE_SVC_LAN_MAP": "node:webdav=127.0.0.1:18099",

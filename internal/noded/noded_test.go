@@ -157,8 +157,7 @@ func newTestNode(cloudAddr string, services map[string]string) *NodeCore {
 	return &NodeCore{
 		CloudAddr: cloudAddr,
 		NodeID:    "n-test",
-		Username:  "svc-node",
-		Password:  "pw",
+		Owner:     "svc-node",
 		Services:  services,
 		Logger:    discardLogger(),
 		testDial: func(ctx context.Context) (net.Conn, error) {
@@ -341,7 +340,7 @@ func TestSvcRegLANAnnouncement(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			node := &NodeCore{
 				NodeID:   "n-test",
-				Username: "svc-node", Password: "pw",
+				Owner:    "svc-node",
 				Services: map[string]string{"node:a": "127.0.0.1:1", "node:b": "127.0.0.1:2"},
 				SVCLan:   tc.svcLan,
 				LANAddr:  "192.168.9.9:9999", // 兼容字段:不应再直接进 Node.lan

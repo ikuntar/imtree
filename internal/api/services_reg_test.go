@@ -70,6 +70,25 @@ func (s *svcRegShim) UpsertNodeServices(ctx context.Context, nodeID, registeredB
 	return s.db.UpsertNodeServices(ctx, nodeID, registeredBy, specs, now)
 }
 
+// ResolveActiveUser 属主标识解析转发(节点注册 owner → 活跃真实账号)。
+func (s *svcRegShim) ResolveActiveUser(ctx context.Context, ident string) (string, bool, error) {
+	return s.db.ResolveActiveUser(ctx, ident)
+}
+
+// SetNodeOwner 节点属主落库转发(nodes.owner_id)。
+func (s *svcRegShim) SetNodeOwner(ctx context.Context, nodeID, ownerID string) error {
+	return s.db.SetNodeOwner(ctx, nodeID, ownerID)
+}
+
+// UpsertNodeShares 共享目录声明确实落库(owner_id 归真实属主)。
+func (s *svcRegShim) UpsertNodeShares(ctx context.Context, nodeID, ownerID string, shares []ShareDecl) error {
+	specs := make([]store.ShareSpec, 0, len(shares))
+	for _, sh := range shares {
+		specs = append(specs, store.ShareSpec{Name: sh.Name, Path: sh.Path, BindConv: sh.BindConv})
+	}
+	return s.db.UpsertNodeShares(ctx, nodeID, ownerID, specs)
+}
+
 // newSvcRegDB 临时库 + 种子用户(services.registered_by 外键)。
 func newSvcRegDB(t *testing.T) *store.DB {
 	t.Helper()
@@ -109,7 +128,7 @@ func TestPersistNodeRegistrationWritesServices(t *testing.T) {
 			RequiredScope: "svc:connect", Access: "auth", DirectHint: "lan", Desc: "网页"},
 		{ID: "node:dns", Name: "dns", Proto: "udp", Node: map[string]any{"addr": "10.0.0.5:53"}},
 	}}
-	srv.persistNodeRegistration(p, "user:u1")
+	srv.persistNodeRegistration(p, "user:u1", "u1")
 
 	var n int
 	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM services WHERE node_id='n1'`).Scan(&n); err != nil {
@@ -144,7 +163,7 @@ func TestPersistNodeRegistrationWritesServices(t *testing.T) {
 	p2 := &frame.SvcRegPayload{NodeID: &nodeID, Services: []frame.SvcEntry{
 		{ID: "node:web", Name: "web", Proto: "http", Node: map[string]any{"lan": "10.0.0.5:8080"}},
 	}}
-	srv.persistNodeRegistration(p2, "user:u1")
+	srv.persistNodeRegistration(p2, "user:u1", "u1")
 	var removed sql.NullInt64
 	if err := db.QueryRow(ctx, `SELECT removed_at FROM services WHERE id='node:dns'`).Scan(&removed); err != nil {
 		t.Fatal(err)

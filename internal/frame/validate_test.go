@@ -166,6 +166,15 @@ func TestFrameValidateRequiredFields(t *testing.T) {
 		{"SVC_REG node_id 空串", func() error {
 			return (&SvcRegPayload{NodeID: sptr("")}).Validate()
 		}, ErrBadFrame},
+		{"SVC_REG owner 合法", func() error {
+			return (&SvcRegPayload{NodeID: sptr("n1"), Owner: "u-owner"}).Validate()
+		}, nil},
+		{"SVC_REG owner 过长", func() error {
+			return (&SvcRegPayload{NodeID: sptr("n1"), Owner: strings.Repeat("a", 129)}).Validate()
+		}, ErrBadFrame},
+		{"SVC_REG owner 含控制符", func() error {
+			return (&SvcRegPayload{NodeID: sptr("n1"), Owner: "u\nowner"}).Validate()
+		}, ErrBadFrame},
 
 		// ---------------- 顺带覆盖其余 *Payload 的 Validate ----------------
 		{"AUTH_OK 齐全", func() error {

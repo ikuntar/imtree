@@ -100,7 +100,7 @@ func TestSvcRegBindConv(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("IMTREE_SVC_BINDS", tc.env) // 空串=显式清空,避免宿主环境串味
 			n := &NodeCore{
-				NodeID: "n-test", Username: "svc-node", Password: "pw",
+				NodeID: "n-test", Owner: "svc-node",
 				Services: map[string]string{"node:a": "127.0.0.1:1", "node:b": "127.0.0.1:2"},
 				SvcBinds: tc.binds,
 				Logger:   discardLogger(),

@@ -2,8 +2,8 @@
 //
 // 设计边界(见 docs/DESIGN.md 已决事项「内置资源节点」):
 //   - 只能配置节点侧 Things:本机服务地址、共享目录元数据、WebDAV 根/监听、
-//     svc_lan_map / svc_binds;凭证(username/password)留空时由 imtreed 启动期
-//     自动维护内部账号,填写则引用既有账号;
+//     svc_lan_map / svc_binds、资源属主账号(owner;留空=首个活跃 admin);
+//     节点身份走本机 CA 签发的节点证书(CN=id),不建用户账号;
 //   - 默认只绑回环(WebDAV 也须显式 allow_nonloopback 才放非回环),同局域网直传
 //     按服务 opt-in(svc_lan_map 不配=direct_hint=relay);
 //   - 节点身份/证书/隧道协议复用 internal/noded 与标准注册路径,不新造旁路。
@@ -28,9 +28,9 @@ func validateEmbeddedNode(n *EmbeddedNode) error {
 	if err := validateEmbeddedNodeID(n.ID); err != nil {
 		return err
 	}
-	n.Username = strings.TrimSpace(n.Username)
-	if (n.Username == "") != (n.Password == "") {
-		return fmt.Errorf("config: node.username 与 node.password 必须同时配置(或都留空=自动内部账号)")
+	n.Owner = strings.TrimSpace(n.Owner)
+	if len(n.Owner) > 128 || strings.ContainsAny(n.Owner, "\r\n\x00") {
+		return fmt.Errorf("config: node.owner %q 非法(1..128 字符且不含控制符;填真实账号 id 或用户名)", n.Owner)
 	}
 	// 服务映射:service_id → 本地 addr:port
 	services := make(map[string]string, len(n.Services))

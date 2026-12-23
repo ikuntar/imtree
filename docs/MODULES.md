@@ -27,8 +27,8 @@
 | internal/store | SQLite 数据层(单写队列 WAL):12 表 CRUD、幂等窗、GC 判据、grants/shares/nodes |
 | internal/files | 云盘:分片上传/断点续传/sha256/配额/GC/水位/缩略图(256/1024 JPEG) |
 | internal/sharewebdav | 共享目录 WebDAV(Class 1 无锁;原子写+symlink 拦截;默认仅回环) |
-| internal/noded | 资源节点核心:服务注册、TCP 桥/UDP 伪连接转发、本地服务桥、退避重连 |
-| internal/embeddednode | 内置资源节点装配(imtreed 同进程):拉起 NodeCore + 内置 WebDAV;同机回环 mTLS 自注册,不直写注册表 |
+| internal/noded | 资源节点核心:节点证书 AUTH(node_cert)、服务注册、TCP 桥/UDP 伪连接转发、本地服务桥、退避重连 |
+| internal/embeddednode | 内置资源节点装配(imtreed 同进程):拉起 NodeCore + 内置 WebDAV;同机回环 mTLS 自注册,资源属主真实账号,不直写注册表 |
 | internal/services | 服务注册表(内存):service_id→节点/属主/在线(授权判定的资源属主来源) |
 | internal/adapters | 胶水层:api 的 Store/Auth 接口 → store/auth 实现(身份前缀归一) |
 

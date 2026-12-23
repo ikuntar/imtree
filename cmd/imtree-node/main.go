@@ -41,13 +41,12 @@ func envOr(flagVal, envKey, def string) string {
 
 // fileConfig 节点配置文件(JSON)。优先级:命令行 flag > 环境变量 > 文件 > 内置默认。
 // 存在意义:节点比 imtreed 更常被当服务部署,靠一长串环境变量易错(2026-11-12 补齐)。
-// 口令也可写在这里,但文件权限需自行收紧(建议 0600);不写则仍用 IMTREE_NODE_PASS。
+// owner=资源属主真实账号(id 或用户名),服务/共享归属它;节点本身走 mTLS 证书鉴权。
 type fileConfig struct {
 	CloudAddr string            `json:"cloud_addr"`
 	CA        string            `json:"ca"`
 	NodeID    string            `json:"node_id"`
-	User      string            `json:"user"`
-	Pass      string            `json:"pass"`
+	Owner     string            `json:"owner"`
 	SvcMap    string            `json:"svc_map"`
 	SvcLanMap string            `json:"svc_lan_map"`
 	Cert      string            `json:"cert"`
@@ -154,8 +153,7 @@ func run() error {
 	cloudAddr := fs.String("cloud", "", "云端隧道地址 host:port(或 IMTREE_CLOUD_ADDR)")
 	caPath := fs.String("ca", "", "根 CA PEM 路径(或 IMTREE_CA)")
 	nodeID := fs.String("node-id", "", "节点 ID(或 IMTREE_NODE_ID)")
-	user := fs.String("user", "", "agent 账号用户名(v1 过渡,或 IMTREE_NODE_USER)")
-	pass := fs.String("pass", "", "agent 账号口令(v1 过渡,或 IMTREE_NODE_PASS)")
+	owner := fs.String("owner", "", "资源属主真实账号:user id 或用户名(或 IMTREE_NODE_OWNER)")
 	svcMap := fs.String("svc", "", `服务映射,逗号分隔,如 "node:webdav=127.0.0.1:8081,node:ssh=127.0.0.1:22"(或 IMTREE_SVC_MAP)`)
 	certPath := fs.String("cert", "", "mTLS 客户端证书 PEM 路径(安全红线三;或 IMTREE_NODE_CERT)")
 	keyPath := fs.String("key", "", "mTLS 客户端私钥 PKCS8 PEM 路径(安全红线三;或 IMTREE_NODE_KEY)")
@@ -172,8 +170,7 @@ func run() error {
 		CloudAddr:      pick(*cloudAddr, "IMTREE_CLOUD_ADDR", fc.CloudAddr, ""),
 		CAPath:         pick(*caPath, "IMTREE_CA", fc.CA, ""),
 		NodeID:         pick(*nodeID, "IMTREE_NODE_ID", fc.NodeID, ""),
-		Username:       pick(*user, "IMTREE_NODE_USER", fc.User, ""),
-		Password:       pick(*pass, "IMTREE_NODE_PASS", fc.Pass, ""),
+		Owner:          pick(*owner, "IMTREE_NODE_OWNER", fc.Owner, ""),
 		ClientCertPath: pick(*certPath, "IMTREE_NODE_CERT", fc.Cert, ""),
 		ClientKeyPath:  pick(*keyPath, "IMTREE_NODE_KEY", fc.Key, ""),
 		Logger:         slog.Default(),
@@ -257,7 +254,7 @@ func run() error {
 		return err
 	}
 	slog.Info("imtree-node 启动", "cloud", n.CloudAddr, "node", n.NodeID,
-		"services", len(n.Services), "shares", len(n.SvcShares))
+		"owner", n.Owner, "services", len(n.Services), "shares", len(n.SvcShares))
 	err = n.Run(ctx)
 	if errors.Is(err, context.Canceled) {
 		slog.Info("imtree-node 已优雅退出")
@@ -300,14 +297,20 @@ func validate(n *noded.NodeCore) error {
 	if n.NodeID == "" {
 		missing = append(missing, "node-id/IMTREE_NODE_ID")
 	}
-	if n.Username == "" || n.Password == "" {
-		missing = append(missing, "user+pass/IMTREE_NODE_USER+IMTREE_NODE_PASS")
+	if n.Owner == "" {
+		missing = append(missing, "owner/IMTREE_NODE_OWNER")
+	}
+	if n.ClientCertPath == "" || n.ClientKeyPath == "" {
+		missing = append(missing, "cert+key/IMTREE_NODE_CERT+IMTREE_NODE_KEY")
 	}
 	if len(n.Services) == 0 {
 		missing = append(missing, "svc/IMTREE_SVC_MAP")
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("缺少必填配置: %s", strings.Join(missing, ", "))
+	}
+	if n.Owner = strings.TrimSpace(n.Owner); n.Owner == "" {
+		return errors.New("缺少必填配置: owner/IMTREE_NODE_OWNER")
 	}
 	return nil
 }

@@ -71,13 +71,23 @@ const (
 // ErrNotSecurity 拒绝删除安全事件(Q9:绝不静默删安全事件)。
 var ErrNotSecurity = errors.New("audit: 安全事件不可删除")
 
-// actor 统一 schema 语义(Q9):user:<uid>(已认证用户)/ ip:<addr>(匿名、未认证)/
-// agent:<id>(委托主体)/ system(内部定时任务、轮转)。调用点一律经
-// UserActor/IPActor/NormalizeActor 归一,禁止再写裸 uid 或 "anonymous"
-// (裸 uid 无法区分主体类型,审计查询/统计会被混入)。
+// actor 统一 schema 语义(Q9):user:<uid>(已认证用户)/ node:<node_id>(mTLS
+// 节点证书主体,机器身份非用户账号)/ ip:<addr>(匿名、未认证)/ agent:<id>
+// (委托主体)/ system(内部定时任务、轮转)。调用点一律经
+// UserActor/IPActor/NodeActor/NormalizeActor 归一,禁止再写裸 uid 或
+// "anonymous"(裸 uid 无法区分主体类型,审计查询/统计会被混入)。
 const (
 	ActorSystem = "system"
 )
+
+// NodeActor 节点证书主体(mTLS CN=node_id,非 users 账号)。空值退回 ip:unknown。
+func NodeActor(nodeID string) string {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return IPActor("")
+	}
+	return "node:" + nodeID
+}
 
 // UserActor 已认证用户主体。uid 为空时退回匿名 ip:unknown(不应发生,防御)。
 func UserActor(uid string) string {
@@ -104,7 +114,7 @@ func IPActor(addr string) string {
 }
 
 // NormalizeActor 把历史调用点的 actor 归一到 schema 形态:
-// 已带 user:/ip:/agent: 前缀或等于 system 的原样返回;空 → ip:unknown;
+// 已带 user:/node:/ip:/agent: 前缀或等于 system 的原样返回;空 → ip:unknown;
 // 其余视为裸 uid → user:<uid>(兼容旧调用点,滚动改造期不产生混合格式)。
 func NormalizeActor(actor string) string {
 	switch {
@@ -112,6 +122,7 @@ func NormalizeActor(actor string) string {
 		return IPActor("")
 	case actor == ActorSystem,
 		strings.HasPrefix(actor, "user:"),
+		strings.HasPrefix(actor, "node:"),
 		strings.HasPrefix(actor, "ip:"),
 		strings.HasPrefix(actor, "agent:"):
 		return actor

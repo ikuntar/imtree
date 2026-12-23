@@ -66,11 +66,11 @@ func (n *NodeCore) sessionOnce(ctx context.Context) error {
 	if err := handshake(ctrl); err != nil {
 		return err
 	}
-	// 4. AUTH(method=password,v1 过渡,见包注)→ 等 AUTH_OK
+	// 4. AUTH(method=node_cert,mTLS 证书 CN=node_id)→ 等 AUTH_OK
 	if err := n.auth(ctrl, rid); err != nil {
 		return err
 	}
-	// 5. SVC_REG 全量注册 → 等 ACK
+	// 5. SVC_REG 全量注册(带 owner=真实属主账号)→ 等 ACK
 	if err := n.svcReg(ctrl, rid); err != nil {
 		return err
 	}

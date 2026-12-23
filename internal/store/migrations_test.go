@@ -17,7 +17,7 @@ import (
 	"imtree/internal/config"
 )
 
-const wantMigrationCount = 16
+const wantMigrationCount = 17
 
 // newMigrationTestConfig 临时数据目录 + 仓库 db/ 作为 DDL 源。
 func newMigrationTestConfig(t *testing.T) *config.Config {
@@ -348,4 +348,42 @@ func TestMigrationsRecordedNotRerun(t *testing.T) {
 		t.Fatalf("已记录版本被重复执行 Up:%d 次", runs)
 	}
 	assertMigrationRows(t, db2.RawDB())
+}
+
+// TestMigrateNodeOwner nodes.owner_id 列:新库直接存在;旧库幂等补列。
+func TestMigrateNodeOwner(t *testing.T) {
+	// 新库由 schema.sql 直接建列。
+	cfg := newMigrationTestConfig(t)
+	ctx := context.Background()
+	fresh, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Open 新库: %v", err)
+	}
+	has, err := tableHasColumn(fresh.RawDB(), "nodes", "owner_id")
+	if err != nil || !has {
+		t.Fatalf("新库 nodes.owner_id 应存在: has=%v err=%v", has, err)
+	}
+	_ = fresh.Close()
+
+	// 旧库(无 owner_id)执行迁移函数 → 补列且可重复调用。
+	w, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "legacy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if _, err := w.Exec(`CREATE TABLE users(id TEXT PRIMARY KEY); CREATE TABLE nodes(id TEXT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := tableHasColumn(w, "nodes", "owner_id"); err != nil || has {
+		t.Fatalf("旧表不应有 owner_id: has=%v err=%v", has, err)
+	}
+	if err := migrateNodeOwner(w); err != nil {
+		t.Fatalf("migrateNodeOwner: %v", err)
+	}
+	if has, err := tableHasColumn(w, "nodes", "owner_id"); err != nil || !has {
+		t.Fatalf("迁移后应有 owner_id: has=%v err=%v", has, err)
+	}
+	if err := migrateNodeOwner(w); err != nil {
+		t.Fatalf("二次 migrateNodeOwner 应幂等: %v", err)
+	}
 }

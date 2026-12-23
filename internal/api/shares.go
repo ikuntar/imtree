@@ -8,11 +8,14 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"time"
 
 	"imtree/internal/frame"
+	"imtree/internal/principal"
 	"imtree/internal/services"
 )
 
@@ -194,14 +197,54 @@ func (srv *Server) svcConvMember(userID string, ent *services.Entry) bool {
 	return err == nil && member
 }
 
+// nodeOwnerResolver 节点属主解析面(生产=adapters.StoreAdapter):SVC_REG.owner
+// 标识(user id/用户名)→ 活跃账号裸 uid。未装配时仅能走旧会话属主回退。
+type nodeOwnerResolver interface {
+	ResolveActiveUser(ctx context.Context, ident string) (uid string, found bool, err error)
+}
+
+// nodeOwnerStore 节点资源属主落库面(nodes.owner_id;可选,未装配跳过)。
+type nodeOwnerStore interface {
+	SetNodeOwner(ctx context.Context, nodeID, ownerID string) error
+}
+
+// errNodeOwnerDenied 属主声明不合法/缺失(映射 ERR_SCOPE_DENIED,不泄露内部差异)。
+var errNodeOwnerDenied = errors.New("节点属主不合法")
+
+// resolveNodeOwner 解析 SVC_REG 的资源属主(资源跟随真实账号,节点不是账号):
+//   - p.Owner 非空:解析活跃用户(id 或用户名)→ ownerPrincipal="user:<uid>";
+//   - p.Owner 为空:仅兼容旧 password 节点会话(主体为 user:<uid> / 测试裸 uid),
+//     回退会话用户;node_cert/agent 主体必须显式声明 owner,否则拒。
+func (srv *Server) resolveNodeOwner(sess *Session, p *frame.SvcRegPayload) (ownerPrincipal, ownerUID string, err error) {
+	if ident := strings.TrimSpace(p.Owner); ident != "" {
+		r, ok := srv.store.(nodeOwnerResolver)
+		if !ok {
+			return "", "", errors.New("节点属主解析面未装配")
+		}
+		uid, found, e := r.ResolveActiveUser(context.Background(), ident)
+		if e != nil {
+			return "", "", fmt.Errorf("解析节点属主 %q: %w", ident, e)
+		}
+		if !found || uid == "" {
+			return "", "", fmt.Errorf("%w: %s 不存在或已停用", errNodeOwnerDenied, ident)
+		}
+		return "user:" + uid, uid, nil
+	}
+	pr, e := principal.ParseOrUser(sess.UserID())
+	if e != nil || !pr.IsUser() || pr.ID == "" {
+		return "", "", fmt.Errorf("%w: 节点注册须在 SVC_REG.owner 声明真实账号", errNodeOwnerDenied)
+	}
+	return sess.UserID(), pr.ID, nil
+}
+
 // persistNodeRegistration SVC_REG 成功后的 nodes/services/shares 落库(观测面,
 // 不影响注册结果:落库失败只记日志 —— 服务注册已是内存真相,不回滚)。
 //
 // 三段的顺序=nodes 先(services/shares 都有 node_id 外键),services 再(全量
 // 覆盖式,空列表=本节点已无服务→软摘除),shares 最后。
-// registeredBy=节点会话主体("user:<uid>"/"agent:<uid>");store 侧把 user: 前缀
-// 归一为裸 uid,非 user 主体写 NULL。
-func (srv *Server) persistNodeRegistration(p *frame.SvcRegPayload, registeredBy string) {
+// ownerPrincipal=解析后的真实属主("user:<uid>",兼容旧会话裸 uid);
+// ownerUID=裸 uid(落 services.registered_by / shares.owner_id / nodes.owner_id)。
+func (srv *Server) persistNodeRegistration(p *frame.SvcRegPayload, ownerPrincipal, ownerUID string) {
 	if srv.store == nil || p == nil || p.NodeID == nil || *p.NodeID == "" {
 		return
 	}
@@ -215,10 +258,15 @@ func (srv *Server) persistNodeRegistration(p *frame.SvcRegPayload, registeredBy 
 	if err := st.UpsertNode(context.Background(), nodeID, name, addr); err != nil {
 		log.Printf("api: 节点注册落库失败(%s): %v", nodeID, err)
 	}
+	if os, ok := srv.store.(nodeOwnerStore); ok {
+		if err := os.SetNodeOwner(context.Background(), nodeID, ownerUID); err != nil {
+			log.Printf("api: 节点属主落库失败(%s): %v", nodeID, err)
+		}
+	}
 	// 服务声明:空列表也要调(节点声明「我现在没有服务」→ 软摘除旧行)。
 	// bind_conv 先在 api 侧过一遍存在性/未解散/成员校验(不满足=丢绑定继续,不拒注册)。
-	if err := st.UpsertNodeServices(context.Background(), nodeID, registeredBy,
-		srv.bindCheckedSvcDecls(svcRegDecls(p), nodeID, registeredBy), now); err != nil {
+	if err := st.UpsertNodeServices(context.Background(), nodeID, ownerPrincipal,
+		srv.bindCheckedSvcDecls(svcRegDecls(p), nodeID, ownerUID), now); err != nil {
 		log.Printf("api: 服务声明落库失败(%s): %v", nodeID, err)
 	}
 	if len(p.Shares) == 0 {
@@ -229,13 +277,13 @@ func (srv *Server) persistNodeRegistration(p *frame.SvcRegPayload, registeredBy 
 		if s.Name == "" {
 			continue // 无名共享不落行(挂载发现无展示名,等于不可用)
 		}
-		bind := srv.sanitizeSvcBind(nodeID, "share:"+s.Name, registeredBy, s.BindConv)
+		bind := srv.sanitizeSvcBind(nodeID, "share:"+s.Name, ownerUID, s.BindConv)
 		decls = append(decls, ShareDecl{Name: s.Name, Path: s.Path, BindConv: bind})
 	}
 	if len(decls) == 0 {
 		return
 	}
-	if err := st.UpsertNodeShares(context.Background(), nodeID, registeredBy, decls); err != nil {
+	if err := st.UpsertNodeShares(context.Background(), nodeID, ownerPrincipal, decls); err != nil {
 		log.Printf("api: 共享目录落库失败(%s): %v", nodeID, err)
 	}
 }

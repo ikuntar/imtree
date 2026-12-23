@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // jsonNoEscape:v1 载荷无需 HTML 转义;setEscape(false) 保证同样本序列化字节全等
@@ -421,11 +422,22 @@ type SvcRegPayload struct {
 	Services []SvcEntry `json:"services"`
 	// Shares 可选(只增字段):节点声明的共享目录;缺省=不落 shares 行。
 	Shares []SvcShare `json:"shares,omitempty"`
+	// Owner 可选(只增字段,协议 v1.1):资源属主真实账号(user id 或用户名,
+	// 也可 "user:<id>");服务端解析为活跃用户后落 services.registered_by /
+	// shares.owner_id / nodes.owner_id。node_cert 鉴权节点必填(缺失→
+	// ERR_SCOPE_DENIED);旧 password 节点会话可省略,回退会话用户为属主。
+	Owner string `json:"owner,omitempty"`
 }
 
-// Validate 必填校验。
+// Validate 必填校验 + 可选 owner 形状约束。
 func (p *SvcRegPayload) Validate() error {
-	return requireField("SVC_REG", "node_id", p.NodeID != nil && *p.NodeID != "")
+	if err := requireField("SVC_REG", "node_id", p.NodeID != nil && *p.NodeID != ""); err != nil {
+		return err
+	}
+	if len(p.Owner) > 128 || strings.ContainsAny(p.Owner, "\r\n\x00") {
+		return fmt.Errorf("%w: SVC_REG.owner 非法(≤128 字符且不含控制符)", ErrBadFrame)
+	}
+	return nil
 }
 
 // SvcListPayload S→C 服务发现信封(svc_schema 独立版本轴,§6.3)。

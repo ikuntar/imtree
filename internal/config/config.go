@@ -79,8 +79,9 @@ type Config struct {
 // EmbeddedNode 内置资源节点配置(config.json "node" 节,默认关闭)。
 //   - Enabled=true 时 imtreed 同进程起 noded.NodeCore:自动签发节点客户端证书,
 //     经本机 node_addr 走 mTLS/标准隧道协议注册服务与共享目录;
-//   - Username/Password 留空 → 自动维护内部账号(users.name=imtree-node),每次启动
-//     刷新随机口令;填写则使用既有账号(services 属主=该账号,需先建号);
+//   - 节点身份=mTLS 节点证书(CN=id),不建用户账号;资源属主由 Owner 指定
+//     真实账号(id 或用户名;留空=库内首个活跃 admin),落 services.registered_by /
+//     shares.owner_id / nodes.owner_id(服务/共享跟随账号,不跟随节点);
 //   - Services:service_id → 本地 host:port;WebDAV.Root 非空额外自动起内置
 //     sharewebdav 并注册 node:webdav;
 //   - SVCLan 按服务 opt-in 同局域网直传地址(不配=direct_hint=relay 走云端中继);
@@ -88,8 +89,7 @@ type Config struct {
 type EmbeddedNode struct {
 	Enabled  bool              `json:"enabled"`
 	ID       string            `json:"id,omitempty"`
-	Username string            `json:"username,omitempty"`
-	Password string            `json:"password,omitempty"`
+	Owner    string            `json:"owner,omitempty"`
 	Services map[string]string `json:"services,omitempty"`
 	SVCLan   map[string]string `json:"svc_lan_map,omitempty"`
 	SvcBinds map[string]string `json:"svc_binds,omitempty"`

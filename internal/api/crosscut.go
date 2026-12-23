@@ -87,10 +87,15 @@ func loginKeys(sess *Session, p *frame.AuthPayload, rid uint32) []string {
 // auditLogin 落登录审计:成功=user:<uid>(已认证),失败=ip:<addr>(未认证)。
 // 审计失败只记日志不断会话(观测面,不反噬数据面)。
 func (srv *Server) auditLogin(actor, action string) {
+	srv.auditLoginTarget(actor, action, "user")
+}
+
+// auditLoginTarget 同 auditLogin,可指定 target(node_cert 登录记 target=node)。
+func (srv *Server) auditLoginTarget(actor, action, target string) {
 	if srv.auditor == nil {
 		return
 	}
-	if err := srv.auditor.Log(audit.NormalizeActor(actor), action, "user", true); err != nil {
+	if err := srv.auditor.Log(audit.NormalizeActor(actor), action, target, true); err != nil {
 		log.Printf("api: 登录审计写入失败: %v", err)
 	}
 }

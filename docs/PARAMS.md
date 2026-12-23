@@ -43,6 +43,7 @@
 - 撤回窗口可配:`config.tokens.retract_window`(缺省 `120s`;≤0 用协议缺省 120s)。窗口从消息 `created_at` 起算,服务端时钟为准
 - 服务绑群(协议 v1.1 可选字段):节点侧 `config.node_service_binds`(`imtree-node` 自己的 config 文件键名为 `svc_binds`;`{"node:webdav":"c-xxxx"}`)或环境变量 `IMTREE_SVC_BINDS`(同形 JSON)。`imtree-node` 启动会加载 config 文件(`-config` / `IMTREE_NODE_CONFIG` / 缺省 `$XDG_CONFIG_HOME/imtree/node.json`),取值优先级 **flag > 环境变量 > 文件 > 内置默认**(`svc_binds` 例外:文件非空优先,env 兜底)
 - 共享目录声明(`SVC_REG.shares`,只增字段):`imtree-node` config 文件 `shares` 数组,或环境变量 `IMTREE_NODE_SHARES`(同形 JSON,非空即整体覆盖文件值;`[]`=不声明)。元素 `{"name":"docs","path":"/srv/docs","bind_conv":"c-xxxx"}`:`name`=挂载发现展示名(必填,空白视为非法配置,启动报错并指明第几项);`path`=节点宿主路径;`bind_conv`=可选,绑定的会话 id(空=未挂载,对全体可见)。非法 JSON 与空 name 一律拒启,不静默降级
+- 节点身份与资源属主(v1.1 只增字段 `SVC_REG.owner`,2026-12-24):节点认证=`AUTH(method=node_cert,device_id=node:<证书CN>)`,仅 mTLS 节点口(:8445)可用,主体 `node:<id>`,不建节点账号/口令。资源属主=真实账号:`SVC_REG.owner`(user id/用户名)解析活跃用户后落 `services.registered_by`/`shares.owner_id`/`nodes.owner_id`(migration v17);node_cert 节点必填(缺/不存在/停用→`ERR_SCOPE_DENIED`);旧 password 节点会话省略时回退会话用户。内置节点 `config.node.owner`(留空=首个活跃 admin);独立 `imtree-node` `-owner`/`IMTREE_NODE_OWNER`/`node.json` `owner` 必填;旧的 `-user`/`-pass`/`IMTREE_NODE_USER`/`IMTREE_NODE_PASS` 已移除
 - 缩略图:服务端 complete 后异步生成,仅 image 一期(标准库可解码的 jpeg/png/gif);**256/1024 两档 JPEG**;像素上限 32M;EXIF 剥离;`thumbs/<file_id>_<size>.jpg`;不计配额(派生产物);blurhash 不做(预留 info 字段)
 
 ## 文件状态机(Q13)

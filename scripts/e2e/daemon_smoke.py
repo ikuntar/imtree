@@ -44,8 +44,8 @@ def main():
         J.issue_node_cert()
         J.start_node()
 
-        # 用节点自身的 agent 账号:服务属主就是它,SVC_LIST 才会非空
-        # (alice 无授权时服务表按设计为空)。
+        # 属主=真实账号 nodeagent(节点自身走 mTLS 证书,不建节点账号):服务属主就是它,
+        # SVC_LIST/授权才非空(alice 无授权时服务表按设计为空)。
         c = J.FrameClient("e2e-daemon")
         tok = c.auth("nodeagent", "nodepw").get("access_token", "")
         c.close()

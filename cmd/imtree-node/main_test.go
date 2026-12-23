@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"imtree/internal/frame"
+	"imtree/internal/noded"
 )
 
 // TestResolveSharesNone 文件与 env 皆空 → 不声明(nil → 帧里省略 shares)。
@@ -98,5 +99,35 @@ func TestResolveSharesBlankName(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "IMTREE_NODE_SHARES") {
 		t.Fatalf("env 来源的错误应点名 IMTREE_NODE_SHARES,实际 err=%v", err)
+	}
+}
+
+// TestValidateRequiresOwnerAndCerts 节点认证改为 mTLS 证书后:
+// owner(资源属主真实账号)与 cert+key 必填,不再要求 user/pass。
+func TestValidateRequiresOwnerAndCerts(t *testing.T) {
+	base := func() *noded.NodeCore {
+		return &noded.NodeCore{
+			CloudAddr:      "127.0.0.1:8445",
+			CAPath:         "/ca.crt",
+			NodeID:         "n1",
+			Owner:          "u-owner",
+			ClientCertPath: "/n.crt",
+			ClientKeyPath:  "/n.key",
+			Services:       map[string]string{"node:a": "127.0.0.1:1"},
+		}
+	}
+	if err := validate(base()); err != nil {
+		t.Fatalf("完整配置应通过: %v", err)
+	}
+	for name, mut := range map[string]func(*noded.NodeCore){
+		"缺 owner": func(n *noded.NodeCore) { n.Owner = "" },
+		"缺 cert":  func(n *noded.NodeCore) { n.ClientCertPath = "" },
+		"缺 key":   func(n *noded.NodeCore) { n.ClientKeyPath = "" },
+	} {
+		n := base()
+		mut(n)
+		if err := validate(n); err == nil {
+			t.Fatalf("%s 应报错", name)
+		}
 	}
 }

@@ -1,11 +1,8 @@
 // Package noded:imtree 局域网资源节点守护核心(PROTOCOL §6)。
 // 节点向云端出站拨号(TLS,根 CA 校验)→ yamux 隧道 → 首条流(控制流)上跑
-// 应用帧协议:AUTH → SVC_REG → STREAM_OPEN/CLOSE/DATA 桥接帧循环。
+// 应用帧协议:AUTH(method=node_cert,证书 CN=node_id;mTLS 已证明节点身份)→
+// SVC_REG(带 owner=真实属主账号)→ STREAM_OPEN/CLOSE/DATA 桥接帧循环。
 // 任何断线走指数退避(1s→60s)重连;context 取消则干净退出。
-//
-// 身份 v1 过渡方案申报(DESIGN 裁决):节点侧先用 AUTH method=password 的
-// agent 账号登录云端,设备号 = "node:<node_id>";node_cert 设备证书鉴权
-// 后续替换本实现——届时只改 buildAuthFrame 一处,其余与鉴权方式无关。
 package noded
 
 import (
@@ -31,8 +28,7 @@ type NodeCore struct {
 	CloudAddr string            // 云端隧道地址 host:port(PROTOCOL §6,默认 :8445)
 	CAPath    string            // 根 CA PEM 路径(客户端 pin 根 CA SPKI,DESIGN 加密裁决)
 	NodeID    string            // 节点 ID(SVC_REG.node_id 与设备号后缀)
-	Username  string            // agent 账号用户名(v1 过渡,见包注)
-	Password  string            // agent 账号口令(v1 过渡,见包注)
+	Owner     string            // 资源属主真实账号(user id 或用户名;SVC_REG.owner)
 	Services  map[string]string // service_id(形如 "node:webdav")→ 本地 TCP 地址
 	// SvcProto 可选:service_id → "tcp"|"udp"(缺失=tcp)。仅影响 SVC_REG 广告
 	// 的 SvcEntry.Proto;UDP 转发路径由 STREAM_OPEN 的 proto_hint 触发(见
@@ -58,11 +54,11 @@ type NodeCore struct {
 	UDPSendQueue   int
 
 	// 安全红线三:节点隧道 mTLS 客户端证书(本 CA 签的 EKU ClientAuth 叶)。
-	// 两者都提供时 tlsDial 装载证书链;任一为空则仅服务端校验(兼容旧部署形态,
-	// 此时云端节点口若已开 RequireAndVerifyClientCert 会在握手期拒连——申报:
-	// 升级顺序=先给节点发证再开网关强校验)。
-	ClientCertPath string // 客户端叶证书 PEM 路径(可空)
-	ClientKeyPath  string // 客户端叶私钥 PKCS8 PEM 路径(可空)
+	// 节点侧接入(含内置节点/独立 imtree-node)必须配置 ClientCertPath+ClientKeyPath:
+	// 云端节点口 RequireAndVerifyClientCert 强制校验,证书 CN 即节点身份;
+	// AUTH(method=node_cert) 不再需要用户账号/口令。
+	ClientCertPath string // 客户端叶证书 PEM 路径(必填)
+	ClientKeyPath  string // 客户端叶私钥 PKCS8 PEM 路径(必填)
 
 	// testDial 测试钩子:注入自定义拨号(假云端走本地 TCP)。
 	// 生产恒为 nil → 走 tlsDial。**仅供包内测试使用,不参与任何配置。**

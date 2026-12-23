@@ -95,17 +95,19 @@ offset  size  field     说明
 | email | string | `method=email_code` 时必填;登录邮箱(服务端小写规范化) |
 | code | string | `method=email_code` 时必填;6 位数字邮箱验证码 |
 | token | string | access/L1/agent 凭证(JWT EdDSA 或 PASETO v4.public,§3) |
-| device_id* | string | 设备标识(≤64 字符,禁止空白/控制字符);L1/agent 首用绑定时写入 |
+| device_id* | string | 设备标识(≤64 字符,禁止空白/控制字符);L1/agent 首用绑定时写入;**`method=node_cert` 固定为 `node:<证书CN>`** |
 | proof | object | 首用绑定:临时公钥+签名自证(DPoP 式,§3.2) |
 | client_caps | object | 可选能力声明(v1 保留空对象) |
 
 > `email_code` 登录与 `identifier` / `email` / `code` 字段均为**只增**扩展(2026-12-19):不改既有字段语义与必填性,缺省时既有 method 行为逐字节不变,保持协议 v1 兼容。
+>
+> `node_cert` 节点鉴权(2026-12-24 落地,只增扩展):**仅节点口(:8445)mTLS 客户端证书校验通过的连接可用**,AUTH 只需 `proto_version` + `method="node_cert"` + `device_id="node:<证书CN>"`,禁用户/口令字段;服务端不调用口令鉴权面,会话主体=`node:<CN>`。无 mTLS 客户端证书 → `ERR_NOT_AUTHENTICATED`;`device_id` 与 `node:<CN>` 不符 → `ERR_SCOPE_DENIED`。节点注册的资源属主见 §6.1 `SVC_REG.owner`。
 
 **AUTH_OK**(S→C):
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | session_id* | string | 会话标识,后续帧日志/审计关联用 |
-| user_id* | string | 用户/agent 主体(`user:<id>`/`agent:<id>`) |
+| user_id* | string | 主体:`user:<id>` / `agent:<id>` / `node:<id>`(节点证书会话) |
 | access_token | string | method=password 时下发(2h,§3.1)。**续期走 HTTP `POST /v1/token/refresh`**(API §1.21):既不要在已鉴权连接上重发 AUTH(回 `ERR_PROTOCOL_STATE`),也不要新开连接(同 device_id 会顶号) |
 | refresh_token | string | 同上(7d 滑动,§3.1) |
 | expires_at* | string | 本会话凭证到期时刻 |
@@ -159,7 +161,7 @@ offset  size  field     说明
 
 **ACK**(S→C):`{rid_ref*: int, ok*: bool, detail: object(可空)}`——通用确认,PULL/NOTE/STREAM_OPEN/CLOSE/SVC_REG 均以此应答;失败一律转 ERR。
 
-**SVC_REG**(node→S):`{node_id*: string, services*: [服务条目,字段同 SVC_LIST 的 services 项(§6.3),不含 node.online 实时位]}`。应答 ACK;注册冲突回 ERR_SVC_CONFLICT。
+**SVC_REG**(node→S):`{node_id*: string, owner?: string, services*: [服务条目,字段同 SVC_LIST 的 services 项(§6.3),不含 node.online 实时位], shares?: [共享目录声明(只增字段)]}`。应答 ACK;注册冲突回 ERR_SVC_CONFLICT;属主解析失败回 ERR_SCOPE_DENIED(见 §6.1)。
 
 **SVC_LIST**(S→C,可由 PULL 型控制帧或 HTTP 拉取;信封冻结):`{svc_schema*: int(=1), services*: [...]}`——完整字段见 §6.3。
 
@@ -191,10 +193,10 @@ offset  size  field     说明
 - L1 过期后握手必须拒(`ERR_TOKEN_EXPIRED`);AUTH 前的任何帧一律拒(`ERR_NOT_AUTHENTICATED`)。
 
 ### 3.3 节点证书与 PKI
-- 节点接入:`AUTH(method=node_cert)`——出站长连接,持云端签发的节点证书;握手校验证书链+pinning;通过后节点隧道(yamux)建立,心跳保活,断线自动重连。
+- 节点接入:`AUTH(method=node_cert, device_id="node:<证书CN>")`——出站长连接,持云端签发的节点证书;节点口(:8445)握手 `RequireAndVerifyClientCert` 校验证书链(客户端 pin 根 SPKI);通过后节点隧道(yamux)建立,心跳保活,断线自动重连。节点会话主体=`node:<node_id>`,**不建立/不依赖节点用户账号或口令**;`SVC_REG.owner` 另行声明资源属主真实账号(§6.1)。
 - 根 CA:Ed25519、10 年、离线保存;**客户端 pin 根 CA 的 SPKI SHA-256(非叶证书)**,叶证书自由轮换。
 - 叶证书(服务器/节点):Ed25519、397 天,到期前 30 天自动换发;节点吊销=主动不续签(不做 CRL 分发)。
-- 假节点注册为明示攻击面:节点注册必证书+必审计(审计分级见 PARAMS Q9)。
+- 假节点注册为明示攻击面:节点注册必证书+必审计(审计分级见 PARAMS Q9);`node:` 主体与 `user:`/`agent:` 分离,资源归属由真实账号 `owner` 决定。
 
 ### 3.4 会话生命周期
 - 一连接一会话:AUTH 成功后连接进入 authenticated 态;会话断线重连必须重新 AUTH(凭证有效则免密)。
@@ -288,6 +290,10 @@ initiate ──▶ uploading ──(complete+sha256 校验通过)──▶ ready
 - 节点断线:其服务在 SVC_LIST 中标 `node.online=false`(保留条目,发现不消失);节点证书到期不续签=永久吊销。
 
 > **v1.1 可选字段 `bind_conv`(只增,向后兼容)**:`SVC_REG.services[]` 条目可带 `bind_conv`(会话 id),把该服务的 ACL 绑到一个会话。空/缺省 = 不绑会话,行为与 v1 **完全一致**;非空且调用者是该会话成员 → 允许连接,这是与「属主」「有效 `svc:connect` 授权」并列的**第三条放行规则**(G-5 的 `conv_share` 来源)。服务端落库前用**会话表**校验该 id 存在:不存在则忽略该绑定并记日志,**不因此拒绝注册**(注册可用性优先);成员资格**每次连接时动态判定**,退群立即失效(存量连接不断,§6.2 ACL 变更语义)。`svc_schema` 不变(=1),旧节点不发该字段、旧客户端忽略未知字段即可。节点侧配置:`node_service_binds`(`{"node:webdav":"c-xxxx"}`),或环境变量 `IMTREE_SVC_BINDS` 的同形 JSON。
+
+> **v1.1 可选字段 `owner`(只增,2026-12-24):资源跟随真实账号,不跟随节点账号**。`SVC_REG.owner`=资源属主真实账号(user id 或用户名,也接受 `user:<id>`);服务端解析为**存活的非停用用户**后,把 `services.registered_by` / `shares.owner_id` / `nodes.owner_id` 以及内存注册表 `Entry.Owner` 全部落该属主(`user:<uid>`)。`node_cert` 会话节点**必填**(缺失/不存在/停用→`ERR_SCOPE_DENIED`);旧 `password` 节点会话可省略并回退会话用户为属主(兼容历史节点)。`owner` 仅决定资源归属,不改变节点证书身份校验(`CN` 仍须等于 `node_id`)。**边界**:节点证书证明“哪台机器在注册”,`owner` 是节点声明而非云端绑定(不覆盖他人既有资源:服务 id 属主冲突仍由持久化归属校验拦下);故节点证书签发须由管理员控制,泄露/滥发节点证书=可声明任一活跃账号归属新资源。
+>
+> **`SVC_REG.shares`(只增)**:节点声明的共享目录元数据 `[{name, path?, bind_conv?}]`,落 `shares` 行并归上述 `owner`。`svc_schema` 不变(=1)。
 
 ### 6.2 流路径
 1. 客户端 `STREAM_OPEN(stream_id, service_id)` → 网关验 grant/scope(`svc:connect`)+会话 ACL;

@@ -16,9 +16,10 @@ func TestLoadEmbeddedNodeConfig(t *testing.T) {
 	t.Setenv("IMTREE_SVC_BINDS", "")
 	path := filepath.Join(dir, "config.json")
 	body := `{
-	  "node": {
-	    "enabled": true,
-	    "services": {"node:echo": "127.0.0.1:9000"},
+  "node": {
+    "enabled": true,
+    "owner": " u-admin ",
+    "services": {"node:echo": "127.0.0.1:9000"},
 	    "svc_lan_map": {"node:echo": "192.168.1.10:9000"},
 	    "svc_binds": {"node:echo": "c-1"},
 	    "shares": [{"name": "docs", "path": "/srv/docs", "bind_conv": "c-2"}],
@@ -35,6 +36,9 @@ func TestLoadEmbeddedNodeConfig(t *testing.T) {
 	nd := c.Node
 	if !nd.Enabled || nd.ID != "embedded" {
 		t.Fatalf("node.enabled/id = %v/%q,期望 true/embedded", nd.Enabled, nd.ID)
+	}
+	if nd.Owner != "u-admin" {
+		t.Fatalf("node.owner = %q,期望去空白后 u-admin", nd.Owner)
 	}
 	if got := nd.Services["node:echo"]; got != "127.0.0.1:9000" {
 		t.Fatalf("services[node:echo] = %q", got)
@@ -80,8 +84,8 @@ func TestEmbeddedNodeValidate(t *testing.T) {
 		want string
 	}{
 		{"非法 id 字符", func(c *Config) { c.Node.ID = "bad id" }, "node.id"},
-		{"只配 username", func(c *Config) { c.Node.Username = "u" }, "username"},
-		{"只配 password", func(c *Config) { c.Node.Password = "p" }, "username"},
+		{"owner 含控制字符", func(c *Config) { c.Node.Owner = "u\nx" }, "node.owner"},
+		{"owner 过长", func(c *Config) { c.Node.Owner = strings.Repeat("a", 129) }, "node.owner"},
 		{"无服务无共享", func(c *Config) { c.Node.Services = nil }, "未配置"},
 		{"服务地址为空", func(c *Config) { c.Node.Services = map[string]string{"node:x": " "} }, "本地地址为空"},
 		{"共享 name 为空", func(c *Config) { c.Node.Shares = []EmbeddedShare{{Name: " "}} }, "name 为空"},
@@ -120,7 +124,7 @@ func TestEmbeddedNodeValidate(t *testing.T) {
 		t.Fatalf("显式 opt-in 的非回环 WebDAV 应通过: %v", err)
 	}
 	c = Default()
-	c.Node = EmbeddedNode{Enabled: false, Username: "only-user", WebDAV: &EmbeddedWebDAV{}}
+	c.Node = EmbeddedNode{Enabled: false, Owner: "only-owner", WebDAV: &EmbeddedWebDAV{}}
 	if err := c.Validate(); err != nil {
 		t.Fatalf("未启用时不应校验 node 节: %v", err)
 	}

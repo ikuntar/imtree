@@ -356,6 +356,16 @@ func (a *StoreAdapter) UpsertNode(ctx context.Context, id, name, addr string) er
 	return a.DB.UpsertNode(ctx, id, name, addr)
 }
 
+// ResolveActiveUser 节点属主标识(用户 id/用户名)→ 活跃裸 uid(节点资源跟随真实账号)。
+func (a *StoreAdapter) ResolveActiveUser(ctx context.Context, ident string) (string, bool, error) {
+	return a.DB.ResolveActiveUser(ctx, ident)
+}
+
+// SetNodeOwner 刷新 nodes.owner_id。
+func (a *StoreAdapter) SetNodeOwner(ctx context.Context, nodeID, ownerID string) error {
+	return a.DB.SetNodeOwner(ctx, nodeID, ownerID)
+}
+
 // SetNodeOffline 节点会话拆除 → nodes.tunnel_status='down'(幂等)。
 func (a *StoreAdapter) SetNodeOffline(ctx context.Context, id string) error {
 	return a.DB.SetNodeOffline(ctx, id)

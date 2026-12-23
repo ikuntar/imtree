@@ -5,7 +5,8 @@
 //   - access_token: VerifyAccess;过期(TV-06)回退 Rotate 换新对(§3.1 滑动续期);
 //   - l1_token:     proof 指纹 BindL1 首用绑定(TV-12)→ RedeemL1 消耗 → IssuePair;
 //   - agent(agent_token): VerifyAgentToken(Q11 L2 principal+scope 白名单)→ 复用现凭证;
-//   - node_cert:    二期,占位返回类型化错误(§7 前缀映射生效);
+//   - node_cert:    由 api 节点口按 mTLS 客户端证书 CN 直接鉴权(§3.3),不经本适配器;
+//     误入本入口一律拒(不发放用户/agent 凭证);
 //   - 其余未知 method → ERR_NOT_AUTHENTICATED。
 //
 // 失败错误一律 *auth.Error 或其派生("ERR_XXX: …" 串形态,api.authErrToCode
@@ -61,9 +62,10 @@ func (a *AuthAdapter) Authenticate(method string, p *frame.AuthPayload) (*api.Au
 	case "l1_token":
 		return a.authL1(ctx, p, deviceID)
 	case "node_cert":
-		// TODO(P2):节点互信证书(mTLS 通道内 cert 校验,DB nodes 表),先占位拒。
+		// 节点证书鉴权在 api 层按节点口 mTLS 客户端证书 CN 处理(§3.3),
+		// 不使用 users 账号/口令;此处仅兜底拒陌生调用路径。
 		return nil, &auth.Error{Code: auth.ErrCodeNotAuthenticated,
-			Message: "node_cert 登录二期接线,当前未启用"}
+			Message: "node_cert 仅接受节点口 mTLS 证书鉴权"}
 	case "agent", "agent_token":
 		// Q11:agent 凭证=L2 principal(scope 白名单)。帧层 method 词表写 agent_token,
 		// 产品口径简写 agent;两者同入口(侵入最小:复用 p.Token 承载 agent_token)。

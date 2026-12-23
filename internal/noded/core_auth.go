@@ -14,10 +14,9 @@ import (
 	"imtree/internal/frame"
 )
 
-// auth 发 AUTH(method=password)并等待 AUTH_OK。
-// 身份 v1 过渡申报:先用 method=password 的 agent 账号(Username/Password),
-// 设备号 = "node:<node_id>";node_cert 鉴权落地后替换 buildAuthPayload,
-// 本函数等待语义不变。
+// auth 发 AUTH(method=node_cert)并等待 AUTH_OK。
+// 节点身份=节点隧道 mTLS 客户端证书(PROTOCOL §3.3):CN=node_id,设备号=
+// "node:<node_id>";不再使用用户账号/口令。资源属主经 SVC_REG.owner 上报。
 func (n *NodeCore) auth(ctrl net.Conn, rid *ridRef) error {
 	if err := frame.WriteFrame(ctrl, frame.MustJSONFrame(frame.TypeAuth, rid.rid(), n.buildAuthPayload())); err != nil {
 		return fmt.Errorf("noded: 发 AUTH: %w", err)
@@ -36,16 +35,15 @@ func (n *NodeCore) auth(ctrl net.Conn, rid *ridRef) error {
 	}
 }
 
-// buildAuthPayload 组装 v1 过渡态 AUTH 载荷(method=password)。
+// buildAuthPayload 组装节点证书鉴权载荷(PROTOCOL §3.3):
+// method=node_cert,device_id="node:<node_id>";证书在 TLS 握手层出示。
 func (n *NodeCore) buildAuthPayload() frame.AuthPayload {
 	ver := int(frame.Version)    // proto_version 必填 =1
-	method := "password"         // v1 过渡(见包注);node_cert 后续替换
+	method := "node_cert"        // mTLS 客户端证书 CN=node_id
 	device := "node:" + n.NodeID // 设备号 = 节点身份派生
 	return frame.AuthPayload{
 		ProtoVersion: &ver,
 		Method:       &method,
-		Username:     n.Username,
-		Password:     n.Password,
 		DeviceID:     &device,
 	}
 }
@@ -104,9 +102,11 @@ func (n *NodeCore) svcReg(ctrl net.Conn, rid *ridRef) error {
 			DirectHint: hint, BindConv: bind})
 	}
 	nodeID := n.NodeID
+	owner := strings.TrimSpace(n.Owner)
 	ridNow := rid.rid()
 	if err := frame.WriteFrame(ctrl, frame.MustJSONFrame(frame.TypeSvcReg, ridNow,
-		frame.SvcRegPayload{NodeID: &nodeID, Services: entries, Shares: n.SvcShares})); err != nil {
+		frame.SvcRegPayload{NodeID: &nodeID, Services: entries, Shares: n.SvcShares,
+			Owner: owner})); err != nil {
 		return fmt.Errorf("noded: 发 SVC_REG: %w", err)
 	}
 	f, err := frame.ReadFrame(ctrl)

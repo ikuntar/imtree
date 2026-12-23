@@ -150,7 +150,7 @@ func TestPersistNodeRegistrationBindConv(t *testing.T) {
 			Node: map[string]any{"lan": "10.0.0.5:8082"}, BindConv: "c-missing"},
 		{ID: "node:ssh", Name: "ssh", Proto: "tcp", Node: map[string]any{"lan": "10.0.0.5:22"}},
 	}}
-	srv.persistNodeRegistration(p, "user:u1")
+	srv.persistNodeRegistration(p, "user:u1", "u1")
 
 	// 存在的会话:落列(读面也能取到 → 授权分支有据可依)。
 	if got, err := db.ServiceBindConv(ctx, "node:webdav"); err != nil || got != "c1" {

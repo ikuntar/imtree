@@ -19,6 +19,8 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +28,7 @@ import (
 	"imtree/internal/audit"
 	"imtree/internal/bwlimit"
 	"imtree/internal/frame"
+	"imtree/internal/principal"
 	"imtree/internal/services"
 )
 
@@ -99,9 +102,10 @@ type StreamAuthorizer interface {
 }
 
 // defaultCanConnect 内置默认授权模型(拍板默认,可否决的假设):服务属主
-// (Entry.Owner=注册会话主体)永远可连自己的服务;非属主在无显式授权器时一律拒绝。
+// (Entry.Owner=真实属主账号主体 "user:<uid>")永远可连自己的服务;非属主在
+// 无显式授权器时一律拒绝。principal.Same 兼容历史裸 uid/user: 前缀。
 func defaultCanConnect(userID string, ent *services.Entry) bool {
-	return ent != nil && ent.Owner != "" && ent.Owner == userID
+	return ent != nil && ent.Owner != "" && principal.Same(ent.Owner, userID)
 }
 
 // streamRouter stream_id ↔ 两端绑定表(并发安全)。两轴流标签:byCliRID 按
@@ -597,6 +601,20 @@ func (srv *Server) handleSvcReg(sess *Session, f *frame.Frame) {
 		sess.Enqueue(errFromCode(ErrScopeDenied, "节点证书 CN 与 node_id 不一致", f.RID))
 		return
 	}
+	// 资源属主:优先 SVC_REG.owner(真实账号),旧 password 节点会话可回退会话用户;
+	// node_cert 节点不建账号,必须显式 owner。解析后注册表/DB 的属主均用它。
+	ownerPrincipal, ownerUID, oerr := srv.resolveNodeOwner(sess, &p)
+	if oerr != nil {
+		if errors.Is(oerr, errNodeOwnerDenied) {
+			srv.auditEvent(sess.UserID(), audit.ActionAdminOp, "node:"+*p.NodeID,
+				"svc_reg_denied:owner:"+oerr.Error(), true)
+			sess.Enqueue(errFromCode(ErrScopeDenied, oerr.Error(), f.RID))
+		} else {
+			log.Printf("api: 解析节点属主失败(%s): %v", *p.NodeID, oerr)
+			sess.Enqueue(errFromCode(ErrInternalCode, "解析节点属主失败", f.RID))
+		}
+		return
+	}
 	if oc, ok := srv.store.(svcOwnerChecker); ok {
 		ids := make([]string, 0, len(p.Services))
 		for _, e := range p.Services {
@@ -604,14 +622,14 @@ func (srv *Server) handleSvcReg(sess *Session, f *frame.Frame) {
 				ids = append(ids, e.ID)
 			}
 		}
-		if err := oc.CheckNodeServicesOwnership(context.Background(), *p.NodeID, sess.UserID(), ids); err != nil {
+		if err := oc.CheckNodeServicesOwnership(context.Background(), *p.NodeID, ownerPrincipal, ids); err != nil {
 			sess.Enqueue(errFromCode(ErrSvcConflictCode, err.Error(), f.RID))
 			return
 		}
 	}
 	// 服务绑群(v1.1 可选字段 bind_conv):进注册表前摘掉「绑定到不存在/非成员/已解散会话」的
 	// 条目,使 SVC_LIST 的字段来源与 DB 授权口径一致;坏绑定不拒注册(可用性优先)。
-	srv.cleanSvcEntries(*p.NodeID, sess.UserID(), p.Services)
+	srv.cleanSvcEntries(*p.NodeID, ownerUID, p.Services)
 	prov := services.Provider{
 		Ref: sess,
 		// 哑管道:原帧透传进提供方发送队列,不解析不改写
@@ -620,7 +638,7 @@ func (srv *Server) handleSvcReg(sess *Session, f *frame.Frame) {
 		// 当提供方(重连换代/节点掉线判定依赖此即时性)。
 		Alive: func() bool { return sess.IsAuthenticated() && !sess.IsClosed() },
 	}
-	if err := srv.services.Register(*p.NodeID, sess.UserID(), p.Services, prov); err != nil {
+	if err := srv.services.Register(*p.NodeID, ownerPrincipal, p.Services, prov); err != nil {
 		// 唯一已知失败=冲突(§6.1/§7 ERR_SVC_CONFLICT)
 		sess.Enqueue(errFromCode(ErrSvcConflictCode, err.Error(), f.RID))
 		return
@@ -629,9 +647,9 @@ func (srv *Server) handleSvcReg(sess *Session, f *frame.Frame) {
 	if srv.streams != nil {
 		srv.streams.noteRegistered(sess, *p.NodeID)
 	}
-	// nodes/services/shares 三表消费:节点上线 + 服务声明 + 共享目录声明落库
-	// (观测面,失败只记日志)。registeredBy=节点会话主体,供 services.registered_by。
-	srv.persistNodeRegistration(&p, sess.UserID())
+	// nodes/services/shares 三表消费:节点上线 + 属主绑定 + 服务声明 + 共享目录声明落库
+	// (观测面,失败只记日志)。属主=解析后的真实账号。
+	srv.persistNodeRegistration(&p, ownerPrincipal, ownerUID)
 	// 审计(Q9 分级必录:节点注册/摘除):actor=节点会话主体,security=true。
 	srv.auditEvent(sess.UserID(), audit.ActionNodeRegister, "node:"+*p.NodeID,
 		nodeAuditDetail(len(p.Services), len(p.Shares)), true)

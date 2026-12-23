@@ -289,6 +289,7 @@ CREATE TABLE nodes (
   pubkey         TEXT NOT NULL,                  -- 节点证书公钥(Ed25519,PKI 节)
   cert_serial    TEXT,                           -- 云端签发叶证书序列号(397 天,到期前 30 天换发)
   cert_expires_at INTEGER,                       -- 到期即吊销(不做 CRL,节点吊销=主动不续签)
+  owner_id       TEXT REFERENCES users(id),      -- 节点资源属主(真实账号;SVC_REG.owner 解析落库,非节点账号)
   last_seen      INTEGER,
   created_at     INTEGER NOT NULL
 );

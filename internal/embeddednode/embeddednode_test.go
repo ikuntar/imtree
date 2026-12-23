@@ -104,7 +104,9 @@ func fakeTunnelCloud(t *testing.T, ca *pki.CA) (addr string, regCh <-chan frame.
 			return
 		}
 		var ap frame.AuthPayload
-		if err := af.DecodeJSON(&ap); err != nil || ap.Method == nil || *ap.Method != "password" {
+		if err := af.DecodeJSON(&ap); err != nil || ap.Method == nil || *ap.Method != "node_cert" ||
+			ap.DeviceID == nil || !strings.HasPrefix(*ap.DeviceID, "node:") ||
+			ap.Username != "" || ap.Password != "" {
 			return
 		}
 		sid, uid, exp := "test-session", "user:u-node", "2099-01-01T00:00:00Z"
@@ -168,6 +170,7 @@ func TestStartRegistersThroughProtocol(t *testing.T) {
 		Node: config.EmbeddedNode{
 			Enabled:  true,
 			ID:       "emb-1",
+			Owner:    "owner-uid",
 			Services: map[string]string{"node:echo": "127.0.0.1:9000"},
 			SVCLan:   map[string]string{"node:echo": "192.168.1.10:9000"},
 			SvcBinds: map[string]string{"node:echo": "c-1"},
@@ -178,8 +181,6 @@ func TestStartRegistersThroughProtocol(t *testing.T) {
 		CAPath:    caPath,
 		CertFile:  certFile,
 		KeyFile:   keyFile,
-		Username:  "nodeagent",
-		Password:  "nodepw",
 	})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -194,6 +195,9 @@ func TestStartRegistersThroughProtocol(t *testing.T) {
 	}
 	if payload.NodeID == nil || *payload.NodeID != "emb-1" {
 		t.Fatalf("SVC_REG node_id = %v,期望 emb-1", payload.NodeID)
+	}
+	if payload.Owner != "owner-uid" {
+		t.Fatalf("SVC_REG owner = %q,期望真实属主 owner-uid", payload.Owner)
 	}
 	byID := map[string]frame.SvcEntry{}
 	for _, e := range payload.Services {
@@ -228,23 +232,29 @@ func TestStartRegistersThroughProtocol(t *testing.T) {
 	}
 }
 
-// TestStartRejectsInvalid 启动期错误快速失败(非回环 WebDAV 无 opt-in/无服务/缺凭证)。
+// TestStartRejectsInvalid 启动期错误快速失败(非回环 WebDAV 无 opt-in/无服务/缺属主)。
 func TestStartRejectsInvalid(t *testing.T) {
 	ctx := context.Background()
 	if _, err := Start(ctx, Options{}); err == nil || !strings.Contains(err.Error(), "CloudAddr") {
 		t.Fatalf("空 CloudAddr 应报错,实际 %v", err)
 	}
+	if _, err := Start(ctx, Options{
+		Node:      config.EmbeddedNode{Enabled: true, Services: map[string]string{"node:echo": "127.0.0.1:1"}},
+		CloudAddr: "127.0.0.1:1", CAPath: "x", CertFile: "c", KeyFile: "k",
+	}); err == nil || !strings.Contains(err.Error(), "Owner") {
+		t.Fatalf("缺 owner 应报错,实际 %v", err)
+	}
 	_, err := Start(ctx, Options{
-		Node: config.EmbeddedNode{Enabled: true, Services: map[string]string{"node:echo": "127.0.0.1:1"},
+		Node: config.EmbeddedNode{Enabled: true, Owner: "u-owner", Services: map[string]string{"node:echo": "127.0.0.1:1"},
 			WebDAV: &config.EmbeddedWebDAV{Root: t.TempDir(), Addr: "0.0.0.0:0"}},
-		CloudAddr: "127.0.0.1:1", CAPath: "x", Username: "u", Password: "p",
+		CloudAddr: "127.0.0.1:1", CAPath: "x", CertFile: "c", KeyFile: "k",
 	})
 	if err == nil || !strings.Contains(err.Error(), "WebDAV") {
 		t.Fatalf("非回环 WebDAV 未 opt-in 应启动失败,实际 %v", err)
 	}
 	if _, err := Start(ctx, Options{
-		Node: config.EmbeddedNode{Enabled: true}, CloudAddr: "127.0.0.1:1",
-		CAPath: "x", Username: "u", Password: "p",
+		Node: config.EmbeddedNode{Enabled: true, Owner: "u-owner"}, CloudAddr: "127.0.0.1:1",
+		CAPath: "x", CertFile: "c", KeyFile: "k",
 	}); err == nil || !strings.Contains(err.Error(), "未配置") {
 		t.Fatalf("无服务应报错,实际 %v", err)
 	}
