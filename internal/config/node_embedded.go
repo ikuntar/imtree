@@ -123,10 +123,107 @@ func validateEmbeddedNode(n *EmbeddedNode) error {
 		}
 	}
 
+	if n.LanRelay != nil {
+		n.LanRelay.Listen = strings.TrimSpace(n.LanRelay.Listen)
+		n.LanRelay.Advertise = strings.TrimSpace(n.LanRelay.Advertise)
+		if n.LanRelay.Enabled {
+			if err := validateEmbeddedLanRelay(n.LanRelay); err != nil {
+				return err
+			}
+		}
+	}
+
 	if len(n.Services) == 0 && len(n.Shares) == 0 && n.WebDAV == nil {
 		return fmt.Errorf("config: node.enabled=true 但未配置 services/shares/webdav.root(至少一项)")
 	}
 	return nil
+}
+
+// validateEmbeddedLanRelay 校验 node.lan_relay(启用时):listen 必填合法,
+// advertise 省略可由明确非通配 listen 推导,否则必填;两者均须 host:port
+// 且禁空白/控制字符。非回环 listen 本身即 opt-in,无需额外 allow flag。
+func validateEmbeddedLanRelay(lr *EmbeddedLanRelay) error {
+	if lr.Listen == "" {
+		return fmt.Errorf("config: node.lan_relay.enabled=true 但 node.lan_relay.listen 为空(须 host:port)")
+	}
+	listenHost, listenPort, err := splitEmbeddedHostPort("node.lan_relay.listen", lr.Listen)
+	if err != nil {
+		return err
+	}
+	if lr.Advertise == "" {
+		if embeddedLanRelayHostWildcard(listenHost) {
+			return fmt.Errorf("config: node.lan_relay.advertise 必填(listen %q 的主机为空或通配地址,无法推导)", lr.Listen)
+		}
+		if embeddedPortZero(listenPort) {
+			return fmt.Errorf("config: node.lan_relay.advertise 必填(listen %q 端口为 0,无法推导可拨达地址)", lr.Listen)
+		}
+		lr.Advertise = lr.Listen
+	} else {
+		advHost, advPort, err := splitEmbeddedHostPort("node.lan_relay.advertise", lr.Advertise)
+		if err != nil {
+			return err
+		}
+		if embeddedLanRelayHostWildcard(advHost) {
+			return fmt.Errorf("config: node.lan_relay.advertise %q 的主机为空或通配地址(须可拨达 host:port)", lr.Advertise)
+		}
+		if embeddedPortZero(advPort) {
+			return fmt.Errorf("config: node.lan_relay.advertise %q 端口不能为 0(须可拨达 1..65535)", lr.Advertise)
+		}
+	}
+	return nil
+}
+
+func splitEmbeddedHostPort(field, addr string) (host, port string, err error) {
+	for _, r := range addr {
+		if r <= 0x20 || r == 0x7f {
+			return "", "", fmt.Errorf("config: %s %q 非法(禁止空白/控制字符)", field, addr)
+		}
+	}
+	h, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", "", fmt.Errorf("config: %s %q 非法(须 host:port): %w", field, addr, err)
+	}
+	if p == "" || !embeddedPortNumeric(p) {
+		return "", "", fmt.Errorf("config: %s %q 端口非法(须数字 0..65535)", field, addr)
+	}
+	return h, p, nil
+}
+
+func embeddedPortNumeric(port string) bool {
+	if len(port) > 5 {
+		return false
+	}
+	n := 0
+	for i := 0; i < len(port); i++ {
+		c := port[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n <= 65535
+}
+
+func embeddedPortZero(port string) bool {
+	n := 0
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+		n = n*10 + int(port[i]-'0')
+	}
+	return n == 0
+}
+
+func embeddedLanRelayHostWildcard(host string) bool {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return true
+	}
+	if ip := net.ParseIP(strings.Trim(h, "[]")); ip != nil && ip.IsUnspecified() {
+		return true
+	}
+	return false
 }
 
 // validateEmbeddedNodeID:节点 ID 进证书 CN 与 device_id("node:<id>"),限安全字符集。

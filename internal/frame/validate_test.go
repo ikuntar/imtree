@@ -175,6 +175,43 @@ func TestFrameValidateRequiredFields(t *testing.T) {
 		{"SVC_REG owner 含控制符", func() error {
 			return (&SvcRegPayload{NodeID: sptr("n1"), Owner: "u\nowner"}).Validate()
 		}, ErrBadFrame},
+		{"SVC_REG lan_relay 合法", func() error {
+			return (&SvcRegPayload{NodeID: sptr("n1"), LanRelay: "192.168.1.5:9443"}).Validate()
+		}, nil},
+		{"SVC_REG lan_relay 过长", func() error {
+			return (&SvcRegPayload{NodeID: sptr("n1"), LanRelay: strings.Repeat("a", 256)}).Validate()
+		}, ErrBadFrame},
+		{"SVC_REG lan_relay 含空白", func() error {
+			return (&SvcRegPayload{NodeID: sptr("n1"), LanRelay: "192.168.1.5 :9443"}).Validate()
+		}, ErrBadFrame},
+		{"SVC_REG lan_relay 含控制符", func() error {
+			return (&SvcRegPayload{NodeID: sptr("n1"), LanRelay: "192.168.1.5\n:9443"}).Validate()
+		}, ErrBadFrame},
+
+		// ---------------- LAN_AUTH_REQ(0x92)/LAN_AUTH_RESP(0x93) ----------------
+		{"LAN_AUTH_REQ 齐全", func() error {
+			return (&LanAuthReqPayload{Ticket: sptr("t-1")}).Validate()
+		}, nil},
+		{"LAN_AUTH_REQ 缺 ticket", func() error {
+			return (&LanAuthReqPayload{}).Validate()
+		}, ErrBadFrame},
+		{"LAN_AUTH_REQ ticket 空串", func() error {
+			return (&LanAuthReqPayload{Ticket: sptr("")}).Validate()
+		}, ErrBadFrame},
+		{"LAN_AUTH_REQ ticket 过长", func() error {
+			return (&LanAuthReqPayload{Ticket: sptr(strings.Repeat("a", 257))}).Validate()
+		}, ErrBadFrame},
+		{"LAN_AUTH_RESP 齐全", func() error {
+			ok := true
+			return (&LanAuthRespPayload{OK: &ok, ServiceID: "node:echo"}).Validate()
+		}, nil},
+		{"LAN_AUTH_RESP ok=false 通过", func() error {
+			ok := false
+			return (&LanAuthRespPayload{OK: &ok, Code: "ERR_SCOPE_DENIED"}).Validate()
+		}, nil},
+		{"LAN_AUTH_RESP 缺 ok", func() error {
+			return (&LanAuthRespPayload{}).Validate()
+		}, ErrBadFrame},
 
 		// ---------------- 顺带覆盖其余 *Payload 的 Validate ----------------
 		{"AUTH_OK 齐全", func() error {
@@ -293,7 +330,15 @@ func closeReqOK(p *ClosePayload) bool { return ptrNonEmpty(p.StreamID) }
 
 func ackReqOK(p *AckPayload) bool { return p.RIDRef != nil }
 
-func svcRegReqOK(p *SvcRegPayload) bool { return ptrNonEmpty(p.NodeID) }
+func svcRegReqOK(p *SvcRegPayload) bool {
+	return ptrNonEmpty(p.NodeID) && validLanRelayAddr(p.LanRelay)
+}
+
+func lanAuthReqReqOK(p *LanAuthReqPayload) bool {
+	return p.Ticket != nil && *p.Ticket != "" && len(*p.Ticket) <= 256
+}
+
+func lanAuthRespReqOK(p *LanAuthRespPayload) bool { return p.OK != nil }
 
 // FuzzFrameValidate:把任意 JSON 字节喂给每个 *Payload 的 Validate,断言
 // ①不 panic;②必填缺失(判据为 false)时 Validate 必返回非 nil 错(fail-closed)。
@@ -313,6 +358,9 @@ func FuzzFrameValidate(f *testing.F) {
 		[]byte(`{"stream_id":"s1","service_id":"svc1"}`),
 		[]byte(`{"stream_id":"s1"}`),
 		[]byte(`{"node_id":"n1","services":[]}`),
+		[]byte(`{"node_id":"n1","services":[],"lan_relay":"192.168.1.5:9443"}`),
+		[]byte(`{"ticket":"t-1"}`),
+		[]byte(`{"ok":true,"service_id":"node:echo"}`),
 		[]byte(`{"session_id":"s","user_id":"u","expires_at":"t","max_frame_bytes":1,"heartbeat_interval":1}`),
 		[]byte(`{"conv_id":"c1","client_msg_id":"m1","seq":1,"status":"ok","msg_ts":1}`),
 		[]byte(`{"code":"ERR_INTERNAL"}`),
@@ -370,6 +418,14 @@ func FuzzFrameValidate(f *testing.F) {
 		var sr SvcRegPayload
 		if json.Unmarshal(data, &sr) == nil {
 			check("SVC_REG", svcRegReqOK(&sr), sr.Validate)
+		}
+		var lr LanAuthReqPayload
+		if json.Unmarshal(data, &lr) == nil {
+			check("LAN_AUTH_REQ", lanAuthReqReqOK(&lr), lr.Validate)
+		}
+		var lresp LanAuthRespPayload
+		if json.Unmarshal(data, &lresp) == nil {
+			check("LAN_AUTH_RESP", lanAuthRespReqOK(&lresp), lresp.Validate)
 		}
 		var e ErrPayload
 		if json.Unmarshal(data, &e) == nil {

@@ -129,3 +129,53 @@ func TestEmbeddedNodeValidate(t *testing.T) {
 		t.Fatalf("未启用时不应校验 node 节: %v", err)
 	}
 }
+
+// TestEmbeddedNodeLanRelayConfig 校验 node.lan_relay(§6.4):enabled 时 listen/
+// advertise 规则、advertise 可推导与端口 0 拒绝;默认关闭。
+func TestEmbeddedNodeLanRelayConfig(t *testing.T) {
+	base := func() *Config {
+		c := Default()
+		c.Node = EmbeddedNode{
+			Enabled:  true,
+			Services: map[string]string{"node:echo": "127.0.0.1:9000"},
+			LanRelay: &EmbeddedLanRelay{Enabled: true, Listen: "192.168.1.10:19445"},
+		}
+		return c
+	}
+	c := base()
+	if err := c.Validate(); err != nil {
+		t.Fatalf("合法 lan_relay 配置应通过: %v", err)
+	}
+	if got := c.Node.LanRelay.Advertise; got != "192.168.1.10:19445" {
+		t.Fatalf("advertise 应由非通配 listen 推导,实际 %q", got)
+	}
+	c = base()
+	c.Node.LanRelay.Listen = "0.0.0.0:19445"
+	c.Node.LanRelay.Advertise = "192.168.1.10:19445"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("通配 listen + 显式 advertise 应通过: %v", err)
+	}
+	bad := []struct {
+		name string
+		lr   *EmbeddedLanRelay
+		want string
+	}{
+		{"enabled 缺 listen", &EmbeddedLanRelay{Enabled: true, Advertise: "192.168.1.10:1"}, "listen"},
+		{"通配 listen 缺 advertise", &EmbeddedLanRelay{Enabled: true, Listen: "0.0.0.0:19445"}, "advertise"},
+		{"advertise 通配", &EmbeddedLanRelay{Enabled: true, Listen: "192.168.1.10:19445", Advertise: "0.0.0.0:19445"}, "advertise"},
+		{"advertise 端口 0", &EmbeddedLanRelay{Enabled: true, Listen: "192.168.1.10:19445", Advertise: "192.168.1.10:0"}, "端口不能为 0"},
+		{"listen 推导端口 0", &EmbeddedLanRelay{Enabled: true, Listen: "192.168.1.10:0"}, "端口为 0"},
+		{"listen 非法", &EmbeddedLanRelay{Enabled: true, Listen: "bad"}, "listen"},
+		{"advertise 含空白", &EmbeddedLanRelay{Enabled: true, Listen: "192.168.1.10:19445", Advertise: "192.168.1.10 :19445"}, "advertise"},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base()
+			c.Node.LanRelay = tc.lr
+			err := c.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("期望错误含 %q,实际 %v", tc.want, err)
+			}
+		})
+	}
+}

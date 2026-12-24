@@ -103,10 +103,15 @@ func (n *NodeCore) svcReg(ctrl net.Conn, rid *ridRef) error {
 	}
 	nodeID := n.NodeID
 	owner := strings.TrimSpace(n.Owner)
+	// 只有 LAN 入口监听实际启用时才通告 relay 地址;避免半配置对外宣告死入口。
+	lanRelayAdvertise := ""
+	if strings.TrimSpace(n.LanRelayListen) != "" {
+		lanRelayAdvertise = strings.TrimSpace(n.LanRelayAdvertise)
+	}
 	ridNow := rid.rid()
 	if err := frame.WriteFrame(ctrl, frame.MustJSONFrame(frame.TypeSvcReg, ridNow,
 		frame.SvcRegPayload{NodeID: &nodeID, Services: entries, Shares: n.SvcShares,
-			Owner: owner})); err != nil {
+			Owner: owner, LanRelay: lanRelayAdvertise})); err != nil {
 		return fmt.Errorf("noded: 发 SVC_REG: %w", err)
 	}
 	f, err := frame.ReadFrame(ctrl)

@@ -95,6 +95,14 @@ func (p *pending) deliver(rid uint32, f *frame.Frame) bool {
 	return ok
 }
 
+// forget 丢弃某 rid 的等待者(开流发送失败/超时放弃时清理,防 pending map 泄漏)。
+// 已由 deliver 投递的条目已删除,重复 forget 是幂等空操作。
+func (p *pending) forget(rid uint32) {
+	p.mu.Lock()
+	delete(p.m, rid)
+	p.mu.Unlock()
+}
+
 // ackRIDRef 从 ACK/ERR 载荷取回填的 rid_ref。多流并发下,若应答帧头 RID 未回填,
 // 用它兜底精确匹配到 STREAM_OPEN 的 r,避免各连接互相串 ACK。取不到返回 false。
 func ackRIDRef(f *frame.Frame) (uint32, bool) {
@@ -474,6 +482,44 @@ func (c *Client) serveMappings(ctx context.Context, s *sess, p *pending) error {
 	return ctx.Err()
 }
 
+// openStream 发起一次 STREAM_OPEN 并等待其 ACK。lanRelay=true 时携带可选字段
+// lan_relay=true 试探节点 LAN 转发;成功返回该流标签/stream_id 与 ACK detail
+// (旧服务端/普通 relay 可为空)。失败沿用原错误事件文案与超时,并清理等待表
+// 条目(防 pending map 泄漏)。
+func (c *Client) openStream(s *sess, p *pending, svcID string, lanRelay bool) (r uint32, sid string, detail map[string]any, ok bool) {
+	r = s.nextRID()
+	sid = fmt.Sprintf("cli-%d", r)
+	ch := p.wait(r)
+	svc := svcID
+	payload := frame.StreamOpenPayload{StreamID: &sid, ServiceID: &svc}
+	if lanRelay {
+		payload.LanRelay = true
+	}
+	if err := s.send(frame.MustJSONFrame(frame.TypeStreamOpen, r, payload)); err != nil {
+		p.forget(r)
+		return 0, "", nil, false
+	}
+	select {
+	case f := <-ch:
+		if f.Type == frame.TypeErr {
+			var e struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			}
+			_ = json.Unmarshal(f.Payload, &e)
+			// 事件:error(开流被云端拒;单连接失败,映射继续)。
+			c.emit(Event{Kind: KindError, ServiceID: svcID,
+				Reason: fmt.Sprintf("开流失败 %s: %s %s", svcID, e.Code, e.Message)})
+			return 0, "", nil, false
+		}
+		return r, sid, ackDetail(f), true
+	case <-time.After(streamOpenTimeout):
+		p.forget(r)
+		c.emit(Event{Kind: KindError, ServiceID: svcID, Reason: "开流超时 " + svcID})
+		return 0, "", nil, false
+	}
+}
+
 // handleLocal 单路本地连接:有直传候选先短路(探测→对拷/失败回落),否则
 // 开流→双向泵→关流。流标签 r 全局唯一,多路并发互不串流;流结束只注销自己的
 // sink。直传不进云、不占流标签。上游句柄由 accept 循环按连接快照传入。
@@ -498,34 +544,33 @@ func (c *Client) handleLocal(u *upstream, svcID string, local net.Conn) {
 	}
 	defer local.Close()
 
-	// 流标签 r:本流唯一 RID。STREAM_OPEN 与随后该流所有上行 DATA 帧头都用 r,
-	// 使云端/网关按帧头 RID 把本流双向字节路由到本连接;stream_id 由 r 派生保证
-	// 唯一(cli-<r>)。本连接只等自己这次 STREAM_OPEN 的应答(等待者按 r 登记)。
-	r := s.nextRID()
-	sid := fmt.Sprintf("cli-%d", r)
-	ch := p.wait(r)
-	svc := svcID
-	if err := s.send(frame.MustJSONFrame(frame.TypeStreamOpen, r, frame.StreamOpenPayload{
-		StreamID: &sid, ServiceID: &svc,
-	})); err != nil {
+	// 先以 lan_relay=true 试探节点 LAN 转发:云端有 LAN 入口且授权通过会回
+	// ACK transport=lan_relay 详情(不占云端流槽/不绑定流);无入口、UDP 或旧
+	// 服务端忽略该字段时走普通云端 relay,ACK detail 为 transport=relay/空,
+	// 直接沿用本次 STREAM_OPEN 的流标签,不重复开流。
+	r, sid, detail, opened := c.openStream(s, p, svcID, true)
+	if !opened {
 		return
 	}
-	select {
-	case f := <-ch:
-		if f.Type == frame.TypeErr {
-			var e struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
-			}
-			_ = json.Unmarshal(f.Payload, &e)
-			// 事件:error(开流被云端拒;单连接失败,映射继续)。
-			c.emit(Event{Kind: KindError, ServiceID: svcID,
-				Reason: fmt.Sprintf("开流失败 %s: %s %s", svcID, e.Code, e.Message)})
+	if detailString(detail, "transport") == "lan_relay" {
+		nodeConn, relayAddr, lerr := c.tryLanRelay(ctx, detail, svcID)
+		if lerr == nil {
+			// LAN 节点转发成功:不注册云端 sink、不发 DATA/CLOSE(不占云端流)。
+			c.emit(Event{Kind: KindLanRelay, ServiceID: svcID, LocalAddr: relayAddr})
+			pumpLanRelay(ctx, local, nodeConn)
 			return
 		}
-	case <-time.After(streamOpenTimeout):
-		c.emit(Event{Kind: KindError, ServiceID: svcID, Reason: "开流超时 " + svcID})
-		return
+		// 尚未从本地连接读取任何业务字节:回落到普通云端 relay,重新发一个全新
+		// 的 STREAM_OPEN(新 rid/新 stream_id、LanRelay=false),不复用已发起的
+		// lan_relay 流标签,也不向其发送 DATA/CLOSE。
+		reason := lerr.Error()
+		c.logger().Warn("clid: LAN 节点转发失败,回落云端 relay",
+			"service", svcID, "reason", reason)
+		c.emit(Event{Kind: KindLanRelay, ServiceID: svcID, Reason: reason})
+		r, sid, _, opened = c.openStream(s, p, svcID, false)
+		if !opened {
+			return
+		}
 	}
 
 	// 登记本条流的下行落点(DATA 头 RID=r 精确投递到此连接;流结束只删自己的)。
@@ -556,12 +601,14 @@ func (c *Client) handleLocal(u *upstream, svcID string, local net.Conn) {
 	}
 	// CLOSE → ACK(短超时,尽力而为;另取请求 rid,携带本流 stream_id)
 	crid := s.nextRID()
-	ch = p.wait(crid)
+	ch := p.wait(crid)
 	if err := s.send(frame.MustJSONFrame(frame.TypeClose, crid, frame.ClosePayload{StreamID: &sid})); err != nil {
+		p.forget(crid)
 		return
 	}
 	select {
 	case <-ch:
 	case <-time.After(closeAckTimeout):
+		p.forget(crid)
 	}
 }

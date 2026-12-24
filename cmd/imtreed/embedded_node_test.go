@@ -137,3 +137,51 @@ func TestWriteEmbeddedNodeCert(t *testing.T) {
 		t.Fatalf("重复签发应覆盖成功: %v", err)
 	}
 }
+
+// TestWriteEmbeddedLanRelayCert 内置节点 LAN 入口证书:ServerAuth-only、CN 与
+// DNS SAN 均为 nodeID(客户端按 ServerName=nodeID 校验)、私钥 0600。
+func TestWriteEmbeddedLanRelayCert(t *testing.T) {
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	ca, err := pki.LoadOrInit(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPath, keyPath, err := writeEmbeddedLanRelayCert(cfg.DataDir, "emb-lan", ca)
+	if err != nil {
+		t.Fatalf("writeEmbeddedLanRelayCert: %v", err)
+	}
+	if filepath.Base(certPath) != "embedded-lan-relay.crt" || filepath.Base(keyPath) != "embedded-lan-relay.key" {
+		t.Fatalf("证书路径不符: %s / %s", certPath, keyPath)
+	}
+	if fi, err := os.Stat(keyPath); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("私钥权限应 0600: err=%v", err)
+	}
+	raw, err := os.ReadFile(certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blk, _ := pem.Decode(raw)
+	if blk == nil {
+		t.Fatal("证书 PEM 解析失败")
+	}
+	cert, err := x509.ParseCertificate(blk.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cert.Subject.CommonName != "emb-lan" || len(cert.DNSNames) != 1 || cert.DNSNames[0] != "emb-lan" {
+		t.Fatalf("CN/DNS SAN 应为 emb-lan: CN=%q SAN=%v", cert.Subject.CommonName, cert.DNSNames)
+	}
+	hasClient, hasServer := false, false
+	for _, eku := range cert.ExtKeyUsage {
+		switch eku {
+		case x509.ExtKeyUsageClientAuth:
+			hasClient = true
+		case x509.ExtKeyUsageServerAuth:
+			hasServer = true
+		}
+	}
+	if !hasServer || hasClient {
+		t.Fatalf("LAN 入口叶应仅含 ServerAuth: client=%v server=%v", hasClient, hasServer)
+	}
+}

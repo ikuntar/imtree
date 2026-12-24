@@ -51,16 +51,20 @@ const (
 	TypeData       byte = 0x80 // 二进制:服务流裸字节(哑管道,§6.2)
 	TypeSvcReg     byte = 0x90 // node→S 服务注册(§6.1)
 	TypeSvcList    byte = 0x91 // S→C 服务发现信封(§6.3)
-	TypePing       byte = 0xF0 // 双向心跳
-	TypePong       byte = 0xF1 // 心跳应答(回填 PING rid)
+	// LAN 转发入口票据核验(§6.4):node→S 请求云端核验客户端一次性 ticket,
+	// 云端重新鉴权/查服务后回 LAN_AUTH_RESP(rid 回填请求帧)。
+	TypeLanAuthReq  byte = 0x92 // node→S LAN 转发入口票据核验请求
+	TypeLanAuthResp byte = 0x93 // S→node LAN 票据核验应答
+	TypePing        byte = 0xF0 // 双向心跳
+	TypePong        byte = 0xF1 // 心跳应答(回填 PING rid)
 )
 
 // IsJSONType 判定载荷是否为 JSON 帧。
 // §2.1 文字说 JSON=0x01-0x3F、二进制=0x80-0x9F,但 §2.2 表把 0x90/0x91
 // 明确标 JSON,PING(0xF0)/PONG(0xF1) 载荷同样是 JSON 对象——以逐类型表
 // 为准(§2.2 是字段级冻结真相):
-// JSON = 0x01-0x3F(含 GRP 0x21-0x23)∪ {0x90,0x91} ∪ {0xF0,0xF1};
-// 0x80-0x9F 其余位段视为二进制预留(仅 0x80 DATA 已启用)。
+// JSON = 0x01-0x3F(含 GRP 0x21-0x23)∪ {0x90,0x91,0x92,0x93} ∪ {0xF0,0xF1};
+// 0x80-0x9F 其余位段视为二进制预留(仅 0x80 DATA 已启用;0x90-0x93 为 JSON 信封/核验帧)。
 //
 // 审计 M-4 根因:此前漏了 0xF0/0xF1,PONG 载荷 {"nonce":...} 被 DecodeJSON
 // 以「非 JSON 帧」拒绝,调用方吞错后心跳 nonce 永久丢失。新增 JSON 帧型必须
@@ -69,7 +73,7 @@ func IsJSONType(t byte) bool {
 	switch {
 	case t >= 0x01 && t <= 0x3F: // AUTH..CLOSE(含 GRP 0x21-0x23)+ 预留 JSON 段
 		return true
-	case t == TypeSvcReg, t == TypeSvcList: // §6.3 信封(表内标 JSON)
+	case t == TypeSvcReg, t == TypeSvcList, t == TypeLanAuthReq, t == TypeLanAuthResp: // §6.3/§6.4 JSON 帧
 		return true
 	case t == TypePing, t == TypePong: // §2.3 心跳载荷 {"nonce":...}
 		return true

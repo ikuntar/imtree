@@ -233,9 +233,11 @@ store: 读 DDL db/schema.sql: no such file or directory
 | `webdav.addr` | `127.0.0.1:0` | WebDAV 监听地址;默认仅回环、内核分配端口。 |
 | `webdav.read_only` | `false` | WebDAV 只读模式。 |
 | `webdav.allow_nonloopback` | `false` | 允许 WebDAV 绑非回环地址。**WebDAV 服务自身零鉴权**(访问控制在上层流平面),非回环绑定必须显式开启且风险自担(与 `imtree-node` 同边界)。 |
+| `lan_relay` | 空 | 可选 LAN 节点转发入口(2026-12-24):`{ "enabled": true, "listen": "0.0.0.0:19445", "advertise": "192.168.1.10:19445" }`;默认关闭。启用时节点自动签发 ServerAuth-only 证书(CN/DNS=node.id),客户端同网时优先经此转发、云端仍鉴权(一次性 ticket 15s),失败回落 relay;服务无需暴露 LAN 端口 |
 
 同局域网转发注意:
 - 默认 `direct_hint=relay`:客户端经云端网关中继;内嵌节点与云同机时中继只多一段本机回环,不绕公网。
+- 推荐 opt-in **LAN 节点转发**(`node.lan_relay`,默认关闭):客户端本地映射的 TCP 连接先向云端 `STREAM_OPEN(lan_relay=true)` 鉴权取一次性 ticket,再直连节点 LAN 入口做 TLS1.3 + ticket 握手;节点经已有 mTLS 控制隧道向云端核验后转发 `services[service_id]`,数据不过云、服务可继续只绑回环;失败自动回落云端 relay(不迁移已开始流)。节点入口需显式配置 `listen`/`advertise`(独立节点另需 `cert`/`key`,可用 `imtree-certgen -server` 签发),测试/协议见 docs/PROTOCOL.md §6.4。
 - 要同局域网直传必须同时满足:① 本地服务**真的监听**客户端可达的 LAN 地址(WebDAV 需 `allow_nonloopback=true` + 非回环 `addr`,直传建议用固定端口而非 `:0`);② `svc_lan_map` 填该地址。否则客户端直传失败会按协议自动回落 `relay`(用户无感,只多一点中继开销)。
 - 内置节点仍是独立节点身份/隧道(不直写云端注册表),`nodes.tunnel_status`、心跳离线、节点级限速、属主归属与审计语义与独立 `imtree-node` 完全一致。
 - 服务/共享跟随 `owner` 真实账号:要在 `/v1/services` 看到/使用这些服务,用属主账号登录,配 `svc_binds` 绑到会话,或把 `owner` 改为自己的账号后重启。不存在“节点账号/节点口令”,也无需在 `config.json` 写口令。

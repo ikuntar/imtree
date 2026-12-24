@@ -116,9 +116,16 @@ type session struct {
 	bridges  map[uint32]*bridge // prid → 桥(并发多流主表)
 	byStream map[string]*bridge // stream_id → 桥(CLOSE 载荷定位反查表)
 	// UDP 伪连接桥(Q6):每条 STREAM_OPEN(proto_hint=udp)一条 udpBridge,
-	// 该服务内多个伪连接共享此流标签(prid=RID);DATA 载荷自带 4B 伪连接标签定位。
+	// 该服务内多个伪连接共享此流标签(prid);DATA 载荷自带 4B 伪连接标签定位。
 	udp       map[uint32]*udpBridge
 	udpStream map[string]*udpBridge
+	// LAN 转发入口票据核验:rid→等待应答(单帧缓冲 chan);frameLoop 收
+	// LAN_AUTH_RESP/ERR 按 rid 投递,未知 rid 忽略(不阻塞帧循环)。
+	lanMu          sync.Mutex
+	lanPending     map[uint32]chan *frame.Frame
+	done           chan struct{} // 会话结束信号(closeAll 关闭)
+	doneOnce       sync.Once
+	lanAuthTimeout time.Duration // 0=默认 5s;测试可注入短值
 }
 
 func (s *session) nextRID() uint32 {
@@ -133,6 +140,102 @@ func (s *session) sendFrame(f *frame.Frame) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	return frame.WriteFrame(s.ctrl, f)
+}
+
+// registerLanPending 登记一个 LAN_AUTH_REQ 的等待通道(rid 唯一)。
+func (s *session) registerLanPending(rid uint32) chan *frame.Frame {
+	ch := make(chan *frame.Frame, 1)
+	s.lanMu.Lock()
+	if s.lanPending == nil {
+		s.lanPending = make(map[uint32]chan *frame.Frame)
+	}
+	s.lanPending[rid] = ch
+	s.lanMu.Unlock()
+	return ch
+}
+
+// unregisterLanPending 摘除等待项(仅摘自己,幂等)。
+func (s *session) unregisterLanPending(rid uint32, ch chan *frame.Frame) {
+	s.lanMu.Lock()
+	if cur, ok := s.lanPending[rid]; ok && cur == ch {
+		delete(s.lanPending, rid)
+	}
+	s.lanMu.Unlock()
+}
+
+// deliverLanPending 按帧头 rid 把 LAN_AUTH_RESP/ERR 投递给等待者;非阻塞,
+// 未知 rid 返回 false(由调用方容忍忽略)。
+func (s *session) deliverLanPending(f *frame.Frame) bool {
+	s.lanMu.Lock()
+	ch, ok := s.lanPending[f.RID]
+	if ok {
+		delete(s.lanPending, f.RID)
+	}
+	s.lanMu.Unlock()
+	if !ok {
+		return false
+	}
+	select {
+	case ch <- f:
+	default:
+	}
+	return true
+}
+
+// shutdownDone 发出会话结束信号(幂等;唤醒在途 requestLanAuth)。
+func (s *session) shutdownDone() {
+	if s.done == nil {
+		return
+	}
+	s.doneOnce.Do(func() { close(s.done) })
+}
+
+// requestLanAuth 经当前隧道向云端发 LAN_AUTH_REQ 并等待 LAN_AUTH_RESP。
+// rid 取本会话唯一序列(避让启动期 AUTH/SVC_REG rid);超时默认 5s;
+// 会话结束/ctx 取消立即返回错误。TypeErr 视为失败。
+func (s *session) requestLanAuth(ctx context.Context, ticket string) (*frame.LanAuthRespPayload, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req := frame.LanAuthReqPayload{Ticket: &ticket}
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("noded: LAN_AUTH_REQ 载荷非法: %w", err)
+	}
+	rid := s.nextRID()
+	ch := s.registerLanPending(rid)
+	defer s.unregisterLanPending(rid, ch)
+	if err := s.sendFrame(frame.MustJSONFrame(frame.TypeLanAuthReq, rid, &req)); err != nil {
+		return nil, fmt.Errorf("noded: 发 LAN_AUTH_REQ: %w", err)
+	}
+	timeout := s.lanAuthTimeout
+	if timeout <= 0 {
+		timeout = lanAuthTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.done:
+		return nil, errors.New("noded: 隧道会话已结束,无法核验 LAN ticket")
+	case <-timer.C:
+		return nil, errors.New("noded: 等 LAN_AUTH_RESP 超时")
+	case f := <-ch:
+		if f.Type == frame.TypeErr {
+			return nil, fmt.Errorf("noded: LAN_AUTH 被拒: %s", errDetail(f))
+		}
+		if f.Type != frame.TypeLanAuthResp {
+			return nil, fmt.Errorf("noded: LAN_AUTH 应答帧型异常 0x%02X", f.Type)
+		}
+		var resp frame.LanAuthRespPayload
+		if err := f.DecodeJSON(&resp); err != nil {
+			return nil, fmt.Errorf("noded: LAN_AUTH_RESP 载荷非法: %w", err)
+		}
+		if err := resp.Validate(); err != nil {
+			return nil, fmt.Errorf("noded: LAN_AUTH_RESP 校验失败: %w", err)
+		}
+		return &resp, nil
+	}
 }
 
 // addBridge 登记新桥(以 f.RID 即 prid 为流标签;**不覆盖**同会话既有桥),
@@ -233,6 +336,7 @@ func (s *session) lookupUDPByStream(streamID string) *udpBridge {
 
 // closeAll 会话断开:清空各表并就地收敛全部桥(TCP+UDP;帧循环退出兜底,幂等)。
 func (s *session) closeAll() {
+	s.shutdownDone()
 	s.mu.Lock()
 	all := make([]*bridge, 0, len(s.bridges))
 	for _, b := range s.bridges {
@@ -256,8 +360,11 @@ func (s *session) closeAll() {
 // frameLoop 控制流帧循环:分发 STREAM_OPEN/CLOSE/DATA/ERR,未知帧型容忍忽略
 // (§2.2);IO 错误(含 ctx 取消掐流)→ 上抛断连语义。
 func (n *NodeCore) frameLoop(ctx context.Context, ctrl net.Conn, rid *ridRef) error {
-	s := &session{ctx: ctx, ctrl: ctrl, ridSeq: rid.next} // 延续会话 rid 序列
-	defer s.closeAll()                                    // 会话断开:全部桥就地收敛
+	s := &session{ctx: ctx, ctrl: ctrl, ridSeq: rid.next, done: make(chan struct{})} // 延续会话 rid 序列
+	// 认证/注册完成后发布活跃会话给 LAN 转发入口;退出时仅清理自己。
+	n.setActiveLanSession(s)
+	defer s.closeAll() // 会话断开:全部桥就地收敛 + 唤醒在途 LAN 核验
+	defer n.clearActiveLanSession(s)
 	for {
 		f, err := frame.ReadFrame(ctrl)
 		if err != nil {
@@ -291,9 +398,17 @@ func (n *NodeCore) frameLoop(ctx context.Context, ctrl net.Conn, rid *ridRef) er
 			}
 		case frame.TypePong:
 			// 对端对节点心跳的应答:入站活动本身已由读循环记入,无需处理。
+		case frame.TypeLanAuthResp:
+			// LAN 票据核验应答:按 rid 投递给等待者,未知 rid 容忍忽略(§2.2)。
+			s.deliverLanPending(f)
 		case frame.TypeErr:
-			// 云端错误通告:记日志,不断连(§7:是否重连由码表 retryable 决定,
-			// v1 节点侧先全部容忍;致命错最终体现为云端关流 → 帧循环 EOF)
+			// 云端错误通告:命中在途 LAN 核验则投递给等待者;其余记日志不断连
+			// (§7:是否重连由码表 retryable 决定,v1 节点侧先全部容忍;致命错
+			// 最终体现为云端关流 → 帧循环 EOF)
+			if s.deliverLanPending(f) {
+				n.logger().Warn("noded: 云端 ERR(LAN 核验)", "detail", errDetail(f))
+				break
+			}
 			n.logger().Warn("noded: 云端 ERR", "detail", errDetail(f))
 		default:
 			// 未知/未实现帧型:向前兼容忽略(§2.2)

@@ -48,24 +48,37 @@ func startEmbeddedNode(ctx context.Context, cfg *config.Config, db *store.DB, ca
 	if err != nil {
 		return nil, err
 	}
+	var lanCertFile, lanKeyFile string
+	if nd.LanRelay != nil && nd.LanRelay.Enabled {
+		lanCertFile, lanKeyFile, err = writeEmbeddedLanRelayCert(cfg.DataDir, nd.ID, ca)
+		if err != nil {
+			return nil, err
+		}
+	}
 	dialAddr, err := embeddedNodeDialAddr(cfg.NodeAddr)
 	if err != nil {
 		return nil, err
 	}
 	node, err := embeddednode.Start(ctx, embeddednode.Options{
-		Node:      nd,
-		CloudAddr: dialAddr,
-		CAPath:    filepath.Join(cfg.DataDir, "pki", "root_ca.crt"),
-		CertFile:  certFile,
-		KeyFile:   keyFile,
-		Logger:    logger,
+		Node:             nd,
+		CloudAddr:        dialAddr,
+		CAPath:           filepath.Join(cfg.DataDir, "pki", "root_ca.crt"),
+		CertFile:         certFile,
+		KeyFile:          keyFile,
+		LanRelayCertFile: lanCertFile,
+		LanRelayKeyFile:  lanKeyFile,
+		Logger:           logger,
 	})
 	if err != nil {
 		return nil, err
 	}
+	lanRelayLog := ""
+	if nd.LanRelay != nil && nd.LanRelay.Enabled {
+		lanRelayLog = nd.LanRelay.Advertise
+	}
 	logger.Info("内置资源节点启动", "node_id", nd.ID, "cloud", dialAddr,
 		"services", len(nd.Services), "shares", len(nd.Shares),
-		"owner", ownerUID)
+		"owner", ownerUID, "lan_relay", lanRelayLog)
 	return node, nil
 }
 
@@ -135,6 +148,46 @@ func writeEmbeddedNodeCert(dataDir, nodeID string, ca *pki.CA) (certPath, keyPat
 	}
 	if err := writeAtomic0600(keyPath, keyPEM); err != nil {
 		return "", "", fmt.Errorf("写内置节点私钥: %w", err)
+	}
+	return certPath, keyPath, nil
+}
+
+// writeEmbeddedLanRelayCert 为内置节点签发 LAN 转发入口 TLS 服务端叶:
+// ServerAuth-only,CN=node_id,DNS SAN=[node_id](客户端按 ServerName=node_id
+// 校验)。每次启动重签并原子落盘(DataDir/pki/embedded-lan-relay.crt|.key,0600)。
+func writeEmbeddedLanRelayCert(dataDir, nodeID string, ca *pki.CA) (certPath, keyPath string, err error) {
+	if ca == nil {
+		return "", "", errors.New("内置节点 LAN 证书: CA 为空")
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", "", fmt.Errorf("内置节点 LAN 密钥生成: %w", err)
+	}
+	certPEM, _, err := ca.IssueLeaf(pki.LeafRequest{
+		CommonName: nodeID,
+		DNSNames:   []string{nodeID},
+		PublicKey:  pub,
+		ServerOnly: true, // 仅 ServerAuth(服务端叶,不得冒充客户端)
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("内置节点 LAN 叶证书签发: %w", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return "", "", fmt.Errorf("内置节点 LAN 私钥编码: %w", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	dir := filepath.Join(dataDir, "pki")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", fmt.Errorf("创建 pki 目录: %w", err)
+	}
+	certPath = filepath.Join(dir, "embedded-lan-relay.crt")
+	keyPath = filepath.Join(dir, "embedded-lan-relay.key")
+	if err := writeAtomic0600(certPath, certPEM); err != nil {
+		return "", "", fmt.Errorf("写内置节点 LAN 证书: %w", err)
+	}
+	if err := writeAtomic0600(keyPath, keyPEM); err != nil {
+		return "", "", fmt.Errorf("写内置节点 LAN 私钥: %w", err)
 	}
 	return certPath, keyPath, nil
 }

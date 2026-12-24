@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
 )
 
 // jsonNoEscape:v1 载荷无需 HTML 转义;setEscape(false) 保证同样本序列化字节全等
@@ -339,6 +340,9 @@ type StreamOpenPayload struct {
 	ServiceID   *string `json:"service_id"`             // *
 	ProtoHint   string  `json:"proto_hint,omitempty"`   // tcp|udp
 	WindowBytes int64   `json:"window_bytes,omitempty"` // 示意 65536
+	// LanRelay 可选:true=优先 LAN 节点转发。云端鉴权通过且有节点入口(非 UDP)
+	// 时改回 ACK(detail.transport=lan_relay)+ 一次性 ticket;缺省/false=云端 relay。
+	LanRelay bool `json:"lan_relay,omitempty"`
 }
 
 // Validate 必填校验 + proto_hint 白名单(空/tcp/udp;未知值属帧契约错误)。
@@ -424,15 +428,36 @@ type SvcRegPayload struct {
 	// shares.owner_id / nodes.owner_id。node_cert 鉴权节点必填(缺失→
 	// ERR_SCOPE_DENIED);旧 password 节点会话可省略,回退会话用户为属主。
 	Owner string `json:"owner,omitempty"`
+	// LanRelay 可选(只增字段,§6.4):节点 LAN 转发入口 host:port(节点启用
+	// LAN 转发入口时通告;空=无入口)。仅写入内存注册表各服务条目的 node.relay,
+	// 不新增 DB 列,旧节点不发=行为不变。
+	LanRelay string `json:"lan_relay,omitempty"`
 }
 
-// Validate 必填校验 + 可选 owner 形状约束。
+// validLanRelayAddr 校验 SVC_REG.lan_relay 字符串形状:≤255 字节且不含空白/
+// 控制字符(内容本身不做 host:port 解析,留到 STREAM_OPEN 签发时再判定可用性)。
+func validLanRelayAddr(s string) bool {
+	if len(s) > 255 {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// Validate 必填校验 + 可选 owner/lan_relay 形状约束。
 func (p *SvcRegPayload) Validate() error {
 	if err := requireField("SVC_REG", "node_id", p.NodeID != nil && *p.NodeID != ""); err != nil {
 		return err
 	}
 	if len(p.Owner) > 128 || strings.ContainsAny(p.Owner, "\r\n\x00") {
 		return fmt.Errorf("%w: SVC_REG.owner 非法(≤128 字符且不含控制符)", ErrBadFrame)
+	}
+	if !validLanRelayAddr(p.LanRelay) {
+		return fmt.Errorf("%w: SVC_REG.lan_relay 非法(≤255 字符且不含空白/控制符)", ErrBadFrame)
 	}
 	return nil
 }
@@ -441,6 +466,40 @@ func (p *SvcRegPayload) Validate() error {
 type SvcListPayload struct {
 	SvcSchema *int       `json:"svc_schema"` // =1
 	Services  []SvcEntry `json:"services"`
+}
+
+// ------------------------------------------ LAN_AUTH_REQ(0x92)/RESP(0x93)(§6.4)
+
+// LanAuthReqPayload node→S LAN 转发入口票据核验请求(§6.4):节点收到客户端
+// 出示的一次性 ticket 后经已有节点证书隧道请云端核验。ticket 明文不记日志。
+type LanAuthReqPayload struct {
+	Ticket *string `json:"ticket"` // *
+}
+
+// Validate ticket 必填非空且长度 ≤256(防畸形超长票据撑爆内存/日志)。
+func (p *LanAuthReqPayload) Validate() error {
+	if err := requireField("LAN_AUTH_REQ", "ticket", p.Ticket != nil && *p.Ticket != ""); err != nil {
+		return err
+	}
+	if len(*p.Ticket) > 256 {
+		return fmt.Errorf("%w: LAN_AUTH_REQ.ticket 过长(≤256 字符)", ErrBadFrame)
+	}
+	return nil
+}
+
+// LanAuthRespPayload S→node LAN 票据核验应答(§6.4;rid 回填请求帧)。
+// ok=true 时 ServiceID 为允许转发的目标服务 id;失败时 ok=false + Code/Message
+// (码取 §7,message 不泄露票据/内部细节)。
+type LanAuthRespPayload struct {
+	OK        *bool  `json:"ok"` // *
+	ServiceID string `json:"service_id,omitempty"`
+	Code      string `json:"code,omitempty"`
+	Message   string `json:"message,omitempty"`
+}
+
+// Validate ok 必填(失败应答也必须显式带 ok=false)。
+func (p *LanAuthRespPayload) Validate() error {
+	return requireField("LAN_AUTH_RESP", "ok", p.OK != nil)
 }
 
 // ------------------------------------------------------ PING(0xF0)/PONG(0xF1)

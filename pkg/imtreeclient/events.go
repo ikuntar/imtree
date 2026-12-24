@@ -20,11 +20,12 @@ import (
 
 // Event.Kind 取值(宿主观测面五类)。
 const (
-	KindState    = "state"    // 会话状态迁移(State 字段有效)
-	KindServices = "services" // 服务发现整表(ServiceIDs 有效)
-	KindMapping  = "mapping"  // 某映射本地监听就绪(LocalAddr=实际地址)
-	KindDirect   = "direct"   // 直传命中/降级(Reason 空=命中)
-	KindError    = "error"    // 不可恢复错误或持久化失败(Reason=错误文本)
+	KindState    = "state"     // 会话状态迁移(State 字段有效)
+	KindServices = "services"  // 服务发现整表(ServiceIDs 有效)
+	KindMapping  = "mapping"   // 某映射本地监听就绪(LocalAddr=实际地址)
+	KindDirect   = "direct"    // 直传命中/降级(Reason 空=命中)
+	KindLanRelay = "lan_relay" // LAN 节点转发命中/失败回落(LocalAddr=节点入口,Reason=失败原因)
+	KindError    = "error"     // 不可恢复错误或持久化失败(Reason=错误文本)
 )
 
 // Event.State 取值(仅 Kind=KindState 时有意义)。
@@ -43,14 +44,15 @@ const (
 //	services → ServiceIDs(整表全部可用服务 id)
 //	mapping  → ServiceID + LocalAddr(实际监听地址;端口 0 时是分配到的真实端口)
 //	direct   → ServiceID + LocalAddr(命中时直连对端)+ Reason(降级原因)
+//	lan_relay→ ServiceID + LocalAddr(命中时节点入口地址)+ Reason(失败回落原因)
 //	error    → Reason(错误文本;可能带 ServiceID)
 type Event struct {
-	Kind       string   // state | services | mapping | direct | error
+	Kind       string   // state | services | mapping | direct | lan_relay | error
 	State      string   // Kind=state:connecting|online|offline|auth_failed
-	ServiceID  string   // services/mapping/direct 时的服务 id
-	LocalAddr  string   // mapping:本地监听地址(含实际端口);direct 命中:直连对端地址
+	ServiceID  string   // services/mapping/direct/lan_relay 时的服务 id
+	LocalAddr  string   // mapping:本地监听地址(含实际端口);direct 命中:直连对端地址;lan_relay 命中:节点入口地址
 	ServiceIDs []string // Kind=services:整表(全部可用服务 id)
-	Reason     string   // direct 降级原因 / auth_failed 的错误码 / error 文本
+	Reason     string   // direct/lan_relay 失败回落原因 / auth_failed 的错误码 / error 文本
 	TS         int64    // unix 毫秒(emit 自动填)
 
 	// detail 仅供引擎无回调兼容分支还原人读细节(登录成功的 user/到期、服务表
@@ -108,6 +110,12 @@ func (c *Client) printEvent(ev Event) {
 			return
 		}
 		fmt.Fprintf(c.out(), "回落 relay %s (%s): %s\n", ev.ServiceID, frame.ErrDirectFailed, ev.Reason)
+	case KindLanRelay:
+		if ev.Reason == "" { // 命中:Reason 空
+			fmt.Fprintf(c.out(), "LAN 转发 %s → %s\n", ev.ServiceID, ev.LocalAddr)
+			return
+		}
+		fmt.Fprintf(c.out(), "回落 relay %s (LAN 转发失败): %s\n", ev.ServiceID, ev.Reason)
 	case KindError:
 		if ev.Reason != "" {
 			fmt.Fprintln(c.out(), ev.Reason)

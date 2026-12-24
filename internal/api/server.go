@@ -53,6 +53,9 @@ type Server struct {
 	services *services.Registry
 	streams  *streamRouter
 	bw       *bwlimit.Limiter // Q15 三层字节限速(nil=不限,SetBWLimit 注入)
+	// lanTickets LAN 转发票据表(§6.4):零值可用(惰性建 map,见 lanrelay.go),
+	// 兼容 &Server{} 字面量与测试;不落库、不打印 ticket 明文。
+	lanTickets lanTicketStore
 	// attachmentsMax MSG head.attachments 条数上限(M-5;0=回落到协议缺省 8)。
 	// 启动装配期经 SetAttachmentsMax(config.Messages.AttachmentsMax) 注入,
 	// 运行期只读。
@@ -253,8 +256,8 @@ func (srv *Server) dispatch(sess *Session, f *frame.Frame) {
 				sess.Enqueue(errFromCode(ErrScopeDenied, "agent 缺少 svc:connect 作用域", f.RID))
 				return
 			}
-		case frame.TypeGrpAdd, frame.TypeGrpKick, frame.TypeGrpLeave, frame.TypeSvcReg:
-			sess.Enqueue(errFromCode(ErrScopeDenied, "agent 无权执行群管理或节点注册", f.RID))
+		case frame.TypeGrpAdd, frame.TypeGrpKick, frame.TypeGrpLeave, frame.TypeSvcReg, frame.TypeLanAuthReq:
+			sess.Enqueue(errFromCode(ErrScopeDenied, "agent 无权执行群管理、节点注册或 LAN 转发核验", f.RID))
 			return
 		}
 	}
@@ -290,6 +293,11 @@ func (srv *Server) dispatch(sess *Session, f *frame.Frame) {
 		srv.handleSvcReg(sess, f)
 	case frame.TypeSvcList:
 		srv.handleSvcList(sess, f)
+	case frame.TypeLanAuthReq:
+		srv.handleLanAuthReq(sess, f)
+	case frame.TypeLanAuthResp:
+		// S→node 帧:节点不会发给服务端;按未知帧容忍(计数、不断连、不回错)。
+		sess.countUnknown()
 	case frame.TypeData:
 		// 哑管道路由:DATA(0x80)载荷=裸字节,路由层禁止解析内层协议
 		// (DESIGN 裁决/§6.2 协议级不变量)——只按 stream_id 查表转发。

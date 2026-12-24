@@ -6,6 +6,7 @@ package frame
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -14,6 +15,7 @@ func sptr(s string) *string   { return &s }
 func iptr(v int) *int         { return &v }
 func i64ptr(v int64) *int64   { return &v }
 func u64ptr(v uint64) *uint64 { return &v }
+func bptr(v bool) *bool       { return &v }
 
 // validateNoPanic 执行 fn,panic 即记 fail;返回 error 供断言。
 func validateNoPanic(t *testing.T, name string, fn func() error) (err error) {
@@ -118,6 +120,35 @@ func TestValidateRequiredFields(t *testing.T) {
 		// ---- SVC_REG(0x90) ----
 		{"SVC_REG 缺 node_id", func() error { return (&SvcRegPayload{}).Validate() }, false},
 		{"SVC_REG 齐全", func() error { return (&SvcRegPayload{NodeID: sptr("n1")}).Validate() }, true},
+		{"SVC_REG lan_relay 合法", func() error {
+			return (&SvcRegPayload{NodeID: sptr("n1"), LanRelay: "192.168.1.5:9443"}).Validate()
+		}, true},
+		{"SVC_REG lan_relay 255 字符通过", func() error {
+			return (&SvcRegPayload{NodeID: sptr("n1"), LanRelay: strings.Repeat("a", 255)}).Validate()
+		}, true},
+		{"SVC_REG lan_relay 256 字符超限", func() error {
+			return (&SvcRegPayload{NodeID: sptr("n1"), LanRelay: strings.Repeat("a", 256)}).Validate()
+		}, false},
+		{"SVC_REG lan_relay 含空白", func() error {
+			return (&SvcRegPayload{NodeID: sptr("n1"), LanRelay: "192.168.1.5 :9443"}).Validate()
+		}, false},
+		{"SVC_REG lan_relay 含控制符", func() error {
+			return (&SvcRegPayload{NodeID: sptr("n1"), LanRelay: "192.168.1.5\n:9443"}).Validate()
+		}, false},
+		// ---- LAN_AUTH_REQ(0x92) ----
+		{"LAN_AUTH_REQ 缺 ticket", func() error { return (&LanAuthReqPayload{}).Validate() }, false},
+		{"LAN_AUTH_REQ ticket 空串", func() error { return (&LanAuthReqPayload{Ticket: sptr("")}).Validate() }, false},
+		{"LAN_AUTH_REQ 齐全", func() error { return (&LanAuthReqPayload{Ticket: sptr("t-1")}).Validate() }, true},
+		{"LAN_AUTH_REQ ticket 256 字符通过", func() error {
+			return (&LanAuthReqPayload{Ticket: sptr(strings.Repeat("a", 256))}).Validate()
+		}, true},
+		{"LAN_AUTH_REQ ticket 257 字符超限", func() error {
+			return (&LanAuthReqPayload{Ticket: sptr(strings.Repeat("a", 257))}).Validate()
+		}, false},
+		// ---- LAN_AUTH_RESP(0x93) ----
+		{"LAN_AUTH_RESP 缺 ok", func() error { return (&LanAuthRespPayload{}).Validate() }, false},
+		{"LAN_AUTH_RESP 齐全", func() error { return (&LanAuthRespPayload{OK: bptr(true)}).Validate() }, true},
+		{"LAN_AUTH_RESP ok=false 通过", func() error { return (&LanAuthRespPayload{OK: bptr(false)}).Validate() }, true},
 		// ---- ACK(0x32) ----
 		{"ACK 缺 rid_ref", func() error { return (&AckPayload{}).Validate() }, false},
 		{"ACK 齐全", func() error { return (&AckPayload{RIDRef: u64ptr(1)}).Validate() }, true},
@@ -212,6 +243,95 @@ func TestAuthPayloadNewFieldsRoundTrip(t *testing.T) {
 				t.Fatalf("new fields should not break Validate: %v", err)
 			}
 		})
+	}
+}
+
+// TestLanRelayPayloadRoundTrip LAN 转发新增字段/帧型编解码保真:
+// STREAM_OPEN.lan_relay 与 SVC_REG.lan_relay 按 omitempty 省略零值;
+// LAN_AUTH_REQ/RESP 往返字段一致且 Validate 通过。
+func TestLanRelayPayloadRoundTrip(t *testing.T) {
+	// STREAM_OPEN:lan_relay=true 出现,缺省省略。
+	sid, svc := "s1", "node:echo"
+	so := StreamOpenPayload{StreamID: &sid, ServiceID: &svc, LanRelay: true}
+	f := MustJSONFrame(TypeStreamOpen, 1, &so)
+	var raw map[string]any
+	if err := f.DecodeJSON(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw["lan_relay"] != true {
+		t.Fatalf("STREAM_OPEN.lan_relay 应序列化为 true,实际 %v", raw["lan_relay"])
+	}
+	var soOut StreamOpenPayload
+	if err := f.DecodeJSON(&soOut); err != nil {
+		t.Fatal(err)
+	}
+	if !soOut.LanRelay || soOut.StreamID == nil || *soOut.StreamID != sid {
+		t.Fatalf("STREAM_OPEN 往返失真: %+v", soOut)
+	}
+	f2 := MustJSONFrame(TypeStreamOpen, 2, &StreamOpenPayload{StreamID: &sid, ServiceID: &svc})
+	raw = nil
+	if err := f2.DecodeJSON(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := raw["lan_relay"]; ok {
+		t.Fatal("STREAM_OPEN.lan_relay=false 应被 omitempty 省略")
+	}
+
+	// SVC_REG:节点 LAN 转发入口通告往返保真。
+	nid := "n1"
+	sr := SvcRegPayload{NodeID: &nid, LanRelay: "192.168.1.5:9443"}
+	f = MustJSONFrame(TypeSvcReg, 3, &sr)
+	raw = nil
+	if err := f.DecodeJSON(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw["lan_relay"] != "192.168.1.5:9443" {
+		t.Fatalf("SVC_REG.lan_relay 不符: %v", raw["lan_relay"])
+	}
+	var srOut SvcRegPayload
+	if err := f.DecodeJSON(&srOut); err != nil {
+		t.Fatal(err)
+	}
+	if srOut.LanRelay != sr.LanRelay || srOut.NodeID == nil || *srOut.NodeID != nid {
+		t.Fatalf("SVC_REG 往返失真: %+v", srOut)
+	}
+	if err := srOut.Validate(); err != nil {
+		t.Fatalf("SVC_REG lan_relay 往返后应通过 Validate: %v", err)
+	}
+
+	// LAN_AUTH_REQ:新 JSON 帧型(0x92)可编解码。
+	tk := "t-abc"
+	req := LanAuthReqPayload{Ticket: &tk}
+	f = MustJSONFrame(TypeLanAuthReq, 4, &req)
+	var reqOut LanAuthReqPayload
+	if err := f.DecodeJSON(&reqOut); err != nil {
+		t.Fatalf("LAN_AUTH_REQ 解码失败: %v", err)
+	}
+	if reqOut.Ticket == nil || *reqOut.Ticket != tk {
+		t.Fatalf("LAN_AUTH_REQ 往返失真: %+v", reqOut)
+	}
+	if err := reqOut.Validate(); err != nil {
+		t.Fatalf("LAN_AUTH_REQ Validate: %v", err)
+	}
+
+	// LAN_AUTH_RESP:新 JSON 帧型(0x93)可编解码(成功/失败两形态)。
+	resp := LanAuthRespPayload{OK: bptr(true), ServiceID: "node:echo"}
+	f = MustJSONFrame(TypeLanAuthResp, 5, &resp)
+	var respOut LanAuthRespPayload
+	if err := f.DecodeJSON(&respOut); err != nil {
+		t.Fatalf("LAN_AUTH_RESP 解码失败: %v", err)
+	}
+	if respOut.OK == nil || !*respOut.OK || respOut.ServiceID != "node:echo" {
+		t.Fatalf("LAN_AUTH_RESP 往返失真: %+v", respOut)
+	}
+	fail := LanAuthRespPayload{OK: bptr(false), Code: "ERR_SCOPE_DENIED", Message: "denied"}
+	f = MustJSONFrame(TypeLanAuthResp, 6, &fail)
+	raw = nil
+	if err := f.DecodeJSON(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw["ok"] != false || raw["code"] != "ERR_SCOPE_DENIED" || raw["message"] != "denied" {
+		t.Fatalf("LAN_AUTH_RESP 失败形态字段不符: %v", raw)
 	}
 }
 

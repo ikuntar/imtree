@@ -95,6 +95,18 @@ type EmbeddedNode struct {
 	SvcBinds map[string]string `json:"svc_binds,omitempty"`
 	Shares   []EmbeddedShare   `json:"shares,omitempty"`
 	WebDAV   *EmbeddedWebDAV   `json:"webdav,omitempty"`
+	// LanRelay 节点 LAN 转发入口(opt-in,§6.4):启用时独立 TLS 1.3 监听,
+	// 经 SVC_REG.lan_relay 通告 advertise(证书由 imtreed 启动时签发)。
+	LanRelay *EmbeddedLanRelay `json:"lan_relay,omitempty"`
+}
+
+// EmbeddedLanRelay 内置节点 LAN 转发入口配置(默认关闭)。
+// Listen 为监听 host:port;Advertise 为通告给云端的 host:port(可省略:当
+// Listen 主机明确非通配时推导为 listen,否则必填)。
+type EmbeddedLanRelay struct {
+	Enabled   bool   `json:"enabled"`
+	Listen    string `json:"listen"`
+	Advertise string `json:"advertise,omitempty"`
 }
 
 // EmbeddedShare 内置节点声明的一条共享目录元数据(实际文件访问由 WebDAV.Root 提供)。

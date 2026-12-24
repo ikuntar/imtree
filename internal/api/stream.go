@@ -627,6 +627,17 @@ func (srv *Server) handleSvcReg(sess *Session, f *frame.Frame) {
 			return
 		}
 	}
+	// SVC_REG.lan_relay(§6.4 可选字段):节点通告 LAN 转发入口 host:port 时,
+	// 把同一入口写入该节点每个服务条目的 node.relay 子键(SVC_LIST 随条目下发);
+	// 仅内存注册表条目字段,不新增 DB 列。Node nil 时创建。
+	if p.LanRelay != "" {
+		for i := range p.Services {
+			if p.Services[i].Node == nil {
+				p.Services[i].Node = map[string]any{}
+			}
+			p.Services[i].Node["relay"] = p.LanRelay
+		}
+	}
 	// 服务绑群(v1.1 可选字段 bind_conv):进注册表前摘掉「绑定到不存在/非成员/已解散会话」的
 	// 条目,使 SVC_LIST 的字段来源与 DB 授权口径一致;坏绑定不拒注册(可用性优先)。
 	srv.cleanSvcEntries(*p.NodeID, ownerUID, p.Services)
@@ -724,6 +735,28 @@ func (srv *Server) handleStreamOpen(sess *Session, f *frame.Frame) {
 	if !ent.Provider.Alive() {
 		sess.Enqueue(errFromCode(ErrNodeOfflineCode, "提供方离线,退避重连(§7)", f.RID))
 		return
+	}
+	// LAN 转发入口(§6.4):客户端请求 lan_relay 且服务非 UDP、节点通告了合法
+	// host:port 入口时,云端仅鉴权/签发一次性 ticket(绑定 uid/设备/节点/服务),
+	// 直接回 ACK detail(transport=lan_relay),不占并发槽、不 bind stream、也
+	// 不向节点转发 STREAM_OPEN。任一条件不满足则落回原云端 relay 路径(旧客户端
+	// /无入口节点行为完全不变)。
+	if p.LanRelay && ent.Proto != "udp" {
+		if relayAddr, ok := lanRelayAddr(ent); ok {
+			if ticket, expiresAt, ok := srv.issueLanTicket(sess, ent); ok {
+				sess.Enqueue(ackFrame(f.RID, map[string]any{
+					"service_id": ent.ID,
+					"transport":  "lan_relay",
+					"node_id":    ent.NodeID,
+					"relay_addr": relayAddr,
+					"ticket":     ticket,
+					"expires_at": expiresAt,
+				}))
+				// 审计:安全事件;target=服务 id,detail 只记阶段,绝不放 ticket 明文。
+				srv.auditEvent(sess.UserID(), audit.ActionLanRelay, ent.ID, "issue", true)
+				return
+			}
+		}
 	}
 	// stream_id 冲突:已被**其他会话**占用 → 拒绝(防抢注他人流);同会话
 	// 复用同 stream_id=幂等重开,先拆旧再绑。

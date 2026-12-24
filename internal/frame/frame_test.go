@@ -143,14 +143,14 @@ var jsonFrameTypes = []byte{
 	0x10, 0x11, 0x12, 0x13, // MSG / MSG_ACK / PULL / PULL_RESP
 	0x20, 0x21, 0x22, 0x23, // NOTE / GRP_ADD / GRP_KICK / GRP_LEAVE
 	0x30, 0x31, 0x32, // STREAM_OPEN / CLOSE / ACK
-	0x90, 0x91, // SVC_REG / SVC_LIST
+	0x90, 0x91, 0x92, 0x93, // SVC_REG / SVC_LIST / LAN_AUTH_REQ / LAN_AUTH_RESP
 	0xF0, 0xF1, // PING / PONG
 	// 预留 JSON 段边界(§2.2:0x01-0x3F 均为 JSON 位段)
 	0x04, 0x2F, 0x3F,
 }
 
 // TestDecodeJSONAllKnownJSONTypes 逐型过 DecodeJSON:每个 JSON 帧型都必须能解出
-// 合法 JSON 对象;非 JSON 位段(DATA 0x80、0x92、0xF2)必须回 ErrBadFrame。
+// 合法 JSON 对象;非 JSON 位段(DATA 0x80、0x94、0xF2)必须回 ErrBadFrame。
 func TestDecodeJSONAllKnownJSONTypes(t *testing.T) {
 	for _, typ := range jsonFrameTypes {
 		if !IsJSONType(typ) {
@@ -179,7 +179,7 @@ func TestDecodeJSONAllKnownJSONTypes(t *testing.T) {
 	}
 
 	// 非 JSON 位段:二进制 DATA 与未定义位段必须拒解码
-	for _, typ := range []byte{0x00, TypeData, 0x92, 0xF2, 0xFF} {
+	for _, typ := range []byte{0x00, TypeData, 0x94, 0xF2, 0xFF} {
 		if IsJSONType(typ) {
 			t.Errorf("帧型 0x%02X 不应判为 JSON 帧", typ)
 		}

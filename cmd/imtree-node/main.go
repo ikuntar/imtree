@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -54,6 +55,62 @@ type fileConfig struct {
 	SvcBinds  map[string]string `json:"svc_binds"`
 	Shares    []frame.SvcShare  `json:"shares"`
 	WebDAV    *webdavConfig     `json:"webdav"`
+	// LanRelay 节点 LAN 转发入口配置(opt-in,§6.4);字段可被同名环境变量
+	// IMTREE_NODE_LAN_RELAY_* 或 flag 覆盖/提供。
+	LanRelay *lanRelayConfig `json:"lan_relay,omitempty"`
+}
+
+type lanRelayConfig struct {
+	Enabled   bool   `json:"enabled"`
+	Listen    string `json:"listen"`
+	Advertise string `json:"advertise,omitempty"`
+	Cert      string `json:"cert,omitempty"`
+	Key       string `json:"key,omitempty"`
+}
+
+// 节点 LAN 转发入口环境变量名。
+const (
+	envNodeLanRelayListen    = "IMTREE_NODE_LAN_RELAY_LISTEN"
+	envNodeLanRelayAdvertise = "IMTREE_NODE_LAN_RELAY_ADVERTISE"
+	envNodeLanRelayCert      = "IMTREE_NODE_LAN_RELAY_CERT"
+	envNodeLanRelayKey       = "IMTREE_NODE_LAN_RELAY_KEY"
+)
+
+type resolvedLanRelay struct {
+	Enabled   bool
+	Listen    string
+	Advertise string
+	Cert      string
+	Key       string
+}
+
+// resolveLanRelay 合并 flag > env > 文件 的 LAN 转发入口字段。文件 enabled=true
+// 或任一 flag/env 字段非空即启用(env 本身可完整提供配置)。
+func resolveLanRelay(fc *lanRelayConfig, flagListen, flagAdvertise, flagCert, flagKey string) resolvedLanRelay {
+	var fileEnabled bool
+	var fileListen, fileAdvertise, fileCert, fileKey string
+	if fc != nil {
+		fileEnabled = fc.Enabled
+		fileListen, fileAdvertise, fileCert, fileKey = fc.Listen, fc.Advertise, fc.Cert, fc.Key
+	}
+	envListen := strings.TrimSpace(os.Getenv(envNodeLanRelayListen))
+	envAdvertise := strings.TrimSpace(os.Getenv(envNodeLanRelayAdvertise))
+	envCert := strings.TrimSpace(os.Getenv(envNodeLanRelayCert))
+	envKey := strings.TrimSpace(os.Getenv(envNodeLanRelayKey))
+	flagProvided := strings.TrimSpace(flagListen) != "" || strings.TrimSpace(flagAdvertise) != "" ||
+		strings.TrimSpace(flagCert) != "" || strings.TrimSpace(flagKey) != ""
+	envProvided := envListen != "" || envAdvertise != "" || envCert != "" || envKey != ""
+	enabled := fileEnabled || envProvided || flagProvided
+	if !enabled {
+		return resolvedLanRelay{}
+	}
+	return resolvedLanRelay{
+		Enabled:   true,
+		Listen:    strings.TrimSpace(pick(flagListen, envNodeLanRelayListen, fileListen, "")),
+		Advertise: strings.TrimSpace(pick(flagAdvertise, envNodeLanRelayAdvertise, fileAdvertise, "")),
+		Cert:      strings.TrimSpace(pick(flagCert, envNodeLanRelayCert, fileCert, "")),
+		Key:       strings.TrimSpace(pick(flagKey, envNodeLanRelayKey, fileKey, "")),
+	}
 }
 
 type webdavConfig struct {
@@ -157,6 +214,10 @@ func run() error {
 	svcMap := fs.String("svc", "", `服务映射,逗号分隔,如 "node:webdav=127.0.0.1:8081,node:ssh=127.0.0.1:22"(或 IMTREE_SVC_MAP)`)
 	certPath := fs.String("cert", "", "mTLS 客户端证书 PEM 路径(安全红线三;或 IMTREE_NODE_CERT)")
 	keyPath := fs.String("key", "", "mTLS 客户端私钥 PKCS8 PEM 路径(安全红线三;或 IMTREE_NODE_KEY)")
+	lanListenFlag := fs.String("lan-relay-listen", "", "LAN 转发入口监听 host:port(opt-in;或 IMTREE_NODE_LAN_RELAY_LISTEN)")
+	lanAdvFlag := fs.String("lan-relay-advertise", "", "LAN 转发入口通告 host:port(或 IMTREE_NODE_LAN_RELAY_ADVERTISE)")
+	lanCertFlag := fs.String("lan-relay-cert", "", "LAN 转发入口 TLS 服务端证书 PEM(或 IMTREE_NODE_LAN_RELAY_CERT)")
+	lanKeyFlag := fs.String("lan-relay-key", "", "LAN 转发入口 TLS 服务端私钥 PEM(或 IMTREE_NODE_LAN_RELAY_KEY)")
 	_ = fs.Parse(os.Args[1:])
 
 	fc, usedPath, err := loadFileConfig(*cfgPath)
@@ -191,6 +252,17 @@ func run() error {
 		return fmt.Errorf("解析服务映射失败: %w", err)
 	}
 	n.LANAddr = envOr("", "IMTREE_NODE_LAN", "") // [兼容保留]不再进通告
+	n.LanRelayListen = ""
+	lanRelay := resolveLanRelay(fc.LanRelay, *lanListenFlag, *lanAdvFlag, *lanCertFlag, *lanKeyFlag)
+	if lanRelay.Enabled {
+		if err := validateLanRelayFields(lanRelay.Listen, lanRelay.Advertise, lanRelay.Cert, lanRelay.Key); err != nil {
+			return err
+		}
+		n.LanRelayListen = lanRelay.Listen
+		n.LanRelayAdvertise = lanRelay.Advertise
+		n.LanRelayCertPath = lanRelay.Cert
+		n.LanRelayKeyPath = lanRelay.Key
+	}
 	// 直传短路 opt-in(按服务,§6.2):IMTREE_SVC_LAN_MAP=node:webdav=192.168.1.50:8081,
 	// 逗号分隔;仅列明的服务通告 DirectHint=lan(其余恒 relay)。
 	// 安全边界:直传=LAN 信任取舍,见 docs/SECURITY-REVIEW.md。
@@ -254,7 +326,8 @@ func run() error {
 		return err
 	}
 	slog.Info("imtree-node 启动", "cloud", n.CloudAddr, "node", n.NodeID,
-		"owner", n.Owner, "services", len(n.Services), "shares", len(n.SvcShares))
+		"owner", n.Owner, "services", len(n.Services), "shares", len(n.SvcShares),
+		"lan_relay", n.LanRelayAdvertise)
 	err = n.Run(ctx)
 	if errors.Is(err, context.Canceled) {
 		slog.Info("imtree-node 已优雅退出")
@@ -312,5 +385,92 @@ func validate(n *noded.NodeCore) error {
 	if n.Owner = strings.TrimSpace(n.Owner); n.Owner == "" {
 		return errors.New("缺少必填配置: owner/IMTREE_NODE_OWNER")
 	}
+	if n.LanRelayListen != "" || n.LanRelayAdvertise != "" || n.LanRelayCertPath != "" || n.LanRelayKeyPath != "" {
+		if err := validateLanRelayFields(n.LanRelayListen, n.LanRelayAdvertise, n.LanRelayCertPath, n.LanRelayKeyPath); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// validateLanRelayFields 校验 LAN 转发入口四字段(启用时四项必填,listen/advertise
+// 须 host:port;advertise 不得为空/通配地址;证书可读性由 Run 加载时校验)。
+func validateLanRelayFields(listen, advertise, cert, key string) error {
+	var missing []string
+	if strings.TrimSpace(listen) == "" {
+		missing = append(missing, "lan_relay.listen/IMTREE_NODE_LAN_RELAY_LISTEN")
+	}
+	if strings.TrimSpace(advertise) == "" {
+		missing = append(missing, "lan_relay.advertise/IMTREE_NODE_LAN_RELAY_ADVERTISE")
+	}
+	if strings.TrimSpace(cert) == "" {
+		missing = append(missing, "lan_relay.cert/IMTREE_NODE_LAN_RELAY_CERT")
+	}
+	if strings.TrimSpace(key) == "" {
+		missing = append(missing, "lan_relay.key/IMTREE_NODE_LAN_RELAY_KEY")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("缺少必填配置: %s", strings.Join(missing, ", "))
+	}
+	if err := validateLanRelayHostPort("lan_relay.listen", listen, true); err != nil {
+		return err
+	}
+	return validateLanRelayHostPort("lan_relay.advertise", advertise, false)
+}
+
+func validateLanRelayHostPort(field, addr string, allowWildcardHost bool) error {
+	if addr == "" {
+		return fmt.Errorf("config: %s 为空(须 host:port)", field)
+	}
+	for _, r := range addr {
+		if r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("config: %s %q 非法(禁止空白/控制字符)", field, addr)
+		}
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("config: %s %q 非法(须 host:port): %w", field, addr, err)
+	}
+	if !allowWildcardHost {
+		h := strings.TrimSpace(host)
+		if h == "" {
+			return fmt.Errorf("config: %s %q 主机不能为空", field, addr)
+		}
+		if ip := net.ParseIP(strings.Trim(h, "[]")); ip != nil && ip.IsUnspecified() {
+			return fmt.Errorf("config: %s %q 主机不能为通配地址", field, addr)
+		}
+	}
+	if !nodePortNumeric(port) {
+		return fmt.Errorf("config: %s %q 端口非法(须数字 0..65535)", field, addr)
+	}
+	if !allowWildcardHost && nodePortZero(port) {
+		return fmt.Errorf("config: %s %q 端口不能为 0(advertise 须可拨达 1..65535)", field, addr)
+	}
+	return nil
+}
+
+func nodePortZero(port string) bool {
+	n := 0
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+		n = n*10 + int(port[i]-'0')
+	}
+	return n == 0
+}
+
+func nodePortNumeric(port string) bool {
+	if port == "" || len(port) > 5 {
+		return false
+	}
+	n := 0
+	for i := 0; i < len(port); i++ {
+		c := port[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n <= 65535
 }

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -41,12 +42,14 @@ const (
 // Options 启动内置节点所需依赖(由 imtreed 装配:证书路径、本机拨号地址、属主)。
 // 节点身份=mTLS 客户端证书(CN=id),不再携带用户名/口令。
 type Options struct {
-	Node      config.EmbeddedNode // Node.Owner=解析后的真实属主 uid(启动前由 imtreed 填)
-	CloudAddr string              // 本机节点隧道拨号地址(如 127.0.0.1:8445)
-	CAPath    string              // 根 CA PEM(节点 pin 根)
-	CertFile  string              // 节点客户端叶 PEM(ClientAuth)
-	KeyFile   string              // 节点客户端叶私钥 PEM(0600)
-	Logger    *slog.Logger
+	Node             config.EmbeddedNode // Node.Owner=解析后的真实属主 uid(启动前由 imtreed 填)
+	CloudAddr        string              // 本机节点隧道拨号地址(如 127.0.0.1:8445)
+	CAPath           string              // 根 CA PEM(节点 pin 根)
+	CertFile         string              // 节点客户端叶 PEM(ClientAuth)
+	KeyFile          string              // 节点客户端叶私钥 PEM(0600)
+	LanRelayCertFile string              // LAN 转发入口 TLS 服务端证书 PEM(ServerAuth-only,CN/DNS=id)
+	LanRelayKeyFile  string              // LAN 转发入口 TLS 服务端私钥 PEM(0600)
+	Logger           *slog.Logger
 }
 
 // Node 一个已启动的内置节点实例;Stop 取消并等待隧道/WebDAV 收敛(幂等)。
@@ -81,6 +84,27 @@ func Start(parent context.Context, opts Options) (*Node, error) {
 	log := opts.Logger
 	if log == nil {
 		log = slog.Default()
+	}
+
+	// LAN 转发入口(opt-in):启用时映射到 NodeCore;缺关键路径直接启动失败。
+	var lanListen, lanAdvertise, lanCert, lanKey string
+	if lr := opts.Node.LanRelay; lr != nil && lr.Enabled {
+		lanListen = strings.TrimSpace(lr.Listen)
+		lanAdvertise = strings.TrimSpace(lr.Advertise)
+		lanCert = strings.TrimSpace(opts.LanRelayCertFile)
+		lanKey = strings.TrimSpace(opts.LanRelayKeyFile)
+		if lanListen == "" {
+			return nil, errors.New("embeddednode: node.lan_relay.listen 不能为空")
+		}
+		if lanAdvertise == "" {
+			lanAdvertise = deriveEmbeddedLanAdvertise(lanListen)
+			if lanAdvertise == "" {
+				return nil, errors.New("embeddednode: node.lan_relay.advertise 不能为空(listen 主机为空/通配,无法推导)")
+			}
+		}
+		if lanCert == "" || lanKey == "" {
+			return nil, errors.New("embeddednode: LAN 转发入口已启用但缺少服务端证书/私钥路径")
+		}
 	}
 
 	ctx, cancel := context.WithCancel(parent)
@@ -156,17 +180,21 @@ func Start(parent context.Context, opts Options) (*Node, error) {
 	}
 
 	core := &noded.NodeCore{
-		CloudAddr:      opts.CloudAddr,
-		CAPath:         opts.CAPath,
-		NodeID:         id,
-		Owner:          owner,
-		ClientCertPath: opts.CertFile,
-		ClientKeyPath:  opts.KeyFile,
-		Services:       services,
-		SVCLan:         cloneStrings(opts.Node.SVCLan),
-		SvcBinds:       cloneStrings(opts.Node.SvcBinds),
-		SvcShares:      shares,
-		Logger:         log,
+		CloudAddr:         opts.CloudAddr,
+		CAPath:            opts.CAPath,
+		NodeID:            id,
+		Owner:             owner,
+		ClientCertPath:    opts.CertFile,
+		ClientKeyPath:     opts.KeyFile,
+		LanRelayListen:    lanListen,
+		LanRelayAdvertise: lanAdvertise,
+		LanRelayCertPath:  lanCert,
+		LanRelayKeyPath:   lanKey,
+		Services:          services,
+		SVCLan:            cloneStrings(opts.Node.SVCLan),
+		SvcBinds:          cloneStrings(opts.Node.SvcBinds),
+		SvcShares:         shares,
+		Logger:            log,
 	}
 	n.wg.Add(1)
 	go func() {
@@ -218,4 +246,21 @@ func cloneStrings(in map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// deriveEmbeddedLanAdvertise 由 listen 推导 advertise:listen 主机为空/未指定
+// 通配地址时不可推导(返回空);其余原样作为 advertise。
+func deriveEmbeddedLanAdvertise(listen string) string {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return ""
+	}
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return ""
+	}
+	if ip := net.ParseIP(strings.Trim(h, "[]")); ip != nil && ip.IsUnspecified() {
+		return ""
+	}
+	return listen
 }

@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
+	"sync"
 	"time"
 
 	"imtree/internal/frame"
@@ -60,6 +62,21 @@ type NodeCore struct {
 	ClientCertPath string // 客户端叶证书 PEM 路径(必填)
 	ClientKeyPath  string // 客户端叶私钥 PKCS8 PEM 路径(必填)
 
+	// LAN 转发入口(§6.4,opt-in):LanRelayListen 非空即启用。
+	// LanRelayListen 监听 host:port(空=禁用);LanRelayAdvertise 经 SVC_REG.lan_relay
+	// 通告给云端的 host:port;LanRelayCertPath/LanRelayKeyPath 为 TLS 1.3 服务端证书
+	// (ServerAuth-only,CN/DNS SAN=NodeID)与私钥路径。
+	LanRelayListen    string
+	LanRelayAdvertise string
+	LanRelayCertPath  string
+	LanRelayKeyPath   string
+
+	// 当前活跃隧道会话与 LAN listener(由锁保护;LAN 入口跨重连复用同一 listener,
+	// 仅切换活跃 session 指针)。lanListener 非导出,仅供测试观测实际监听地址。
+	lanMu       sync.Mutex
+	lanSession  *session
+	lanListener net.Listener
+
 	// testDial 测试钩子:注入自定义拨号(假云端走本地 TCP)。
 	// 生产恒为 nil → 走 tlsDial。**仅供包内测试使用,不参与任何配置。**
 	testDial func(ctx context.Context) (net.Conn, error)
@@ -77,6 +94,14 @@ func (n *NodeCore) logger() *slog.Logger {
 // context 取消返回 ctx.Err()(cmd 层按 context.Canceled 视为优雅退出)。
 func (n *NodeCore) Run(ctx context.Context) error {
 	log := n.logger()
+	// LAN 转发入口(opt-in):跨隧道重连保留同一 listener;启动失败直接返回错误。
+	if strings.TrimSpace(n.LanRelayListen) != "" {
+		stopLAN, err := n.startLANRelay(ctx)
+		if err != nil {
+			return err
+		}
+		defer stopLAN()
+	}
 	backoff := minBackoff
 	for {
 		if ctx.Err() != nil {

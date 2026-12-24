@@ -43,8 +43,10 @@ const (
 	ActionNodeRegister = "node_register"
 	ActionNodeRemove   = "node_remove"
 	ActionStreamOpen   = "stream_open"
-	ActionRotate       = "rotate" // 轮转(本包自动记录)
-	ActionDelete       = "delete" // 删除(本包自动记录)
+	// ActionLanRelay LAN 转发入口票据签发/核验(§6.4 安全事件;detail 只放阶段,绝不放 ticket 明文)。
+	ActionLanRelay = "lan_relay"
+	ActionRotate   = "rotate" // 轮转(本包自动记录)
+	ActionDelete   = "delete" // 删除(本包自动记录)
 	// 管理端治理动作(docs/ADMIN-DESIGN.md §4):全部 security=true,
 	// detail 只放计数/原因,绝不放明文口令或 token。
 	ActionUserDisable  = "user_disable"

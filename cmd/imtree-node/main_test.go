@@ -102,8 +102,30 @@ func TestResolveSharesBlankName(t *testing.T) {
 	}
 }
 
-// TestValidateRequiresOwnerAndCerts 节点认证改为 mTLS 证书后:
-// owner(资源属主真实账号)与 cert+key 必填,不再要求 user/pass。
+// TestValidateLanRelayFields 独立节点 LAN 入口配置校验:四字段必填、
+// advertise 端口不得为 0/通配,listen 可为通配。
+func TestValidateLanRelayFields(t *testing.T) {
+	if err := validateLanRelayFields("0.0.0.0:19445", "192.168.1.10:19445", "/c", "/k"); err != nil {
+		t.Fatalf("合法配置应通过: %v", err)
+	}
+	bad := []struct {
+		name                    string
+		listen, advertise, c, k string
+	}{
+		{"缺 listen", "", "192.168.1.10:19445", "/c", "/k"},
+		{"缺 advertise", "0.0.0.0:19445", "", "/c", "/k"},
+		{"缺 cert", "0.0.0.0:19445", "192.168.1.10:19445", "", "/k"},
+		{"缺 key", "0.0.0.0:19445", "192.168.1.10:19445", "/c", ""},
+		{"advertise 端口 0", "0.0.0.0:19445", "192.168.1.10:0", "/c", "/k"},
+		{"advertise 通配", "0.0.0.0:19445", "0.0.0.0:19445", "/c", "/k"},
+	}
+	for _, tc := range bad {
+		if err := validateLanRelayFields(tc.listen, tc.advertise, tc.c, tc.k); err == nil {
+			t.Fatalf("%s 应报错", tc.name)
+		}
+	}
+}
+
 func TestValidateRequiresOwnerAndCerts(t *testing.T) {
 	base := func() *noded.NodeCore {
 		return &noded.NodeCore{
