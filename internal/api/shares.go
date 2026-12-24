@@ -269,9 +269,6 @@ func (srv *Server) persistNodeRegistration(p *frame.SvcRegPayload, ownerPrincipa
 		srv.bindCheckedSvcDecls(svcRegDecls(p), nodeID, ownerUID), now); err != nil {
 		log.Printf("api: 服务声明落库失败(%s): %v", nodeID, err)
 	}
-	if len(p.Shares) == 0 {
-		return
-	}
 	decls := make([]ShareDecl, 0, len(p.Shares))
 	for _, s := range p.Shares {
 		if s.Name == "" {
@@ -280,9 +277,7 @@ func (srv *Server) persistNodeRegistration(p *frame.SvcRegPayload, ownerPrincipa
 		bind := srv.sanitizeSvcBind(nodeID, "share:"+s.Name, ownerUID, s.BindConv)
 		decls = append(decls, ShareDecl{Name: s.Name, Path: s.Path, BindConv: bind})
 	}
-	if len(decls) == 0 {
-		return
-	}
+	// 全量同步:空声明也要调,摘除该节点旧共享目录(SVC_REG.shares 是完整列表)。
 	if err := st.UpsertNodeShares(context.Background(), nodeID, ownerPrincipal, decls); err != nil {
 		log.Printf("api: 共享目录落库失败(%s): %v", nodeID, err)
 	}

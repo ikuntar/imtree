@@ -98,6 +98,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rest == "convs" || strings.HasPrefix(rest, "convs/") ||
 		rest == "temp-shares" || strings.HasPrefix(rest, "temp-shares/") ||
 		rest == "me" || rest == "users" || rest == "logout" || rest == "auth/l1" ||
+		rest == "nodes" || strings.HasPrefix(rest, "nodes/") ||
 		rest == "services" {
 		uid, deviceID, e := h.requireUser(r)
 		if e != nil {
@@ -203,6 +204,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case rest == "services":
 			// G-5:我当前可用的服务清单(属主/授权/会话分享/共享 ACL)。
 			h.listServices(w, r, uid)
+		case rest == "nodes" || strings.HasPrefix(rest, "nodes/"):
+			// 应用自助节点:GET 列表 / POST enroll / POST renew / DELETE 吊销。
+			h.handleNodes(w, r, uid, rest)
 		case rest == "account/email-code":
 			h.accountEmailCode(w, r, uid)
 		case rest == "email":

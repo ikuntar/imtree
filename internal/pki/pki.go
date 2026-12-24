@@ -188,6 +188,10 @@ func (c *CA) IssueLeaf(req LeafRequest) ([]byte, *big.Int, error) {
 	if notAfter.Sub(notBefore) > 398*24*time.Hour {
 		return nil, nil, fmt.Errorf("pki: 叶有效期超 397 天上限惯例(§3.3)")
 	}
+	// 叶证书有效期不得超过根证书有效期(超出则截断到根的 NotAfter)。
+	if c.root != nil && !c.root.NotAfter.IsZero() && notAfter.After(c.root.NotAfter) {
+		notAfter = c.root.NotAfter
+	}
 
 	serial, err := randomSerial()
 	if err != nil {

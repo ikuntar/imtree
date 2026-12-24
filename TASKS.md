@@ -112,6 +112,7 @@
 - [x] Go 工具链:GOTOOLCHAIN=auto 已随 x/net 自动拉起 go1.26(quic-go 二期已解锁)
 - [x] 共享目录:WebDAV 网关(sharewebdav 内置,IMTREE_WEBDAV_ROOT 一键启用;HTTP-over-stream 真链贯通)
 - [x] 流式转发(STREAM 哑管道,旅程三验)+ 带宽配额(Q15 三层限速接 DATA 路径)
+- [x] 应用内嵌节点自助注册(2026-12-24 修正版):`POST /v1/nodes/enroll|{id}/renew`、`DELETE /v1/nodes/{id}`、`GET /v1/nodes`;v18 迁移与软吊销/序列号白名单/属主绑定/级联清理;`pkg/nodecore` 内存凭据/状态/多共享目录;注册表 Name 冲突修复
 - [x] LAN 节点转发(2026-12-24 拍板,opt-in):`STREAM_OPEN(lan_relay=true)` 云端鉴权后签发一次性内存 ticket(TTL 15s,绑定 uid/设备/节点/服务;不占云流槽、不发 STREAM_OPEN 给节点);节点 `lan_relay` 独立 TLS1.3 入口(ServerAuth-only CN/DNS=node_id;内置节点自动签发,独立节点 `imtree-certgen -server`)经已有节点 mTLS 控制隧道发新帧 `LAN_AUTH_REQ(0x92)`/`LAN_AUTH_RESP(0x93)` 让云端原子消费并重查服务/`canConnect`;节点只拨已声明非 UDP 本地服务并透传;客户端引擎优先 LAN、失败(尚未转发业务字节)回落云端 relay;`SVC_REG.lan_relay`→`node.relay` 通告;UDP/`/proxy/`/旧直连模式不变;测试覆盖 frame/api/noded/config/embeddednode/cmd/imtree-node/pkg imtreeclient,`go test ./...` + race 通过
 - [x] 节点共享目录声明:config 文件 `shares` / `IMTREE_NODE_SHARES` → SVC_REG.shares → 云端 shares 表;开发网关 `--with-node` 实测 node:webdav 与 docs 在线(2026-12-10)
 - [x] 消息编辑移除(2026-12-24 拍板):`kind=edit` 移出 MSG kind 白名单(未知 kind → `ERR_BAD_FRAME`),删除 api `handleEdit`、store `EditMessage`/`mergeHeadEditMeta`、adapter/interface 写路径;发送后消息仅可撤回(墓碑);DB `edited_at`/`edit_count` 列与 kind CHECK `'edit'` 保留历史兼容(新行恒 NULL/0);文档(PROTOCOL/DESIGN/PARAMS/ERRORS/API/ADMIN-DESIGN/README)同步;回归 `TestMsgEditRemovedRejected`、`TestMessagesNeverGainEditMeta` 等全绿

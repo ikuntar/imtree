@@ -19,6 +19,7 @@ import (
 
 	"imtree/internal/frame"
 	"imtree/internal/noded"
+	"imtree/internal/nodeid"
 	"imtree/internal/sharewebdav"
 )
 
@@ -384,6 +385,9 @@ func validate(n *noded.NodeCore) error {
 	}
 	if n.Owner = strings.TrimSpace(n.Owner); n.Owner == "" {
 		return errors.New("缺少必填配置: owner/IMTREE_NODE_OWNER")
+	}
+	if n.NodeID != "" && !nodeid.Valid(strings.TrimSpace(n.NodeID)) {
+		return fmt.Errorf("非法 node-id %q(须 1..59 位小写字母/数字/连字符,首字符非连字符)", n.NodeID)
 	}
 	if n.LanRelayListen != "" || n.LanRelayAdvertise != "" || n.LanRelayCertPath != "" || n.LanRelayKeyPath != "" {
 		if err := validateLanRelayFields(n.LanRelayListen, n.LanRelayAdvertise, n.LanRelayCertPath, n.LanRelayKeyPath); err != nil {

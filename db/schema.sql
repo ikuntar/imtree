@@ -272,6 +272,8 @@ CREATE INDEX idx_chunks_missing ON file_chunks(file_id, received_at);  -- comple
 -- nodes —— 骨架 DESIGN §7(id,name,addr,tunnel_status,pubkey)。
 -- 扩展依据:§3 云节点(树根)与局域网资源节点、节点证书云端签发(§6)、Q5 资源
 -- 节点上报 LAN 私网地址(同网直传防 hairpin 回环)、§7 判定点"资源→节点定位"。
+-- 2026-12-24 应用自助节点:v18 增 enrollment_source(默认 static)/enrolled_by/
+-- revoked_at/revoked_by/lan_cert_*(软吊销保留墓碑,禁止物理删行)。
 -- ----------------------------------------------------------------------------
 CREATE TABLE nodes (
   id             TEXT PRIMARY KEY,
@@ -289,10 +291,19 @@ CREATE TABLE nodes (
   cert_serial    TEXT,                           -- 云端签发叶证书序列号(397 天,到期前 30 天换发)
   cert_expires_at INTEGER,                       -- 到期即吊销(不做 CRL,节点吊销=主动不续签)
   owner_id       TEXT REFERENCES users(id),      -- 节点资源属主(真实账号;SVC_REG.owner 解析落库,非节点账号)
+  enrollment_source TEXT NOT NULL DEFAULT 'static'
+                 CHECK (enrollment_source IN ('static','self')), -- static=预置/运维签发;self=用户自助注册
+  enrolled_by    TEXT REFERENCES users(id),      -- 自助注册者(users.id,绑定账号)
+  revoked_at     INTEGER,                        -- 软吊销时刻(unixepoch 秒);NULL=未吊销
+  revoked_by     TEXT REFERENCES users(id),      -- 吊销执行者(users.id)
+  lan_cert_serial TEXT,                          -- LAN 服务端叶证书序列号(可选;ServerAuth-only)
+  lan_cert_expires_at INTEGER,                   -- LAN 叶证书到期(unixepoch 秒)
   last_seen      INTEGER,
   created_at     INTEGER NOT NULL
 );
 CREATE INDEX idx_nodes_status ON nodes(tunnel_status);       -- SVC_LIST 的 online 字段来源(Q11)
+CREATE INDEX idx_nodes_owner_enroll ON nodes(enrolled_by, revoked_at);  -- 自助节点配额/属主列表
+CREATE INDEX idx_nodes_cert_serial ON nodes(cert_serial) WHERE cert_serial IS NOT NULL;  -- 证书序列号反查
 -- 树根唯一:type='cloud' 全库至多一条是结构不变量(上文注释),由 DDL 兜底而非
 -- 只靠应用层保证;partial unique index 两库语法等价(文件头约定 4)。
 CREATE UNIQUE INDEX ux_nodes_single_cloud ON nodes(type) WHERE type='cloud';
@@ -482,6 +493,7 @@ CREATE TABLE audit_log (
   actor           TEXT NOT NULL,                -- 'user:<id>'/'agent:<id>'/'system'/'ip:<addr>'(登录失败无主体时,Q11 actor 语义)
   action          TEXT NOT NULL,                -- 事件码(login_fail/grant_issue/grant_revoke/
                                                 -- invite_redeem/admin_op/node_register/node_remove/
+                                                -- node_enroll/node_renew/node_revoke/
                                                 -- stream_open/lan_relay/rotate/delete/conv_create/logout/
                                                 -- conv_rename/l1_issue… 词表应用层枚举)
   target          TEXT,                         -- 资源标识(可空)

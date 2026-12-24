@@ -12,6 +12,7 @@
 package api
 
 import (
+	"context"
 	"io"
 	"net"
 	"time"
@@ -206,18 +207,34 @@ type NodeCertConn interface {
 	VerifiedNodeCN() string
 }
 
+// NodeCertSerialConn 可选连接能力:携带经 mTLS 节点口校验通过的客户端证书
+// 序列号(证书吊销/换证后旧会话失效判定的比对依据;空=未知,自助注册节点拒)。
+type NodeCertSerialConn interface {
+	VerifiedNodeCertSerial() string
+}
+
 type verifiedNodeConn struct {
 	Conn
-	cn string
+	cn     string
+	serial string
 }
 
 // WithVerifiedNodeCN 把底层连接包装为带 mTLS 客户端证书 CN 身份的 Conn,
 // 同时透传 SetReadDeadline/SetWriteDeadline/RemoteAddr 等可选能力。
+// 证书序列号留空(仅兼容旧调用;生产节点口用 WithVerifiedNodeCert)。
 func WithVerifiedNodeCN(c Conn, cn string) Conn {
 	return &verifiedNodeConn{Conn: c, cn: cn}
 }
 
+// WithVerifiedNodeCert 同 WithVerifiedNodeCN,并附带证书序列号(自助注册节点
+// 强制校验用:证书吊销/换证后序列号不再匹配 → 拒绝鉴权)。
+func WithVerifiedNodeCert(c Conn, cn, serial string) Conn {
+	return &verifiedNodeConn{Conn: c, cn: cn, serial: serial}
+}
+
 func (c *verifiedNodeConn) VerifiedNodeCN() string { return c.cn }
+
+func (c *verifiedNodeConn) VerifiedNodeCertSerial() string { return c.serial }
 
 func (c *verifiedNodeConn) SetReadDeadline(t time.Time) error {
 	if dc, ok := c.Conn.(interface{ SetReadDeadline(time.Time) error }); ok {
@@ -244,6 +261,29 @@ func (c *verifiedNodeConn) SetReadLimit(n int64) {
 	if rlc, ok := c.Conn.(readLimitConn); ok {
 		rlc.SetReadLimit(n)
 	}
+}
+
+// ---------------------------------------------------------------- 节点自助注册
+
+// NodeEnrollState 节点自助注册/登记状态的最小视图(adapters 从
+// store.NodeEnrollState 转换;api 包不 import store)。Source=="self" 表示
+// 自助注册节点,须强制校验绑定属主与当前证书序列号;非 self(legacy/static)
+// 或 Found=false 时旧行为完全不变。
+type NodeEnrollState struct {
+	Source        string
+	EnrolledBy    string
+	OwnerID       string
+	CertSerial    string
+	LanCertSerial string
+	Revoked       bool
+	OwnerDisabled bool
+	Found         bool
+}
+
+// nodeEnrollmentStore 节点自助注册状态取数面(可选:StoreAdapter 实现;桩/旧
+// 装配未实现时按 Found=false 处理,legacy 行为不变)。
+type nodeEnrollmentStore interface {
+	NodeEnrollment(ctx context.Context, nodeID string) (NodeEnrollState, error)
 }
 
 // __APPEND_DOC__

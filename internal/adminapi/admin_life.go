@@ -151,13 +151,32 @@ func (h *Handler) disableUser(w http.ResponseWriter, r *http.Request, actor, id 
 		writeErr(w, newErr(ErrNotFound, "用户不存在"))
 		return
 	}
+	// 停用用户:级联软吊销其活跃自助节点(仅 self;static/内置不触碰),并踢节点隧道。
+	// 即使 !changed 也尝试级联(上次可能只停了账号,节点清理未完成)。
+	var revokedNodes []string
+	if h.nodes != nil {
+		if ids, nerr := h.nodes.RevokeEnrolledNodesByOwner(ctx, id, actor, h.now().Unix()); nerr == nil {
+			revokedNodes = ids
+			for _, nid := range ids {
+				if h.nodeKicker != nil {
+					h.nodeKicker.KickNode(nid, "user_disabled")
+				}
+				h.auditOpDetail(actor, audit.ActionNodeRevoke, "node:"+nid,
+					map[string]any{"reason": "user_disabled"}, true)
+			}
+		}
+	}
 	if !changed {
 		// 幂等:状态未变就不重复吊销。重复吊销会把「本次撤销数」变成噪声,
 		// 客户端也无从判断是否真的执行了。
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"id": id, "disabled": true,
 			"revoked_devices": 0, "revoked_tokens": 0, "kicked": 0,
-		})
+		}
+		if len(revokedNodes) > 0 {
+			resp["revoked_nodes"] = revokedNodes
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	kicked := h.lifeKickUser(id, lifeKickCodeDisabled, lifeKickMsgDisabled)
@@ -169,10 +188,14 @@ func (h *Handler) disableUser(w http.ResponseWriter, r *http.Request, actor, id 
 		}
 	}
 	h.lifeAuditDetail(actor, audit.ActionUserDisable, "user:"+id, lifeReasonDetail(req.Reason), true)
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"id": id, "disabled": true,
 		"revoked_devices": devices, "revoked_tokens": tokens, "kicked": kicked,
-	})
+	}
+	if len(revokedNodes) > 0 {
+		resp["revoked_nodes"] = revokedNodes
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // enableUser POST /v1/admin/users/{id}/enable(B2)。

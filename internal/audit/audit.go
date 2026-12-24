@@ -42,7 +42,11 @@ const (
 	ActionL1Issue      = "l1_issue"
 	ActionNodeRegister = "node_register"
 	ActionNodeRemove   = "node_remove"
-	ActionStreamOpen   = "stream_open"
+	// 自助节点(2026-12-24):注册/续期/吊销均 security=true。
+	ActionNodeEnroll = "node_enroll"
+	ActionNodeRenew  = "node_renew"
+	ActionNodeRevoke = "node_revoke"
+	ActionStreamOpen = "stream_open"
 	// ActionLanRelay LAN 转发入口票据签发/核验(§6.4 安全事件;detail 只放阶段,绝不放 ticket 明文)。
 	ActionLanRelay = "lan_relay"
 	ActionRotate   = "rotate" // 轮转(本包自动记录)

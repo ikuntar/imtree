@@ -119,14 +119,15 @@ func TestSharesUpsertAndMemberFilter(t *testing.T) {
 		t.Fatalf("非成员应只见 public:%+v err=%v", got, err)
 	}
 
-	// bind_conv 从有到无 = 解除挂载(覆盖为 NULL → 对所有人可见)。
+	// bind_conv 从有到无 = 解除挂载(覆盖为 NULL → 对所有人可见);
+	// 全量声明语义(2026-12-24):本次未声明的旧共享 public 会被摘除。
 	if err := db.UpsertNodeShares(ctx, "n1", "u-alice", []ShareSpec{
 		{Name: "team", Path: "/srv/team2"},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ = db.ListSharesForUser(ctx, "u-bob"); len(got) != 2 {
-		t.Fatalf("解除挂载后非成员应见 2 条:%+v", got)
+	if got, _ = db.ListSharesForUser(ctx, "u-bob"); len(got) != 1 || got[0].Name != "team" {
+		t.Fatalf("解除挂载后全量声明应只剩 team 且非成员可见:%+v", got)
 	}
 	// owner_id 应写入且节点重注册不得覆盖控制面 bind_conv / public=0。
 	var owner string
@@ -157,8 +158,8 @@ func TestSharesUpsertAndMemberFilter(t *testing.T) {
 	if err := db.SetNodeOffline(ctx, "n1"); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ = db.ListSharesForUser(ctx, "u-alice"); len(got) != 2 || got[0].Online || got[1].Online {
-		t.Fatalf("节点离线后 online 应为 false:%+v", got)
+	if got, _ = db.ListSharesForUser(ctx, "u-alice"); len(got) != 1 || got[0].Name != "team" || got[0].Online {
+		t.Fatalf("节点离线后仅剩 team 且 online=false:%+v", got)
 	}
 }
 

@@ -216,6 +216,17 @@ func newStubStore() *stubStore {
 
 // ------------------------------------------------- nodes/shares 桩
 
+// ResolveActiveUser 属主标识桩:u1/alice→u1,u2/bob→u2,其余不存在。
+func (s *stubStore) ResolveActiveUser(_ context.Context, ident string) (string, bool, error) {
+	switch ident {
+	case "u1", "alice":
+		return "u1", true, nil
+	case "u2", "bob":
+		return "u2", true, nil
+	}
+	return "", false, nil
+}
+
 // UpsertNode 节点注册桩(nodes 表消费)。
 func (s *stubStore) UpsertNode(_ context.Context, id, name, addr string) error {
 	s.mu.Lock()

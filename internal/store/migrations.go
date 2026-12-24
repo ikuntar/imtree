@@ -73,6 +73,7 @@ var migrations = []migration{
 	{Version: 15, Name: "migrateUserEmailAndCodes", Up: migrateUserEmailAndCodes},
 	{Version: 16, Name: "migrateMailAdminAndQuotas", Up: migrateMailAdminAndQuotas},
 	{Version: 17, Name: "migrateNodeOwner", Up: migrateNodeOwner},
+	{Version: 18, Name: "migrateNodeEnroll", Up: migrateNodeEnroll},
 }
 
 // applyMigrations 建簿记表并按序补齐未记录版本(详见文件头)。

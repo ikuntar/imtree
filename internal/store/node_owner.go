@@ -45,12 +45,15 @@ func (d *DB) ResolveActiveUser(ctx context.Context, ident string) (uid string, f
 
 // SetNodeOwner 刷新节点资源属主(nodes.owner_id)。nodeID 为空报错;
 // 空 ownerID 写 NULL;用户外键由 DDL 保证(无效属主在 api 解析期已拒)。
+// 自助注册节点(enrollment_source='self')的属主由注册者绑定,禁止被 SVC_REG
+// 改写(WHERE enrollment_source<>'self' 静默跳过)。
 func (d *DB) SetNodeOwner(ctx context.Context, nodeID, ownerID string) error {
 	if strings.TrimSpace(nodeID) == "" {
 		return errors.New("store: 节点 id 不能为空")
 	}
 	return d.InTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE nodes SET owner_id=? WHERE id=?`,
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE nodes SET owner_id=? WHERE id=? AND enrollment_source<>'self'`,
 			nullStr(ownerID), nodeID); err != nil {
 			return fmt.Errorf("store: 更新节点属主(%s): %w", nodeID, err)
 		}

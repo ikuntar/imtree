@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"net"
 	"strings"
+
+	"imtree/internal/nodeid"
 )
 
 // validateEmbeddedNode 归一化并校验 node 节(未启用时原样跳过)。
@@ -226,18 +228,12 @@ func embeddedLanRelayHostWildcard(host string) bool {
 	return false
 }
 
-// validateEmbeddedNodeID:节点 ID 进证书 CN 与 device_id("node:<id>"),限安全字符集。
+// validateEmbeddedNodeID:节点 ID 进证书 CN 与 device_id("node:<id>")。
+// 统一收口到 internal/nodeid(1..59 位小写字母/数字/连字符;防 IP 字面量/超长,
+// 与自助节点/证书签发/PROTOCOL §3.3 同一规则;2026-12-24)。
 func validateEmbeddedNodeID(id string) error {
-	if id == "" || len(id) > 64 {
-		return fmt.Errorf("config: node.id 须为 1..64 字符,实际 %q", id)
-	}
-	for _, c := range id {
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
-			c == '-', c == '_', c == '.':
-		default:
-			return fmt.Errorf("config: node.id %q 含非法字符 %q(仅允许字母数字与 -_. )", id, c)
-		}
+	if !nodeid.Valid(id) {
+		return fmt.Errorf("config: node.id 须为 1..59 位小写字母/数字/连字符(首字符非连字符),实际 %q", id)
 	}
 	return nil
 }

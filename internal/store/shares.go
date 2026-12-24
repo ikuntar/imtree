@@ -80,7 +80,7 @@ func (d *DB) UpsertNode(ctx context.Context, id, name, addr string) error {
 			(id,name,addr,type,tunnel_status,pubkey,last_seen,created_at)
 			VALUES (?,?,?,'lan',?,'',?,?)
 			ON CONFLICT(id) DO UPDATE SET
-				name=excluded.name,
+				name=CASE WHEN COALESCE(nodes.name,'')='' THEN excluded.name ELSE nodes.name END,
 				addr=COALESCE(NULLIF(excluded.addr,''), nodes.addr),
 				tunnel_status=?,
 				last_seen=excluded.last_seen`,
@@ -155,16 +155,21 @@ func (d *DB) UpsertShare(ctx context.Context, id, nodeID, name, path, bindConv s
 //   - public 列永不被本函数改写(控制面/迁移独占);
 //   - INSERT 的 bind_conv 用子查询校验外键:不存在的会话落 NULL,整批不失败。
 func (d *DB) UpsertNodeShares(ctx context.Context, nodeID, ownerID string, specs []ShareSpec) error {
-	if nodeID == "" || len(specs) == 0 {
-		return nil
+	if nodeID == "" {
+		return errors.New("store: 共享目录落库的 node_id 不能为空")
 	}
 	owner := registeredUser(ownerID)
 	now := time.Now().Unix()
+	// 全量声明语义:空 specs 也执行,摘掉本节点本次未声明的旧共享目录行
+	// (App 用户删光全部共享目录后 /v1/shares 不再残留;2026-12-24)。
+	kept := make([]string, 0, len(specs))
 	return d.InTx(ctx, func(tx *sql.Tx) error {
 		for _, sp := range specs {
 			if sp.Name == "" {
 				continue
 			}
+			id := ShareID(nodeID, sp.Name)
+			kept = append(kept, id)
 			if _, err := tx.ExecContext(ctx, `INSERT INTO shares
 				(id,node_id,name,path,mode,bind_conv,owner_id,created_at)
 				VALUES (?,?,?,?,'dir',
@@ -177,10 +182,21 @@ func (d *DB) UpsertNodeShares(ctx context.Context, nodeID, ownerID string, specs
 					mode='dir',
 					bind_conv=CASE WHEN shares.public=0 THEN shares.bind_conv ELSE excluded.bind_conv END,
 					owner_id=COALESCE(shares.owner_id, excluded.owner_id)`,
-				ShareID(nodeID, sp.Name), nodeID, sp.Name, sp.Path,
+				id, nodeID, sp.Name, sp.Path,
 				sp.BindConv, sp.BindConv, owner, now); err != nil {
 				return fmt.Errorf("store: 共享目录批量落库(%s): %w", sp.Name, err)
 			}
+		}
+		q := `DELETE FROM shares WHERE node_id=? AND mode='dir'`
+		args := []any{nodeID}
+		if len(kept) > 0 {
+			q += ` AND id NOT IN (?` + strings.Repeat(",?", len(kept)-1) + `)`
+			for _, id := range kept {
+				args = append(args, id)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+			return fmt.Errorf("store: 摘除节点旧共享目录(%s): %w", nodeID, err)
 		}
 		return nil
 	})

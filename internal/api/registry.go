@@ -145,6 +145,11 @@ type Session struct {
 	remoteIP string
 	// nodeCN 经 :8445 mTLS 校验通过的客户端证书 CN(空=非 mTLS 节点连接)。
 	nodeCN string
+	// nodeCertSerial 经 :8445 mTLS 校验通过的客户端证书序列号(空=未提供)。
+	nodeCertSerial string
+	// nodeCertAuthed 该会话是否经 node_cert 鉴权成功(mTLS 节点口只允许
+	// node_cert;SVC_REG/LAN_AUTH_REQ 要求此位为真,堵住 password 绕过)。
+	nodeCertAuthed bool
 
 	// 向前兼容计数(§版本化:未知帧型忽略并计数,不断连不回 ERR)。
 	unknownFrames int
@@ -187,11 +192,15 @@ func newSession(srv *Server, conn Conn) *Session {
 	if nc, ok := conn.(NodeCertConn); ok {
 		nodeCN = strings.TrimSpace(nc.VerifiedNodeCN())
 	}
+	nodeSerial := ""
+	if sc, ok := conn.(NodeCertSerialConn); ok {
+		nodeSerial = strings.TrimSpace(sc.VerifiedNodeCertSerial())
+	}
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &Session{srv: srv, conn: conn, wake: make(chan struct{}, 1),
 		closed: make(chan struct{}), writerDone: make(chan struct{}),
 		closeCtx: closeCtx, closeCancel: closeCancel,
-		remoteIP: peerIP(conn), nodeCN: nodeCN}
+		remoteIP: peerIP(conn), nodeCN: nodeCN, nodeCertSerial: nodeSerial}
 }
 
 // UserID / DeviceID / DevicePubkey / IsAuthenticated 只读快照(供测试与注册表)。
@@ -200,6 +209,24 @@ func (s *Session) DeviceID() string { s.mu.RLock(); defer s.mu.RUnlock(); return
 
 // NodeCN 返回经 mTLS 节点口校验的客户端证书 CN(非 mTLS 连接为空)。
 func (s *Session) NodeCN() string { return s.nodeCN }
+
+// NodeCertSerial 返回经 mTLS 节点口校验的客户端证书序列号(未知为空)。
+func (s *Session) NodeCertSerial() string { return s.nodeCertSerial }
+
+// IsNodeCertAuth 该会话是否经 node_cert 鉴权成功(mTLS 节点口只允许
+// node_cert;SVC_REG/LAN_AUTH_REQ 强制要求)。
+func (s *Session) IsNodeCertAuth() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.nodeCertAuthed
+}
+
+// markNodeCertAuth 由 handleNodeCertAuth 在校验通过后调用(finishAuth 之前)。
+func (s *Session) markNodeCertAuth() {
+	s.mu.Lock()
+	s.nodeCertAuthed = true
+	s.mu.Unlock()
+}
 
 // RemoteIP 建连远端 IP(空=连接不提供地址:测试假连接/内部流)。
 // 只读常量字段,无需加锁(构造期写、运行期读)。
@@ -524,6 +551,33 @@ func userKeys(userID string) []string {
 		return []string{userID}
 	}
 	return p.RegistryKeys()
+}
+
+// KickNode 关闭某节点(证书 CN==nodeID)的全部在线会话,返回关闭条数。
+// 节点会话在注册表的键是 "node:<cn>",但为防历史/别名键漏网,遍历全部会话
+// 并按 NodeCN() 精确匹配去重;快照后锁外关会话(closeAfterFlush 会阻塞等待
+// writer 退出,不得持注册表锁)。
+func (r *Registry) KickNode(nodeID, code, message string) int {
+	if nodeID == "" {
+		return 0
+	}
+	seen := map[*Session]bool{}
+	var sessions []*Session
+	r.mu.RLock()
+	for _, set := range r.users {
+		for s := range set {
+			if seen[s] || s.NodeCN() != nodeID {
+				continue
+			}
+			seen[s] = true
+			sessions = append(sessions, s)
+		}
+	}
+	r.mu.RUnlock()
+	for _, s := range sessions {
+		s.closeAfterFlush(errFromCode(code, message, 0))
+	}
+	return len(sessions)
 }
 
 // KickDevice 立即关闭某用户指定设备当前在线连接(管理端撤销设备/登出;满足

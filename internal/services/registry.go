@@ -48,7 +48,7 @@ type Summary struct {
 // Registry 并发安全服务表(sync.RWMutex;读多写少,发现路径不阻转发路径)。
 type Registry struct {
 	mu     sync.RWMutex
-	byKey  map[string]*Entry // service id 与 name 双键索引(id 稳定 name 可弃,§6.3)
+	byKey  map[string]*Entry // 仅按唯一 SvcEntry.ID 索引(展示名 name 不唯一,不同节点可同名)
 	byNode map[string][]*Entry
 }
 
@@ -77,13 +77,11 @@ func (r *Registry) Register(nodeID, owner string, svcs []frame.SvcEntry, prov Pr
 		return ErrSvcConflict
 	}
 	for i := range svcs {
-		// 劫持防护②(条目级):同 id/name 已被**其他节点或属主**持有即拒;
+		// 劫持防护②(条目级):同 id 已被**其他节点或属主**持有即拒;
 		// 仅本节点且属主相同才允许覆盖(收紧:nodeID 与 owner 都须一致)。
-		if old, ok := r.byKey[svcs[i].ID]; ok && (old.NodeID != nodeID || old.Owner != owner) {
-			return ErrSvcConflict
-		}
-		if svcs[i].Name != "" {
-			if old, ok := r.byKey[svcs[i].Name]; ok && (old.NodeID != nodeID || old.Owner != owner) {
+		// 展示名 name 不参与全局冲突判定:不同节点/不同 id 允许同名展示。
+		if svcs[i].ID != "" {
+			if old, ok := r.byKey[svcs[i].ID]; ok && (old.NodeID != nodeID || old.Owner != owner) {
 				return ErrSvcConflict
 			}
 		}
@@ -95,9 +93,8 @@ func (r *Registry) Register(nodeID, owner string, svcs []frame.SvcEntry, prov Pr
 			Kind: kindOf(firstNonEmpty(svcs[i].Name, svcs[i].ID)), Provider: prov,
 		}
 		r.byNode[nodeID] = append(r.byNode[nodeID], e)
-		r.byKey[e.ID] = e
-		if e.Name != "" {
-			r.byKey[e.Name] = e
+		if e.ID != "" {
+			r.byKey[e.ID] = e
 		}
 	}
 	return nil
@@ -120,11 +117,8 @@ func (r *Registry) UnregisterProvider(nodeID string, ref any) {
 	kept := list[:0]
 	for _, e := range list {
 		if e.Provider.Ref == ref {
-			if r.byKey[e.ID] == e {
+			if e.ID != "" && r.byKey[e.ID] == e {
 				delete(r.byKey, e.ID)
-			}
-			if e.Name != "" && r.byKey[e.Name] == e {
-				delete(r.byKey, e.Name)
 			}
 			continue
 		}
@@ -159,16 +153,19 @@ func (r *Registry) Unregister(nodeID string) {
 // removeNodeLocked 调用方持锁。
 func (r *Registry) removeNodeLocked(nodeID string) {
 	for _, e := range r.byNode[nodeID] {
-		delete(r.byKey, e.ID)
-		if e.Name != "" && r.byKey[e.Name] == e {
-			delete(r.byKey, e.Name)
+		if e.ID != "" && r.byKey[e.ID] == e {
+			delete(r.byKey, e.ID)
 		}
 	}
 	delete(r.byNode, nodeID)
 }
 
-// Lookup 按服务键查条目(STREAM_OPEN 的 service_id:先按 id,亦可传 name)。
+// Lookup 按服务 id 查条目(STREAM_OPEN 的 service_id 稳定键;展示名 name
+// 不唯一,不作查找键,§6.3)。
 func (r *Registry) Lookup(key string) (*Entry, bool) {
+	if key == "" {
+		return nil, false
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	e, ok := r.byKey[key]

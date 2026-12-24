@@ -70,6 +70,20 @@ func (st *lanTicketStore) pruneLocked(nowMs int64) {
 	}
 }
 
+// revokeNode 删除某节点的全部未过期 LAN 票据(节点吊销/踢线收尾;幂等)。
+func (st *lanTicketStore) revokeNode(nodeID string) {
+	if nodeID == "" {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for token, t := range st.byToken {
+		if t.nodeID == nodeID {
+			delete(st.byToken, token)
+		}
+	}
+}
+
 // issueLanTicket 为一次 STREAM_OPEN(lan_relay=true)签发一次性票据。
 // 从会话取 uid/devicePubkey、从服务条目取 nodeID/serviceID;TTL 15s。
 // 返回的 token 禁止打印/写日志;失败(无随机源/超总量上限)返回 ok=false,
@@ -194,10 +208,15 @@ func (srv *Server) handleLanAuthReq(sess *Session, f *frame.Frame) {
 		return
 	}
 
-	// 仅节点证书会话可核验:nodeID=证书 CN(mTLS 通道已验证);不满足直接拒,
-	// 不消费任何票据。
+	// 仅节点证书会话可核验:nodeID=证书 CN(mTLS 通道已验证),且必须是经
+	// node_cert 鉴权成功的会话(堵住 mTLS 节点口用 password 登录绕过);不满足
+	// 直接拒,不消费任何票据。
 	cn := sess.NodeCN()
-	if cn == "" || strings.TrimSpace(cn) != cn || strings.ContainsAny(cn, " \t\r\n\x00") {
+	if cn == "" || strings.TrimSpace(cn) != cn || strings.ContainsAny(cn, " 	\r\n\x00") {
+		fail(ErrScopeDenied, "仅节点证书会话可核验 LAN 票据")
+		return
+	}
+	if !sess.IsNodeCertAuth() {
 		fail(ErrScopeDenied, "仅节点证书会话可核验 LAN 票据")
 		return
 	}
@@ -206,6 +225,16 @@ func (srv *Server) handleLanAuthReq(sess *Session, f *frame.Frame) {
 	t, ok := srv.consumeLanTicket(*p.Ticket, cn, time.Now())
 	if !ok {
 		fail(ErrScopeDenied, "票据无效或已过期")
+		return
+	}
+
+	// 自助注册节点:核验前再查登记状态(吊销/属主停用/证书序列号不符 → 拒)。
+	if st, err := srv.nodeEnrollment(t.nodeID); err != nil {
+		fail(ErrScopeDenied, "节点状态校验失败")
+		return
+	} else if st.Found && st.Source == "self" &&
+		(st.Revoked || st.OwnerDisabled || st.CertSerial == "" || !strings.EqualFold(st.CertSerial, sess.NodeCertSerial())) {
+		fail(ErrScopeDenied, "节点证书已吊销或不是当前证书")
 		return
 	}
 

@@ -18,6 +18,13 @@ func startNodeSide(t *testing.T, srv *Server, cn string) *side {
 	return startOn(t, srv, client, wrapped)
 }
 
+func startNodeCertSide(t *testing.T, srv *Server, cn, serial string) *side {
+	t.Helper()
+	client, server := newConnPair()
+	wrapped := WithVerifiedNodeCert(server, cn, serial)
+	return startOn(t, srv, client, wrapped)
+}
+
 func loginOn(t *testing.T, s *side, devID string) {
 	t.Helper()
 	pv, m := 1, "password"
@@ -46,9 +53,19 @@ func TestSvcRegRequiresMTLSAndCNMatch(t *testing.T) {
 		t.Fatalf("非 mTLS SVC_REG 应回 %s(rid=10),实际 %s(rid=%d)", ErrScopeDenied, code, rid)
 	}
 
-	// 2) 带 mTLS CN="node-a" 却声明 node_id="node-b" → ERR_SCOPE_DENIED
-	mism := startNodeSide(t, srv, "node-a")
-	loginOn(t, mism, "a-mism")
+	// 2) mTLS 节点口(:8445)连接用 password 登录 → AUTH 直接拒(仅允许 node_cert)。
+	pw := startNodeSide(t, srv, "node-a")
+	pv, pm := 1, "password"
+	pwDev := "a-pw"
+	pw.send(t, frame.MustJSONFrame(frame.TypeAuth, 1, frame.AuthPayload{
+		ProtoVersion: &pv, Method: &pm, Username: "alice", Password: "pw", DeviceID: &pwDev,
+	}))
+	if code, rid := pw.nextErr(t); code != ErrScopeDenied || rid != 1 {
+		t.Fatalf("节点口 password 登录应回 %s(rid=1),实际 %s(rid=%d)", ErrScopeDenied, code, rid)
+	}
+
+	// 3) 带 mTLS CN="node-a" 的 node_cert 会话却声明 node_id="node-b" → ERR_SCOPE_DENIED
+	mism := loginNodeCert(t, srv, "node-a", 2)
 	wrong := "node-b"
 	mism.send(t, frame.MustJSONFrame(frame.TypeSvcReg, 11, frame.SvcRegPayload{
 		NodeID:   &wrong,
@@ -59,15 +76,15 @@ func TestSvcRegRequiresMTLSAndCNMatch(t *testing.T) {
 		t.Fatalf("CN 不匹配应回 %s(rid=11),实际 %s(rid=%d)", ErrScopeDenied, code, rid)
 	}
 
-	// 3) CN="node-a" 且 node_id="node-a" → ACK
-	good := startNodeSide(t, srv, "node-a")
-	loginOn(t, good, "a-good")
+	// 4) CN="node-a" 且 node_id="node-a" + 显式合法 owner → ACK
+	good := loginNodeCert(t, srv, "node-a", 3)
 	good.send(t, frame.MustJSONFrame(frame.TypeSvcReg, 12, frame.SvcRegPayload{
 		NodeID:   &nid,
+		Owner:    "u1",
 		Services: []frame.SvcEntry{{ID: "node-a:web", Proto: "tcp"}},
 	}))
 	if f := good.next(t); f.Type != frame.TypeAck || f.RID != 12 {
-		t.Fatalf("合法 mTLS SVC_REG 应 ACK,实际 0x%02X rid=%d", f.Type, f.RID)
+		t.Fatalf("合法 mTLS SVC_REG 应 ACK,实际 0x%02X rid=%d payload=%s", f.Type, f.RID, f.Payload)
 	}
 }
 
@@ -152,19 +169,12 @@ func TestSvcRegBlocksOfflineHijackByDifferentOwner(t *testing.T) {
 	srv.SetStreams(NewStreamRouter())
 	srv.SetRequireNodeMTLS(true)
 
-	// 1) u1 在 node-a 注册 svc:shared-id,然后断开(内存注册表清空)
-	s1 := startNodeSide(t, srv, "node-a")
-	pv, m := 1, "password"
-	d1 := "d-u1"
-	s1.send(t, frame.MustJSONFrame(frame.TypeAuth, 1, frame.AuthPayload{
-		ProtoVersion: &pv, Method: &m, Username: "u1", Password: "pw", DeviceID: &d1,
-	}))
-	if f := s1.next(t); f.Type != frame.TypeAuthOK {
-		t.Fatalf("u1 AUTH 失败: %+v", f)
-	}
+	// 1) u1 的 node-a 节点注册 svc:shared-id,然后断开(内存注册表清空)
+	s1 := loginNodeCert(t, srv, "node-a", 1)
 	na := "node-a"
 	s1.send(t, frame.MustJSONFrame(frame.TypeSvcReg, 2, frame.SvcRegPayload{
 		NodeID:   &na,
+		Owner:    "u1",
 		Services: []frame.SvcEntry{{ID: "svc:shared-id", Proto: "tcp"}},
 	}))
 	if f := s1.next(t); f.Type != frame.TypeAck {
@@ -178,17 +188,11 @@ func TestSvcRegBlocksOfflineHijackByDifferentOwner(t *testing.T) {
 	}
 
 	// 2) 攻击者 u2(在 node-b)趁 node-a 离线抢注 svc:shared-id → 应被持久化归属校验拒绝
-	s2 := startNodeSide(t, srv, "node-b")
-	d2 := "d-u2"
-	s2.send(t, frame.MustJSONFrame(frame.TypeAuth, 1, frame.AuthPayload{
-		ProtoVersion: &pv, Method: &m, Username: "u2", Password: "pw", DeviceID: &d2,
-	}))
-	if f := s2.next(t); f.Type != frame.TypeAuthOK {
-		t.Fatalf("u2 AUTH 失败: %+v", f)
-	}
+	s2 := loginNodeCert(t, srv, "node-b", 1)
 	nb := "node-b"
 	s2.send(t, frame.MustJSONFrame(frame.TypeSvcReg, 3, frame.SvcRegPayload{
 		NodeID:   &nb,
+		Owner:    "u2",
 		Services: []frame.SvcEntry{{ID: "svc:shared-id", Proto: "tcp"}},
 	}))
 	code, _ := s2.nextErr(t)

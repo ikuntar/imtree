@@ -16,6 +16,10 @@
 //	DELETE /v1/grants/{id}        限速✓ allowIn(uid)                    审计 缺→已补 grant_revoke(sec)
 //	GET    /v1/shares             限速✓ allowIn(uid)                    审计— 只读
 //	POST   /v1/auth/l1            限速✓ allowIn(uid)                    审计✓ admin_op l1:…(sec)
+//	GET    /v1/nodes              限速✓ allowIn(uid)                    审计— 只读
+//	POST   /v1/nodes/enroll       限速✓ allowIn+KindLogin(uid/IP)       审计✓ node_enroll(sec)
+//	POST   /v1/nodes/{id}/renew   限速✓ allowIn+KindLogin(uid/IP)       审计✓ node_renew(sec)
+//	DELETE /v1/nodes/{id}         限速✓ allowIn(uid)                    审计✓ node_revoke(sec)
 //	POST   /v1/admin/users        限速✓ allowIn(uid)                    审计✓ admin_op user:…(sec)
 //	POST   /v1/admin/convs        限速✓ allowIn(uid)                    审计✓ admin_op conv:…
 //	POST   /v1/admin/invites      限速✓ allowIn(uid)                    审计✓ admin_op invite:…

@@ -360,6 +360,13 @@ func (srv *Server) handleAuth(sess *Session, f *frame.Frame) {
 		sess.Enqueue(errFromCode(code, msg, f.RID))
 		return
 	}
+	// 节点口(:8445,带 mTLS 证书 CN)只允许 node_cert 鉴权:堵住用 password/
+	// access_token 登录节点口绕过节点证书记录校验(§3.3)。
+	if sess.NodeCN() != "" && *p.Method != "node_cert" {
+		srv.auditLogin(audit.IPActor(sess.RemoteIP()), audit.ActionLoginFail)
+		sess.Enqueue(errFromCode(ErrScopeDenied, "节点口(:8445)仅允许 node_cert 鉴权", f.RID))
+		return
+	}
 	// 节点证书鉴权(§3.3):mTLS 通道已证明节点身份,不走口令鉴权面/限速桶。
 	if *p.Method == "node_cert" {
 		srv.handleNodeCertAuth(sess, &p, f.RID)
@@ -428,6 +435,20 @@ func (srv *Server) handleNodeCertAuth(sess *Session, p *frame.AuthPayload, rid u
 			"node_cert 的 device_id 必须为 "+wantDev, rid))
 		return
 	}
+	// 自助注册节点强制校验(store 登记 status):已吊销/属主停用/证书序列号
+	// 与当前会话证书不一致 → 拒绝且不 markNodeCertAuth。legacy/静态节点
+	// (Found=false 或 Source!="self")保持原行为。
+	if st, err := srv.nodeEnrollment(cn); err != nil {
+		log.Printf("api: 节点注册状态查询失败(%s): %v", cn, err)
+		srv.auditLogin(audit.IPActor(sess.RemoteIP()), audit.ActionLoginFail)
+		sess.Enqueue(errFromCode(ErrNotAuthenticated, "节点注册状态查询失败", rid))
+		return
+	} else if selfEnrollCertDenied(st, sess.NodeCertSerial()) {
+		srv.auditLogin(audit.IPActor(sess.RemoteIP()), audit.ActionLoginFail)
+		sess.Enqueue(errFromCode(ErrNotAuthenticated, "节点证书已吊销或不是当前证书", rid))
+		return
+	}
+	sess.markNodeCertAuth()
 	// AUTH_OK.expires_at 必填;节点会话生命周期=隧道连接本身(不作过期驱逐)。
 	exp := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
 	res := &AuthenticateResult{

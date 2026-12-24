@@ -17,7 +17,7 @@ import (
 	"imtree/internal/config"
 )
 
-const wantMigrationCount = 17
+const wantMigrationCount = 18
 
 // newMigrationTestConfig 临时数据目录 + 仓库 db/ 作为 DDL 源。
 func newMigrationTestConfig(t *testing.T) *config.Config {
@@ -385,5 +385,80 @@ func TestMigrateNodeOwner(t *testing.T) {
 	}
 	if err := migrateNodeOwner(w); err != nil {
 		t.Fatalf("二次 migrateNodeOwner 应幂等: %v", err)
+	}
+}
+
+// TestMigrateNodeEnroll nodes 自助注册列/索引:新库直接存在;旧库幂等补列;
+// 缺失表不报错。
+func TestMigrateNodeEnroll(t *testing.T) {
+	cfg := newMigrationTestConfig(t)
+	ctx := context.Background()
+	fresh, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Open 新库: %v", err)
+	}
+	for _, col := range []string{
+		"enrollment_source", "enrolled_by", "revoked_at", "revoked_by",
+		"lan_cert_serial", "lan_cert_expires_at",
+	} {
+		has, err := tableHasColumn(fresh.RawDB(), "nodes", col)
+		if err != nil || !has {
+			t.Fatalf("新库 nodes.%s 应存在: has=%v err=%v", col, has, err)
+		}
+	}
+	if !indexExists(t, fresh.RawDB(), "idx_nodes_owner_enroll") {
+		t.Fatal("新库 idx_nodes_owner_enroll 应存在")
+	}
+	if !indexExists(t, fresh.RawDB(), "idx_nodes_cert_serial") {
+		t.Fatal("新库 idx_nodes_cert_serial 应存在")
+	}
+	_ = fresh.Close()
+
+	// 旧库(最小 nodes 表,无新列)迁移并二次调用幂等。
+	w, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "legacy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Exec(`CREATE TABLE users(id TEXT PRIMARY KEY);
+		CREATE TABLE nodes(id TEXT PRIMARY KEY, name TEXT NOT NULL, cert_serial TEXT, created_at INTEGER NOT NULL);
+		INSERT INTO nodes(id,name,created_at) VALUES('n1','old',1)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, col := range []string{"enrollment_source", "enrolled_by", "revoked_at",
+		"revoked_by", "lan_cert_serial", "lan_cert_expires_at"} {
+		if has, err := tableHasColumn(w, "nodes", col); err != nil || has {
+			t.Fatalf("旧表不应有 %s: has=%v err=%v", col, has, err)
+		}
+	}
+	if err := migrateNodeEnroll(w); err != nil {
+		t.Fatalf("migrateNodeEnroll: %v", err)
+	}
+	for _, col := range []string{"enrollment_source", "enrolled_by", "revoked_at",
+		"revoked_by", "lan_cert_serial", "lan_cert_expires_at"} {
+		has, err := tableHasColumn(w, "nodes", col)
+		if err != nil || !has {
+			t.Fatalf("迁移后应有 %s: has=%v err=%v", col, has, err)
+		}
+	}
+	if !indexExists(t, w, "idx_nodes_owner_enroll") || !indexExists(t, w, "idx_nodes_cert_serial") {
+		t.Fatal("迁移后应建索引")
+	}
+	var src string
+	if err := w.QueryRow(`SELECT enrollment_source FROM nodes WHERE id='n1'`).Scan(&src); err != nil || src != "static" {
+		t.Fatalf("旧行 enrollment_source 应默认 static: got %q err=%v", src, err)
+	}
+	if err := migrateNodeEnroll(w); err != nil {
+		t.Fatalf("二次 migrateNodeEnroll 应幂等: %v", err)
+	}
+	_ = w.Close()
+
+	// 缺失 nodes 表:不报错。
+	w2, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "empty.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w2.Close()
+	if err := migrateNodeEnroll(w2); err != nil {
+		t.Fatalf("缺失 nodes 表不应报错: %v", err)
 	}
 }

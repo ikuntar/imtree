@@ -20,6 +20,7 @@ import (
 	"imtree/internal/audit"
 	"imtree/internal/auth"
 	"imtree/internal/mail"
+	"imtree/internal/pki"
 	"imtree/internal/ratelimit"
 	"imtree/internal/store"
 )
@@ -119,6 +120,10 @@ type Handler struct {
 	tempCloser    TempShareCloser // 活跃流关闭钩子(nil=只撤库)
 	tempAgent     TempAgentIssuer // App 临时 agent 凭证签发器
 	tempPublicURL TempPublicURLFunc
+	// 应用自助节点(2026-12-24;见 nodes.go / WithNodeEnroll)
+	nodes      NodeEnrollStore
+	nodeCA     *pki.CA
+	nodeKicker NodeKicker
 }
 
 // NewHandler 装配;cred 为 *auth.Service(或其方法子集实现),users 为 *store.DB;

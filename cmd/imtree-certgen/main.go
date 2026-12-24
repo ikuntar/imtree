@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"imtree/internal/config"
+	"imtree/internal/nodeid"
 	"imtree/internal/pki"
 )
 
@@ -39,6 +40,10 @@ func main() {
 	flag.Parse()
 	if *cn == "" {
 		fmt.Fprintln(os.Stderr, "必填 -cn <节点名>")
+		os.Exit(2)
+	}
+	if !nodeid.Valid(*cn) {
+		fmt.Fprintln(os.Stderr, "非法 -cn(节点 ID 须 1..59 位小写字母/数字/连字符,首字符非连字符)")
 		os.Exit(2)
 	}
 	serverOnly := *server

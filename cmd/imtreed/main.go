@@ -685,6 +685,8 @@ func run() error {
 		}),
 		adminapi.WithGrants(db),
 		adminapi.WithServiceRegistry(svcReg), // G-5:/v1/services 的在线态/LAN 提示/属主真相源(活表)
+		// 应用内嵌节点自助注册(2026-12-24):store 持久面 + 现有 CA + 节点踢线收尾。
+		adminapi.WithNodeEnroll(db, ca, apiSrv),
 		adminapi.WithStorageLimits(adminapi.StorageLimits{ // 第三批 #3:GET /v1/me 下发云盘额度
 			MaxFileBytes: cfg.Files.MaxFileSizeBytes,
 			HardCapBytes: cfg.Files.HardCapBytes,
@@ -822,6 +824,9 @@ func run() error {
 					_ = c.Close()
 					return
 				}
+				// 叶证书序列号(小写 hex)透传给节点会话:自助节点续期/吊销靠它校验当前证书
+				// (PROTOCOL §3.3,2026-12-24);旧静态/内置节点不启用序列号白名单。
+				certSerial := strings.ToLower(strings.TrimSpace(st.PeerCertificates[0].SerialNumber.Text(16)))
 				ts, err := tunnel.NewServer(c, tunnel.DefaultConfig())
 				if err != nil {
 					logger.Warn("yamux 会话建立失败", "err", err)
@@ -850,7 +855,7 @@ func run() error {
 					logger.Warn("取控制流失败", "cn", cn, "err", err)
 					return
 				}
-				_ = apiSrv.ServeConn(api.WithVerifiedNodeCN(ctrl, cn))
+				_ = apiSrv.ServeConn(api.WithVerifiedNodeCert(ctrl, cn, certSerial))
 				logger.Info("节点隧道会话结束", "nodeConn", c.RemoteAddr().String(), "cn", cn)
 			}(conn)
 		}

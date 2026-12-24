@@ -57,7 +57,7 @@ func writeLanHelloResp(c net.Conn, ok bool, serviceID, code, message string) err
 }
 
 // startLANRelay 启动 LAN 转发入口 TLS listener(由 Run 调用一次,跨隧道重连保留)。
-// 校验 Advertise/Cert/Key 并加载证书;失败直接返回错误。返回的 stop 取消 accept
+// 校验 Advertise/Cert/Key 并加载证书(内存 PEM 优先于路径);失败直接返回错误。返回的 stop 取消 accept
 // loop、关闭 listener 并等待退出(幂等)。
 func (n *NodeCore) startLANRelay(ctx context.Context) (func(), error) {
 	listen := strings.TrimSpace(n.LanRelayListen)
@@ -76,12 +76,30 @@ func (n *NodeCore) startLANRelay(ctx context.Context) (func(), error) {
 	if err := validateLANAdvertiseAddr("lan_relay.advertise", advertise); err != nil {
 		return nil, err
 	}
-	if certPath == "" || keyPath == "" {
-		return nil, errors.New("noded: LAN 转发入口证书/私钥路径不能为空")
-	}
-	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
-	if err != nil {
-		return nil, fmt.Errorf("noded: 装载 LAN 转发入口证书失败: %w", err)
+	// 证书来源:内存 PEM 优先(LanRelayCertPEM/LanRelayKeyPEM 必须成对);
+	// 否则用路径(成对必填或都空;缺一报错)。
+	var cert tls.Certificate
+	var err error
+	pemSet := len(n.LanRelayCertPEM) > 0 || len(n.LanRelayKeyPEM) > 0
+	if pemSet {
+		if len(n.LanRelayCertPEM) == 0 || len(n.LanRelayKeyPEM) == 0 {
+			return nil, errors.New("noded: LAN 转发入口证书/私钥 PEM 必须成对提供")
+		}
+		cert, err = tls.X509KeyPair(n.LanRelayCertPEM, n.LanRelayKeyPEM)
+		if err != nil {
+			return nil, fmt.Errorf("noded: 装载 LAN 转发入口证书失败: %w", err)
+		}
+	} else {
+		if certPath == "" && keyPath == "" {
+			return nil, errors.New("noded: LAN 转发入口证书/私钥路径不能为空")
+		}
+		if certPath == "" || keyPath == "" {
+			return nil, errors.New("noded: LAN 转发入口证书/私钥路径必须成对提供")
+		}
+		cert, err = tls.LoadX509KeyPair(certPath, keyPath)
+		if err != nil {
+			return nil, fmt.Errorf("noded: 装载 LAN 转发入口证书失败: %w", err)
+		}
 	}
 	cfg := &tls.Config{
 		MinVersion:   tls.VersionTLS13,

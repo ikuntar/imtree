@@ -596,6 +596,11 @@ func (srv *Server) handleSvcReg(sess *Session, f *frame.Frame) {
 		sess.Enqueue(errFromCode(ErrScopeDenied, "SVC_REG 仅允许经 mTLS 节点口(:8445)注册", f.RID))
 		return
 	}
+	if srv.requireNodeMTLS && !sess.IsNodeCertAuth() {
+		srv.auditEvent(sess.UserID(), audit.ActionAdminOp, "node:"+*p.NodeID, "svc_reg_denied:not_node_cert_auth", true)
+		sess.Enqueue(errFromCode(ErrScopeDenied, "SVC_REG 仅允许 node_cert 鉴权的节点会话注册", f.RID))
+		return
+	}
 	if cn := sess.NodeCN(); cn != "" && cn != *p.NodeID {
 		srv.auditEvent(sess.UserID(), audit.ActionAdminOp, "node:"+*p.NodeID, "svc_reg_denied:cn_mismatch:"+cn, true)
 		sess.Enqueue(errFromCode(ErrScopeDenied, "节点证书 CN 与 node_id 不一致", f.RID))
@@ -614,6 +619,25 @@ func (srv *Server) handleSvcReg(sess *Session, f *frame.Frame) {
 			sess.Enqueue(errFromCode(ErrInternalCode, "解析节点属主失败", f.RID))
 		}
 		return
+	}
+	// 自助注册节点强制校验:吊销/属主停用 → revoked;属主非绑定账号或证书
+	// 序列号非当前会话证书 → self_binding。legacy/静态节点(Found=false 或
+	// Source!="self")保持原行为。
+	if st, err := srv.nodeEnrollment(*p.NodeID); err != nil {
+		srv.auditEvent(sess.UserID(), audit.ActionAdminOp, "node:"+*p.NodeID, "svc_reg_denied:enroll_lookup_error", true)
+		sess.Enqueue(errFromCode(ErrScopeDenied, "节点注册状态查询失败", f.RID))
+		return
+	} else if st.Found && st.Source == "self" {
+		if st.Revoked || st.OwnerDisabled {
+			srv.auditEvent(sess.UserID(), audit.ActionAdminOp, "node:"+*p.NodeID, "svc_reg_denied:revoked", true)
+			sess.Enqueue(errFromCode(ErrScopeDenied, "节点已吊销或属主已停用", f.RID))
+			return
+		}
+		if st.EnrolledBy == "" || ownerUID != st.EnrolledBy || !strings.EqualFold(st.CertSerial, sess.NodeCertSerial()) {
+			srv.auditEvent(sess.UserID(), audit.ActionAdminOp, "node:"+*p.NodeID, "svc_reg_denied:self_binding", true)
+			sess.Enqueue(errFromCode(ErrScopeDenied, "节点属主或证书与登记绑定不一致", f.RID))
+			return
+		}
 	}
 	if oc, ok := srv.store.(svcOwnerChecker); ok {
 		ids := make([]string, 0, len(p.Services))

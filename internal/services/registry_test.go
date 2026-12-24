@@ -1,4 +1,4 @@
-// registry_test.go:服务注册表(§6.1 全量覆盖/冲突/双键/并发)。
+// registry_test.go:服务注册表(§6.1 全量覆盖/冲突/按唯一 ID 查询/并发)。
 package services
 
 import (
@@ -33,6 +33,38 @@ func TestRegisterLookupList(t *testing.T) {
 	r.Unregister("n1")
 	if _, ok := r.Lookup("node:a"); ok {
 		t.Fatal("Unregister 后不应查到")
+	}
+}
+
+// TestSameDisplayNameDifferentIDsAllowed 展示名 name 不唯一:不同节点/不同 ID
+// 同名可同时注册;Lookup 只按唯一 ID;同 ID 异节点仍冲突。
+func TestSameDisplayNameDifferentIDsAllowed(t *testing.T) {
+	r := NewRegistry()
+	e1 := frame.SvcEntry{ID: "n1:web", Name: "web", Proto: "http"}
+	e2 := frame.SvcEntry{ID: "n2:web", Name: "web", Proto: "http"}
+	if err := r.Register("n1", "user:u1", []frame.SvcEntry{e1}, Provider{Ref: "p1"}); err != nil {
+		t.Fatalf("注册 n1:web: %v", err)
+	}
+	if err := r.Register("n2", "user:u2", []frame.SvcEntry{e2}, Provider{Ref: "p2"}); err != nil {
+		t.Fatalf("不同节点不同 ID 同名应允许,实际: %v", err)
+	}
+	if got := len(r.List()); got != 2 {
+		t.Fatalf("应同时保留 2 条同名服务,实际 %d", got)
+	}
+	if _, ok := r.Lookup("web"); ok {
+		t.Fatal("Lookup 不应按展示名 name 命中")
+	}
+	if ent, ok := r.Lookup("n2:web"); !ok || ent.NodeID != "n2" {
+		t.Fatalf("Lookup(n2:web) 应命中 n2: %+v ok=%v", ent, ok)
+	}
+	// 摘除 n1 不得连带删除 n2 的同名条目。
+	r.Unregister("n1")
+	if _, ok := r.Lookup("n2:web"); !ok {
+		t.Fatal("删 n1 后 n2:web 应保留")
+	}
+	// 同 ID 异节点冲突仍在。
+	if err := r.Register("n3", "user:u3", []frame.SvcEntry{e2}, Provider{}); err != ErrSvcConflict {
+		t.Fatalf("同 ID 异节点应 ErrSvcConflict,得到 %v", err)
 	}
 }
 

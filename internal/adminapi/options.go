@@ -10,6 +10,7 @@ import (
 	"imtree/internal/audit"
 	"imtree/internal/auth"
 	"imtree/internal/mail"
+	"imtree/internal/pki"
 	"imtree/internal/ratelimit"
 	"imtree/internal/store"
 )
@@ -35,6 +36,16 @@ func WithMailer(m mail.Sender) Option {
 // WithMailManager 注入动态邮件管理器(热切换/配额/MX 预检/管理端点)。
 func WithMailManager(m *mail.Manager) Option {
 	return func(h *Handler) { h.mailMgr = m }
+}
+
+// WithNodeEnroll 注入自助节点持久面/CA/踢线面(2026-12-24)。
+// 任一为 nil 时节点端点 fail-closed 回 500(不在请求路径隐式建 CA)。
+func WithNodeEnroll(s NodeEnrollStore, ca *pki.CA, kicker NodeKicker) Option {
+	return func(h *Handler) {
+		h.nodes = s
+		h.nodeCA = ca
+		h.nodeKicker = kicker
+	}
 }
 
 // WithMailSendLog 注入邮件发送日志与配额面(nil 安全:未装配则不做配额预占)。

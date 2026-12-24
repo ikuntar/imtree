@@ -385,3 +385,28 @@ func (a *StoreAdapter) ShareByService(ctx context.Context, nodeID, serviceID, se
 		BindConv: sh.BindConv, Online: sh.Online,
 	}, true, nil
 }
+
+// ------------------------------------------------- 节点自助注册状态消费面
+
+// NodeEnrollment 节点自助注册/登记状态(api.nodeEnrollmentStore 接线面):
+// 调 store.DB.NodeEnrollState;ErrNodeNotFound 归一为 Found=false(legacy/静态
+// 节点,旧行为不变)。字段转换只在适配器层收口。
+func (a *StoreAdapter) NodeEnrollment(ctx context.Context, nodeID string) (api.NodeEnrollState, error) {
+	st, err := a.DB.NodeEnrollState(ctx, nodeID)
+	if err != nil {
+		if errors.Is(err, store.ErrNodeNotFound) {
+			return api.NodeEnrollState{}, nil
+		}
+		return api.NodeEnrollState{}, err
+	}
+	return api.NodeEnrollState{
+		Source:        st.EnrollmentSource,
+		EnrolledBy:    st.EnrolledBy,
+		OwnerID:       st.OwnerID,
+		CertSerial:    st.CertSerial,
+		LanCertSerial: st.LanCertSerial,
+		Revoked:       st.Revoked,
+		OwnerDisabled: st.OwnerDisabled,
+		Found:         st.Found,
+	}, nil
+}
