@@ -165,9 +165,7 @@ type stubStore struct {
 	byCmid  map[string]uint64
 	rows    []MsgRow // PullMessages 可配数据
 
-	// 编辑/已读水位桩(§4.3/§2.3 新接口):edits 按 seq 预置目标消息,
-	// readSeq 记 last_read_seq(key=convID+"/"+userID)。
-	edits    map[uint64]*editRec
+	// 已读水位桩(§2.3 新接口):readSeq 记 last_read_seq(key=convID+"/"+userID)。
 	readSeq  map[string]uint64
 	grants   map[string]bool   // 授权桩:principal|resource|perm → 放行(不限设备)
 	grantCnf map[string]string // cnf 绑定桩:同键 → 绑定设备公钥(仅该设备放行)
@@ -204,18 +202,11 @@ type stubFile struct {
 	status string // uploading|ready|linked
 }
 
-// editRec 编辑目标消息桩:原作者与内容(测试预置)。
-type editRec struct {
-	sender     string
-	body, head string
-	editCount  int64
-}
-
 func newStubStore() *stubStore {
 	return &stubStore{members: map[string][]string{"c1": {"u1", "u2"}},
 		seq: map[string]uint64{}, byCmid: map[string]uint64{},
-		edits: map[uint64]*editRec{}, readSeq: map[string]uint64{},
-		grants: map[string]bool{}, grantCnf: map[string]string{}, convGrants: map[string]string{},
+		readSeq: map[string]uint64{},
+		grants:  map[string]bool{}, grantCnf: map[string]string{}, convGrants: map[string]string{},
 		types: map[string]string{}, roles: map[string]string{},
 		convState: map[string][2]bool{},
 		files:     map[string]*stubFile{},
@@ -321,22 +312,6 @@ func (s *stubStore) UserRole(userID string) (string, error) {
 		return r, nil
 	}
 	return "member", nil
-}
-
-// EditMessage 编辑桩(§4.3 语义:found/author 区分,原地改 editRec)。
-func (s *stubStore) EditMessage(convID, senderID string, targetSeq uint64, body, head string, editedAt int64) (bool, bool, int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, ok := s.edits[targetSeq]
-	if !ok {
-		return false, false, 0, nil
-	}
-	if r.sender != senderID {
-		return true, false, 0, nil
-	}
-	r.body, r.head = body, head
-	r.editCount++
-	return true, true, r.editCount, nil
 }
 
 // AdvanceReadSeq 水位推进桩(单调不回退,§2.3)。

@@ -115,7 +115,7 @@
 |---|---|---|
 | `users.last_seen` / `devices.last_seen` | unix **秒** | DB / `GET /v1/devices` |
 | `grants.exp` | unix **秒** | `POST/GET /v1/grants` |
-| `messages.msg_ts` / `messages.edited_at` | epoch **毫秒** | 帧面 MSG / PULL_RESP |
+| `messages.msg_ts` | epoch **毫秒** | 帧面 MSG / PULL_RESP |
 | `/v1/convs/{id}/files` 的 `msg_ts` | epoch **毫秒** | `GET /v1/convs/{id}/files` |
 | `/v1/convs` 的 `updated_ts` | epoch **毫秒** | `GET /v1/convs` |
 | L1 的 `expires_at` | RFC3339 UTC 字符串 | `POST /v1/auth/l1` |
@@ -457,10 +457,10 @@ Query:
 - **未读 = `max_seq − last_read_seq`,由客户端本地计算**(不另设未读接口;墓碑不计入 `max_seq`)。
 - `name` = 群名(G-4);空串 = 未命名。**p2p 会话恒为空串**,仅 grp 有意义。
 - `members_read` = 各成员已读水位(G-6):`user_id → last_read_seq`(与 `members` 同集合);用于「对端已读」显示。头像仍为二期。
-- `rev` = 会话**变更计数**(第三批 #2):消息编辑/撤回 +1;**改名与成员变动(加人/踢人/退群)也 +1**(2026-10-29 统一:客户端拿 rev 当"有无变更"的游标时,不能漏掉这些)。客户端存本地游标,与 `since_rev` 对比即知有无变更,不用逐会话探测。
+- `rev` = 会话**变更计数**(第三批 #2):消息撤回 +1;**改名与成员变动(加人/踢人/退群)也 +1**(2026-10-29 统一:客户端拿 rev 当"有无变更"的游标时,不能漏掉这些)。客户端存本地游标,与 `since_rev` 对比即知有无变更,不用逐会话探测。(消息编辑已于 2026-12-24 移除。)
 - `my_role` = **我在该会话**的角色(`owner|admin|member`,第三批 #5;v1 只会出现 `owner`/`member` —— 群管理员(`admin`)角色**没有授予接口**,预留给二期,前端不要据此做"有 admin 就能改"的假设);前端据此决定「改名/加人/踢人」按钮显隐,不必先点一次吃 403。
 - 已读上报(`NOTE type=read`)的 `seq` 会被**夹到会话当前 `max_seq`**(自报 1e9 不会污染未读计数)。
-- `frozen` = 会话被管理员**冻结**(只读):客户端据此显示「已冻结」并禁掉输入框;发送/加人/踢人/改名会回 `ERR_CONV_FROZEN`,编辑与撤回仍允许。
+- `frozen` = 会话被管理员**冻结**(只读):客户端据此显示「已冻结」并禁掉输入框;发送/加人/踢人/改名会回 `ERR_CONV_FROZEN`,撤回仍允许(消息不可编辑)。
 - 新会话发现:重连或打开列表时重拉;**服务端不推会话事件**。
 
 错误:400(参数非法);401;429。
@@ -928,20 +928,17 @@ ANY /proxy/<service_id>/<upstream-path...>
 
 ### 1.24 GET `/v1/convs/{id}/changes` — 原地变更同步 [EXT]
 
-鉴权:该会话成员(非成员 404)。**解决「离线期间的编辑/撤回拉不到」**:PULL 只按 seq 区间补新消息,而编辑/撤回是原地改写旧 seq、不产生新 seq。
+鉴权:该会话成员(非成员 404)。**解决「离线期间的撤回拉不到」**:PULL 只按 seq 区间补新消息,而撤回是原地改写旧 seq、不产生新 seq。消息不可编辑(2026-12-24 起),本端点只同步撤回墓碑。
 
 Query:`since_rev`(默认 0,≥0)、`limit`(默认 200,上限 500)。
 
 响应 `200`:
 
 ```json
-{ "conv_id": "c-1", "rev": 7, "has_more": false,
+{ "conv_id": "c-1", "rev": 5, "has_more": false,
   "changes": [
     { "seq": 1, "rev": 5, "kind": "revoke", "sender_id": "u1",
-      "body": "", "created_at": 1792664199455, "updated_at": 1792664300123 },
-    { "seq": 2, "rev": 7, "kind": "text", "sender_id": "u1",
-      "body": "改后正文", "created_at": 1792664199500,
-      "edited_at": 1792664400456, "edit_count": 1, "updated_at": 1792664400456 }
+      "body": "", "created_at": 1792664199455, "updated_at": 1792664300123 }
   ] }
 ```
 
@@ -950,7 +947,7 @@ Query:`since_rev`(默认 0,≥0)、`limit`(默认 200,上限 500)。
 - 只返回 `rev > since_rev` 的行,按 `rev` 升序;**同一行被改多次只出现一次**(rev 为末次代次,内容已是最新)。
 - `kind=revoke` = 墓碑:客户端据此把该 seq 从本地库里清掉正文/附件(与 §4.3 撤回一致)。
 - `sender_id` 是**裸 id**(与 `members` 同口径;帧面才是 `user:<id>`)。
-- `created_at`/`edited_at`/`updated_at` 均为**毫秒**。
+- `created_at`/`updated_at` 均为**毫秒**。`edited_at`/`edit_count` 为历史兼容字段(编辑已移除,新变更省略)。
 - 应用方式:本地按 `seq` 覆盖整行(幂等),然后把本地游标置为响应里的 `rev`;`has_more=true` 时用新游标继续拉。
 - 会话本身 `rev` 也出现在 `GET /v1/convs` 列表项里,可先比对再决定是否请求本端点。
 
@@ -1060,7 +1057,7 @@ Query:`type=p2p|grp`(可省)、`limit`、`cursor`。
 
 ### 1.35 POST `/v1/admin/convs/{id}/freeze` / `.../unfreeze` — 冻结/解冻 [EXT]
 
-鉴权:Admin。冻结=**只读**:拒绝新消息、加人、踢人、改名(回 `ERR_CONV_FROZEN`);PULL、已读、退群、**编辑/撤回**照常。解冻恢复写入。
+鉴权:Admin。冻结=**只读**:拒绝新消息、加人、踢人、改名(回 `ERR_CONV_FROZEN`);PULL、已读、退群、**撤回**照常。解冻恢复写入。
 
 响应 `200`:`{"conv_id":"c-1","frozen":true,"changed":true}`(重复动作 `changed=false`,幂等)。不存在 → 404。
 

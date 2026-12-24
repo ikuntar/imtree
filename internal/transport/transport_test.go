@@ -40,11 +40,8 @@ func (stubStore) ConvState(_ string) (bool, bool, bool, error)             { ret
 func (stubStore) MessageMeta(_ string, _ uint64) (string, int64, bool, error) {
 	return "", 0, true, nil
 }
-func (stubStore) UserRole(_ string) (string, error) { return "member", nil }
-func (stubStore) ConvExists(_ string) (bool, error) { return true, nil }
-func (stubStore) EditMessage(_, _ string, _ uint64, _, _ string, _ int64) (bool, bool, int64, error) {
-	return true, true, 1, nil
-}
+func (stubStore) UserRole(_ string) (string, error)          { return "member", nil }
+func (stubStore) ConvExists(_ string) (bool, error)          { return true, nil }
 func (stubStore) AdvanceReadSeq(_, _ string, _ uint64) error { return nil }
 func (stubStore) LastReadSeq(_, _ string) (uint64, error)    { return 0, nil }
 func (stubStore) CheckGrant(_, _, _, _ string, _ int64) (bool, error) {

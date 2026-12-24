@@ -20,7 +20,7 @@ var ErrNotFound = errors.New("store: 未找到")
 // 拍板(Q12):幂等判定「限窗」而非「删消息」——窗口内同 (conv_id,client_msg_id)
 // 视为同一消息(回原 seq + duplicate)、窗口外同 client_msg_id 视为新消息(取新
 // seq、正常广播)。历史消息永久保留:窗口只约束「去重判定」,从不触碰存量行
-// (幂等窗 ≠ 消息删除;撤回/编辑的原地墓碑语义不受影响)。
+// (幂等窗 ≠ 消息删除;撤回原地墓碑语义不受影响)。
 //
 // 落地方式:幂等命中探测加 created_at >= now-30d 条件;DDL 侧的
 // ux_messages_client_msg 已由 migrateIdempotencyWindow(store.go)放宽为非唯一
@@ -151,7 +151,7 @@ type MessageDraft struct {
 	ConvID      string
 	SenderID    string
 	ClientMsgID string
-	Kind        string // text|image|file|audio|video|edit|revoke
+	Kind        string // text|image|file|audio|video|revoke
 	Body        string
 	Attachments string // JSON 数组字符串
 	Head        string
@@ -245,96 +245,6 @@ func (d *DB) MessageMeta(ctx context.Context, convID string, seq int64) (senderI
 		return "", 0, false, fmt.Errorf("store: 读消息元信息(seq=%d): %w", seq, e)
 	}
 	return s.String, createdAt, true, nil // 系统消息 sender_id 为 NULL → 空串(无人是作者)
-}
-
-// EditMessage 编辑 = 原地 UPDATE(§4.3,Q12「单真相,不用 Matrix 追加式」):
-// 不产生新 seq、不改 client_msg_id;仅原 sender 可编辑。单写队列内先探测目标行
-// (存在性/作者/当前 head/edit_count),再条件 UPDATE(WHERE conv_id+seq+sender_id);
-// RowsAffected==0 由前置探测区分「不存在(found=false)」/「非作者(author=false)」。
-// head JSON 同步 edited_at(epoch 毫秒)/edit_count,editedAt 同写列(§4.3)。
-func (d *DB) EditMessage(ctx context.Context, convID, senderID string, targetSeq int64,
-	body, head string, editedAt int64) (found, author bool, editCount int64, err error) {
-
-	err = d.InTx(ctx, func(tx *sql.Tx) error {
-		var curSender sql.NullString
-		var curCount int64
-		var curHead sql.NullString
-		var curKind string
-		e := tx.QueryRow(`SELECT sender_id, edit_count, head, kind FROM messages WHERE conv_id=? AND seq=?`,
-			convID, targetSeq).Scan(&curSender, &curCount, &curHead, &curKind)
-		if errors.Is(e, sql.ErrNoRows) {
-			return nil // found=false:目标行不存在 → 上层回 ERR_MSG_NOT_FOUND
-		}
-		if e != nil {
-			return fmt.Errorf("store: 编辑探测(seq=%d): %w", targetSeq, e)
-		}
-		found = true
-		// 墓碑是终态(W1):撤回后 author 仍保留 sender_id,若不挡,作者可以 edit
-		// 把 body 写回来 —— 撤回就成了"假撤回"(管理员审核场景尤其致命)。
-		if curKind == "revoke" {
-			return nil // author=false → 上层回 ERR_SCOPE_DENIED
-		}
-		if !curSender.Valid || curSender.String != senderID {
-			return nil // author=false:非作者(含系统消息 sender_id IS NULL)→ ERR_SCOPE_DENIED
-		}
-		// 作者比对通过 → author 必须置 true(2026-10-22 修复:此前漏置,导致
-		// UPDATE 已落库、上层却按 author=false 回 ERR_SCOPE_DENIED,且不重投)。
-		author = true
-		editCount = curCount + 1
-		base := head
-		if base == "" {
-			base = curHead.String // 客户端未改 head:保留原值,仅叠加编辑元数据
-		}
-		merged := mergeHeadEditMeta(base, editedAt, editCount)
-		res, e := tx.Exec(
-			`UPDATE messages SET body=?, head=?, edited_at=?, edit_count=?
-			 WHERE conv_id=? AND seq=? AND sender_id=?`,
-			nullStr(body), nullStr(merged), editedAt, editCount, convID, targetSeq, senderID)
-		if e != nil {
-			return fmt.Errorf("store: 消息编辑(seq=%d): %w", targetSeq, e)
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			found, author = true, false // 防御:条件不匹配则降级为非作者
-			return nil
-		}
-		// 变更计数(第三批需求 #2 方案 A):同一事务内 bump 会话 rev → 回读 →
-		// 写回本行的 rev/updated_at。放在 UPDATE **成功之后**:目标不存在、
-		// 非作者、条件不匹配三条路径都已在上面提前 return,绝不会碰 rev
-		// (rev 是离线补拉的唯一线索,误 bump 等于给所有客户端发噪音)。
-		newRev, e := bumpConvRev(tx, convID)
-		if e != nil {
-			return e
-		}
-		if _, e := tx.Exec(
-			`UPDATE messages SET rev=?, updated_at=? WHERE conv_id=? AND seq=?`,
-			newRev, editedAt, convID, targetSeq); e != nil {
-			return fmt.Errorf("store: 编辑变更标记(seq=%d): %w", targetSeq, e)
-		}
-		return nil
-	})
-	if err != nil {
-		return false, false, 0, err
-	}
-	return found, author, editCount, nil
-}
-
-// mergeHeadEditMeta 把编辑元数据(edited_at epoch 毫秒 / edit_count)并入 head JSON;
-// base 非法 JSON 时退化为仅含元数据的对象(存储层不因客户端脏 head 报错)。
-func mergeHeadEditMeta(base string, editedAt, editCount int64) string {
-	m := map[string]any{}
-	if base != "" {
-		_ = json.Unmarshal([]byte(base), &m) // 残缺 head 容错:解析失败则丢弃,只留元数据
-	}
-	if m == nil {
-		m = map[string]any{}
-	}
-	m["edited_at"] = editedAt
-	m["edit_count"] = editCount
-	b, err := json.Marshal(m)
-	if err != nil {
-		return base
-	}
-	return string(b)
 }
 
 // AdvanceReadSeq 推进已读水位(§2.3):条件 UPDATE 仅在新值 > 旧值(WHERE

@@ -1,6 +1,6 @@
 // conv_gov_test.go:会话治理(冻结/解散)在帧面的准入契约。
 //
-// 冻结=只读:新消息与群成员变更拒(ERR_CONV_FROZEN),编辑/撤回与退群放行;
+// 冻结=只读:新消息与群成员变更拒(ERR_CONV_FROZEN),撤回与退群放行(消息不可编辑);
 // 解散=成员关系已清空,任何成员路径回 ERR_CONV_NOT_FOUND。
 package api
 
@@ -42,20 +42,19 @@ func TestFrozenBlocksNewMessage(t *testing.T) {
 	}
 }
 
-// TestFrozenAllowsEditAndRevoke 治理目的是停止生产内容,不是阻止纠错。
-func TestFrozenAllowsEditAndRevoke(t *testing.T) {
+// TestFrozenAllowsRevoke 治理目的是停止生产内容,不是阻止撤回纠错(消息不可编辑)。
+func TestFrozenAllowsRevoke(t *testing.T) {
 	st := newStubStore()
 	st.convState["c1"] = [2]bool{true, false}
-	st.edits[7] = &editRec{sender: "u1", body: "旧内容"}
 	srv := NewServer(st, &stubAuth{})
 	s1 := login(t, srv, 1, "d1")
 
-	s1.send(t, editFrame(11, 7, "新内容"))
-	if f := s1.next(t); f.Type != frame.TypeMsgAck {
-		t.Fatalf("冻结期间编辑应仍被允许(拿 ACK),实际 0x%02X", f.Type)
-	}
-	if st.edits[7].body != "新内容" {
-		t.Fatalf("编辑未生效:body=%q", st.edits[7].body)
+	cv, cm, k, reply := "c1", "cm-revoke-frozen", "revoke", float64(7)
+	s1.send(t, frame.MustJSONFrame(frame.TypeMsg, 11, frame.MsgPayload{
+		ConvID: &cv, ClientMsgID: &cm, Kind: &k, Head: map[string]any{"reply": reply},
+	}))
+	if f := s1.next(t); f.Type != frame.TypeMsgAck && f.Type != frame.TypeAck {
+		t.Fatalf("冻结期间撤回应仍被允许,实际 0x%02X", f.Type)
 	}
 }
 

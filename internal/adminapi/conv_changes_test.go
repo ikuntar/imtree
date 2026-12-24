@@ -57,7 +57,7 @@ func TestConvsMyRole(t *testing.T) {
 	roleOf(tb, "member")
 }
 
-// TestConvChangesSync 离线期间的编辑/撤回能通过 rev 游标补到(核心诉求)。
+// TestConvChangesSync 离线期间的撤回能通过 rev 游标补到(核心诉求)。
 func TestConvChangesSync(t *testing.T) {
 	h, db, svc := cpNewHandler(t)
 	ctx := context.Background()
@@ -68,7 +68,7 @@ func TestConvChangesSync(t *testing.T) {
 	if err != nil {
 		t.Fatalf("插消息 1: %v", err)
 	}
-	seq2, _, err := db.InsertMessage(ctx, "c-chg", "u-alice", "cm-2", "text", "将被编辑", "", "", 2100)
+	seq2, _, err := db.InsertMessage(ctx, "c-chg", "u-alice", "cm-2", "text", "也将撤回", "", "", 2100)
 	if err != nil {
 		t.Fatalf("插消息 2: %v", err)
 	}
@@ -83,12 +83,12 @@ func TestConvChangesSync(t *testing.T) {
 		t.Fatalf("未变更时应 0 条,实际 %d", n)
 	}
 
-	// bob 离线期间:alice 撤回 seq1、编辑 seq2。
+	// bob 离线期间:alice 撤回 seq1、seq2(消息不可编辑,原地变更只有撤回)。
 	if err := db.RevokeMessage(ctx, "c-chg", seq1, 3000); err != nil {
-		t.Fatalf("撤回: %v", err)
+		t.Fatalf("撤回 seq1: %v", err)
 	}
-	if _, _, _, err := db.EditMessage(ctx, "c-chg", "u-alice", seq2, "改后正文", "", 3100); err != nil {
-		t.Fatalf("编辑: %v", err)
+	if err := db.RevokeMessage(ctx, "c-chg", seq2, 3100); err != nil {
+		t.Fatalf("撤回 seq2: %v", err)
 	}
 
 	code, body = cpReq(t, h, tb, http.MethodGet, "/v1/convs/c-chg/changes?since_rev=0")
@@ -97,7 +97,7 @@ func TestConvChangesSync(t *testing.T) {
 	}
 	changes, _ := body["changes"].([]any)
 	if len(changes) != 2 {
-		t.Fatalf("应有 2 条变更(撤回+编辑),实际 %d:%v", len(changes), body)
+		t.Fatalf("应有 2 条变更(两个撤回),实际 %d:%v", len(changes), body)
 	}
 	bySeq := map[int64]map[string]any{}
 	for _, c := range changes {
@@ -107,8 +107,9 @@ func TestConvChangesSync(t *testing.T) {
 	if m := bySeq[seq1]; m == nil || m["kind"] != "revoke" {
 		t.Fatalf("seq=%d 应为 revoke 墓碑,实际 %v", seq1, bySeq[seq1])
 	}
-	if m := bySeq[seq2]; m == nil || m["body"] != "改后正文" || m["updated_at"].(float64) == 0 {
-		t.Fatalf("seq=%d 应带新正文与 updated_at,实际 %v", seq2, bySeq[seq2])
+	if m := bySeq[seq2]; m == nil || m["kind"] != "revoke" || m["body"] != "" ||
+		m["updated_at"].(float64) == 0 || m["edited_at"] != nil || m["edit_count"] != nil {
+		t.Fatalf("seq=%d 应为墓碑且无编辑元数据,实际 %v", seq2, bySeq[seq2])
 	}
 	curRev := int64(body["rev"].(float64))
 	if curRev <= 0 {

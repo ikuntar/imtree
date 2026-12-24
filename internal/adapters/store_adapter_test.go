@@ -39,7 +39,7 @@ func newAdapterDB(t *testing.T) *store.DB {
 	return db
 }
 
-// TestAdapterMessageRoundTrip 适配器不得改变消息语义(idempotent/seq/编辑授权/撤回)。
+// TestAdapterMessageRoundTrip 适配器不得改变消息语义(idempotent/seq/撤回)。
 func TestAdapterMessageRoundTrip(t *testing.T) {
 	db := newAdapterDB(t)
 	a := NewStoreAdapter(db)
@@ -50,15 +50,6 @@ func TestAdapterMessageRoundTrip(t *testing.T) {
 	}
 	if seq2, dup2, _ := a.InsertMessage("c-rt", "u-a", "cm-1", "text", "hi", "", "", time.Now().Unix()); seq2 != seq || !dup2 {
 		t.Fatalf("幂等重发应回原 seq 且 dup=true,实际 %d/%v", seq2, dup2)
-	}
-
-	found, author, cnt, err := a.EditMessage("c-rt", "u-a", seq, "改后", "", time.Now().UnixMilli())
-	if err != nil || !found || !author || cnt != 1 {
-		t.Fatalf("作者编辑应 (true,true,1),实际 (%v,%v,%d) err=%v", found, author, cnt, err)
-	}
-	// 适配器不得把非作者编辑变成"成功"
-	if found, author, _, err := a.EditMessage("c-rt", "u-b", seq, "篡改", "", time.Now().UnixMilli()); err != nil || !found || author {
-		t.Fatalf("非作者编辑应 (true,false),实际 (%v,%v) err=%v", found, author, err)
 	}
 
 	sender, _, ok, err := a.MessageMeta("c-rt", seq)

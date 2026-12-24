@@ -153,30 +153,30 @@ func NewErrFrame(code, message string, rid uint32, retryable bool, afterMs int64
 // 投递方向服务端补 seq/sender_id。
 type MsgPayload struct {
 	ConvID      *string        `json:"conv_id"`       // *
-	ClientMsgID *string        `json:"client_msg_id"` // * UUID 幂等键(§4.2);kind=edit 时可省略
-	Kind        *string        `json:"kind"`          // * text|image|file|audio|video|edit|revoke
+	ClientMsgID *string        `json:"client_msg_id"` // * UUID 幂等键(§4.2)
+	Kind        *string        `json:"kind"`          // * text|image|file|audio|video|revoke(消息不可编辑)
 	Body        string         `json:"body,omitempty"`
 	Head        map[string]any `json:"head,omitempty"` // attachments/reply/mentions 预留键
 	TsClient    int64          `json:"ts_client,omitempty"`
 	// MsgTs 服务端消息时间(epoch 毫秒;仅 S→C)。PULL 补拉时客户端靠它渲染
 	// 时间线 —— 没有它,重连后补到的消息全部没有时间(契约缺口,2026-10-29 补)。
 	MsgTs    *int64  `json:"msg_ts,omitempty"`
-	Seq      *uint64 `json:"seq,omitempty"`       // 仅 S→C;客户端发送必须省略(kind=edit 例外=编辑目标 seq)
+	Seq      *uint64 `json:"seq,omitempty"`       // 仅 S→C;客户端发送必须省略
 	SenderID string  `json:"sender_id,omitempty"` // 仅 S→C 投递
 	// PULL_RESP 墓碑形态专用(§4.3):{"kind":"revoke","seq":N,"tombstone":true}
 	Tombstone bool `json:"tombstone,omitempty"`
 }
 
 // Kind 枚举白名单(§2.3/schema.sql CHECK 一致;未知 kind=非法帧)。
+// 消息不可编辑已移除:kind=edit 不在词表内,校验失败按 ERR_BAD_FRAME 处理。
 var msgKinds = map[string]bool{
 	"text": true, "image": true, "file": true, "audio": true,
-	"video": true, "edit": true, "revoke": true,
+	"video": true, "revoke": true,
 }
 
 // Validate 发送方向必填校验(§2.3/§4.3):
-//   - 通用:conv_id/kind 必填且 kind 在词表内;
-//   - kind=="edit"(原地 update):client_msg_id 可省略、seq 必填(=编辑目标消息 seq);
-//   - 其他 kind:client_msg_id 必填、seq 必须省略(服务端分配,不信任客户端序号)。
+//   - 通用:conv_id/kind/client_msg_id 必填且 kind 在词表内;
+//   - seq 必须省略(服务端分配,不信任客户端序号)。
 //
 // 三层修复之(a):标 * 必填指针须非 nil 且非空,缺 client_msg_id 的帧此前可绕过
 // 校验直达 handler,解引用 *p.ClientMsgID 直接 nil panic。
@@ -186,9 +186,6 @@ func (p *MsgPayload) Validate() error {
 	}
 	if err := requireField("MSG", "kind", p.Kind != nil && msgKinds[*p.Kind]); err != nil {
 		return err
-	}
-	if *p.Kind == "edit" {
-		return requireField("MSG", "seq", p.Seq != nil)
 	}
 	if err := requireField("MSG", "client_msg_id", p.ClientMsgID != nil && *p.ClientMsgID != ""); err != nil {
 		return err
@@ -207,7 +204,7 @@ type MsgAckPayload struct {
 	Seq         *uint64 `json:"seq"`           // *
 	ConvID      *string `json:"conv_id"`       // *
 	Status      *string `json:"status"`        // * ok|duplicate
-	MsgTs       *int64  `json:"msg_ts"`        // * 服务端落库/编辑时刻(epoch 毫秒)
+	MsgTs       *int64  `json:"msg_ts"`        // * 服务端落库时刻(epoch 毫秒;仅 S→C)
 }
 
 // Validate MSG_ACK 全字段必填校验(§2.3 五个字段均标 *;client_msg_id 为

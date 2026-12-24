@@ -1,5 +1,5 @@
 // audit_fixes_h3_test.go:审计 H-3/M-3/M-5/L-5/L-6/L-7 回归。
-//   - H-3:MSG_ACK.msg_ts 冻结 epoch 毫秒(发送/编辑两路径,字节级 13 位断言);
+//   - H-3:MSG_ACK.msg_ts 冻结 epoch 毫秒(字节级 13 位断言);
 //   - M-3:AUTH 缺必填 → ERR_BAD_FRAME;proto_version 越窗 → ERR_VERSION_MISMATCH;
 //     GRP_LEAVE 不存在会话 → ERR_CONV_NOT_FOUND;对外 message 不含 store:/UNIQUE;
 //   - M-5:head.attachments > 上限(默认 8 / 配置注入)→ ERR_BAD_REQUEST;
@@ -71,20 +71,6 @@ func TestMsgAckMsgTsMillisOnSend(t *testing.T) {
 	srv := NewServer(newStubStore(), &stubAuth{})
 	s := login(t, srv, 1, "d1")
 	s.send(t, msgFrame(10, "cm-h3", "hi"))
-	assertMsgTsMillis(t, s.next(t))
-}
-
-// H-3 编辑路径:MSG_ACK.msg_ts 同为毫秒(此前 edit 已毫秒,防回归)。
-func TestMsgAckMsgTsMillisOnEdit(t *testing.T) {
-	st := newStubStore()
-	st.edits[1] = &editRec{sender: "u1"}
-	srv := NewServer(st, &stubAuth{})
-	s := login(t, srv, 1, "d1")
-
-	conv, kind, seq := "c1", "edit", uint64(1)
-	s.send(t, frame.MustJSONFrame(frame.TypeMsg, 11, frame.MsgPayload{
-		ConvID: &conv, Kind: &kind, Seq: &seq, Body: "新正文",
-	}))
 	assertMsgTsMillis(t, s.next(t))
 }
 

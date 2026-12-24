@@ -2,10 +2,12 @@
 //
 // 钉住四条不变量:
 //
-//	①编辑/撤回成功 → 会话 rev +1,且被改行 rev=新代次、updated_at=变更时刻;
+//	①撤回成功 → 会话 rev +1,且被改行 rev=新代次、updated_at=撤回时刻;
 //	②补拉游标语义:ListChangesSince(0) 能拿到该行,用返回的新 rev 再查必得 0 行;
-//	③非作者编辑 / 目标不存在 → rev 与 updated_at 一律不动(否则所有客户端白拉);
+//	③重复撤回 / 目标不存在 → rev 与 updated_at 一律不动(否则所有客户端白拉);
 //	④新消息插入**不** change rev(新增由 seq 覆盖,两游标互不追尾)。
+//
+// 消息编辑已于 2026-12-24 移除;edited_at/edit_count 列保留历史兼容、恒 NULL/0。
 //
 // 读库校验走 db.RawDB()/db.QueryRow 直查,绕过 store 的读路径(口径不变)。
 package store
@@ -58,53 +60,6 @@ func chgReadMsg(t *testing.T, db *DB, convID string, seq int64) chgMsgState {
 	return st
 }
 
-// TestEditBumpsConvRev —— 编辑:会话 rev 0→1(再编辑 →2),行 rev 跟随,
-// updated_at = 该次编辑时刻。
-func TestEditBumpsConvRev(t *testing.T) {
-	db := newTestDB(t)
-	ctx := context.Background()
-	if err := db.CreateConv(ctx, "c-e1", "p2p", "u1", []string{"u1"}, 1000); err != nil {
-		t.Fatalf("建会话: %v", err)
-	}
-	seq, _, err := db.InsertMessage(ctx, "c-e1", "u1", "cm-1", "text", "原文", "", "", 2000)
-	if err != nil {
-		t.Fatalf("插消息: %v", err)
-	}
-	if rev := chgConvRev(t, db, "c-e1"); rev != 0 {
-		t.Fatalf("插入消息不得 bump rev,期望 0 实际 %d", rev)
-	}
-
-	found, author, count, err := db.EditMessage(ctx, "c-e1", "u1", seq, "改后", "", 3000)
-	if err != nil || !found || !author || count != 1 {
-		t.Fatalf("作者编辑应 (true,true,1): (%v,%v,%d) err=%v", found, author, count, err)
-	}
-	if rev := chgConvRev(t, db, "c-e1"); rev != 1 {
-		t.Fatalf("编辑后会话 rev 应 0→1,实际 %d", rev)
-	}
-	st := chgReadMsg(t, db, "c-e1", seq)
-	if st.Rev != 1 {
-		t.Fatalf("行 rev 应 1(与本次变更代次一致),实际 %d", st.Rev)
-	}
-	if st.UpdatedAt != 3000 || st.EditedAt != 3000 {
-		t.Fatalf("updated_at/edited_at 应为 3000/3000,实际 %d/%d", st.UpdatedAt, st.EditedAt)
-	}
-	if st.Body != "改后" || st.EditCount != 1 {
-		t.Fatalf("body/edit_count 应「改后」/1,实际 %q/%d", st.Body, st.EditCount)
-	}
-
-	// 二次编辑:会话 rev → 2,行 rev → 2,updated_at 跟到最新一次。
-	if _, _, _, err := db.EditMessage(ctx, "c-e1", "u1", seq, "再改", "", 4000); err != nil {
-		t.Fatalf("二次编辑: %v", err)
-	}
-	if rev := chgConvRev(t, db, "c-e1"); rev != 2 {
-		t.Fatalf("二次编辑后会话 rev 应 2,实际 %d", rev)
-	}
-	st = chgReadMsg(t, db, "c-e1", seq)
-	if st.Rev != 2 || st.UpdatedAt != 4000 || st.EditCount != 2 || st.Body != "再改" {
-		t.Fatalf("二次编辑后行状态应 rev=2/upd=4000/count=2/body=再改,实际 %+v", st)
-	}
-}
-
 // TestRevokeBumpsConvRevAndTombstones —— 撤回:kind='revoke'、body 清空、
 // rev 递增、updated_at=撤回时刻;重复撤回幂等且**不再** bump。
 func TestRevokeBumpsConvRevAndTombstones(t *testing.T) {
@@ -134,7 +89,7 @@ func TestRevokeBumpsConvRevAndTombstones(t *testing.T) {
 		t.Fatalf("行 rev/updated_at 应 1/5000,实际 %d/%d", st.Rev, st.UpdatedAt)
 	}
 	if st.EditedAt != 0 {
-		t.Fatalf("撤回不该写 edited_at(它只记编辑),实际 %d", st.EditedAt)
+		t.Fatalf("撤回不该写 edited_at(编辑已移除,历史兼容列恒 NULL),实际 %d", st.EditedAt)
 	}
 
 	// 幂等:重复撤回直接 return nil,不制造虚假变更。
@@ -174,11 +129,11 @@ func TestListChangesSinceCursor(t *testing.T) {
 		t.Fatalf("零变更时应 0 行 + convRev=0,实际 %d 行 convRev=%d", len(rows), convRev)
 	}
 
-	if _, _, _, err := db.EditMessage(ctx, "c-l1", "u1", seq1, "一改", "", 3000); err != nil {
-		t.Fatalf("编辑: %v", err)
+	if err := db.RevokeMessage(ctx, "c-l1", seq1, 3000); err != nil {
+		t.Fatalf("撤回 seq1: %v", err)
 	}
 	if err := db.RevokeMessage(ctx, "c-l1", seq2, 3100); err != nil {
-		t.Fatalf("撤回: %v", err)
+		t.Fatalf("撤回 seq2: %v", err)
 	}
 
 	rows, convRev, err = db.ListChangesSince(ctx, "c-l1", 0, 0)
@@ -191,16 +146,16 @@ func TestListChangesSinceCursor(t *testing.T) {
 	if len(rows) != 2 {
 		t.Fatalf("应 2 行变更,实际 %d: %+v", len(rows), rows)
 	}
-	// rev 升序:先编辑(rev=1, seq1)后撤回(rev=2, seq2)
-	if rows[0].Seq != seq1 || rows[0].Rev != 1 || rows[0].Kind != "text" || rows[0].Body != "一改" {
-		t.Fatalf("第 1 行应是 seq1 的编辑结果,实际 %+v", rows[0])
+	// rev 升序:先撤回 seq1(rev=1)后撤回 seq2(rev=2)
+	if rows[0].Seq != seq1 || rows[0].Rev != 1 || rows[0].Kind != "revoke" || rows[0].Body != "" {
+		t.Fatalf("第 1 行应是 seq1 的墓碑,实际 %+v", rows[0])
 	}
-	if rows[0].EditedAt != 3000 || rows[0].UpdatedAt != 3000 {
-		t.Fatalf("第 1 行 edited_at/updated_at 应 3000/3000,实际 %d/%d",
-			rows[0].EditedAt, rows[0].UpdatedAt)
+	if rows[0].EditedAt != 0 || rows[0].EditCount != 0 || rows[0].UpdatedAt != 3000 {
+		t.Fatalf("第 1 行 edited_at/edit_count/updated_at 应 0/0/3000,实际 %d/%d/%d",
+			rows[0].EditedAt, rows[0].EditCount, rows[0].UpdatedAt)
 	}
-	if rows[0].SenderID != "u1" || rows[0].ClientMsgID != "cm-1" || rows[0].EditCount != 1 {
-		t.Fatalf("第 1 行 sender/client_msg_id/edit_count 不符: %+v", rows[0])
+	if rows[0].SenderID != "u1" || rows[0].ClientMsgID != "cm-1" {
+		t.Fatalf("第 1 行 sender/client_msg_id 不符: %+v", rows[0])
 	}
 	if rows[1].Seq != seq2 || rows[1].Rev != 2 || rows[1].Kind != "revoke" || rows[1].Body != "" {
 		t.Fatalf("第 2 行应是 seq2 的墓碑,实际 %+v", rows[1])
@@ -259,13 +214,12 @@ func chgSeedUser(t *testing.T, db *DB, id string) {
 	}
 }
 
-// TestNonAuthorEditKeepsRev —— 非作者编辑不得碰 rev / updated_at(反例:
-// 若误 bump,所有客户端会为一次被拒的操作白拉)。
-func TestNonAuthorEditKeepsRev(t *testing.T) {
+// TestRevokeMissingTargetKeepsRev —— 撤回目标不存在不得碰 rev / updated_at
+// (反例:若误 bump,所有客户端会为一次失败操作白拉)。
+func TestRevokeMissingTargetKeepsRev(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
-	chgSeedUser(t, db, "u2")
-	if err := db.CreateConv(ctx, "c-n1", "p2p", "u1", []string{"u1", "u2"}, 1000); err != nil {
+	if err := db.CreateConv(ctx, "c-n1", "p2p", "u1", []string{"u1"}, 1000); err != nil {
 		t.Fatalf("建会话: %v", err)
 	}
 	seq, _, err := db.InsertMessage(ctx, "c-n1", "u1", "cm-1", "text", "原文", "", "", 2000)
@@ -273,29 +227,20 @@ func TestNonAuthorEditKeepsRev(t *testing.T) {
 		t.Fatalf("插消息: %v", err)
 	}
 
-	found, author, count, err := db.EditMessage(ctx, "c-n1", "u2", seq, "被篡改", "", 3000)
-	if err != nil || !found || author || count != 0 {
-		t.Fatalf("非作者应 (true,false,0),实际 (%v,%v,%d) err=%v", found, author, count, err)
-	}
-	if rev := chgConvRev(t, db, "c-n1"); rev != 0 {
-		t.Fatalf("非作者编辑不得 bump rev,实际 %d", rev)
-	}
-	st := chgReadMsg(t, db, "c-n1", seq)
-	if st.Rev != 0 || st.UpdatedAt != 0 || st.Body != "原文" || st.EditCount != 0 {
-		t.Fatalf("非作者编辑必须零副作用,实际 %+v", st)
-	}
-
-	// 目标不存在同样零副作用(rev 不动)
-	if _, _, _, err := db.EditMessage(ctx, "c-n1", "u1", 99, "x", "", 4000); err != nil {
-		t.Fatalf("目标不存在不应报错: %v", err)
+	if err := db.RevokeMessage(ctx, "c-n1", 99, 4000); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("目标不存在应 ErrNotFound,实际 %v", err)
 	}
 	if rev := chgConvRev(t, db, "c-n1"); rev != 0 {
 		t.Fatalf("目标不存在不得 bump rev,实际 %d", rev)
 	}
+	st := chgReadMsg(t, db, "c-n1", seq)
+	if st.Rev != 0 || st.UpdatedAt != 0 || st.Body != "原文" || st.EditCount != 0 {
+		t.Fatalf("失败撤回必须零副作用,实际 %+v", st)
+	}
 }
 
 // TestInsertMessageKeepsRev —— 新消息插入不改变 rev(新增由 seq 覆盖),
-// 变更流对此保持静默;插入后再编辑才产生第一条变更。
+// 变更流对此保持静默;插入后撤回才产生第一条变更。
 func TestInsertMessageKeepsRev(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
@@ -321,13 +266,13 @@ func TestInsertMessageKeepsRev(t *testing.T) {
 		t.Fatalf("新消息不入变更流,实际 %d 行 convRev=%d", len(rows), convRev)
 	}
 
-	// 编辑最后一条 → 恰好一条变更
-	if _, _, _, err := db.EditMessage(ctx, "c-i1", "u1", last, "改", "", 9000); err != nil {
-		t.Fatalf("编辑: %v", err)
+	// 撤回最后一条 → 恰好一条变更
+	if err := db.RevokeMessage(ctx, "c-i1", last, 9000); err != nil {
+		t.Fatalf("撤回: %v", err)
 	}
 	rows, convRev, err = db.ListChangesSince(ctx, "c-i1", 0, 0)
 	if err != nil || len(rows) != 1 || convRev != 1 || rows[0].Seq != last {
-		t.Fatalf("编辑后应 1 行(seq=%d)+convRev=1,实际 %+v convRev=%d err=%v",
+		t.Fatalf("撤回后应 1 行(seq=%d)+convRev=1,实际 %+v convRev=%d err=%v",
 			last, rows, convRev, err)
 	}
 }
@@ -417,8 +362,8 @@ func TestConvRevsAndListConvsRev(t *testing.T) {
 	if err != nil {
 		t.Fatalf("插消息: %v", err)
 	}
-	if _, _, _, err := db.EditMessage(ctx, "g1", "u1", seq, "改后", "", 3000); err != nil {
-		t.Fatalf("编辑: %v", err)
+	if err := db.RevokeMessage(ctx, "g1", seq, 3000); err != nil {
+		t.Fatalf("撤回: %v", err)
 	}
 
 	revs, err := db.ConvRevs(ctx, []string{"g1", "g2", "no-such"})

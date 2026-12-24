@@ -227,7 +227,7 @@ func initSchema(w *sql.DB, cfg *config.Config) error {
 // 「先查窗内同 cmid 再插」——Q8 单 writer 串行化即无竞态。
 //
 // 只放宽「判定」,不动数据:幂等窗 ≠ 消息删除,messages 行永久保留
-// (撤回/编辑仍走原地墓碑,不物理删行)。
+// (撤回仍走原地墓碑,不物理删行)。
 //
 // 幂等:两条语句均可重复执行(IF EXISTS / IF NOT EXISTS),每次启动安全。
 func migrateIdempotencyWindow(w *sql.DB) error {
@@ -291,12 +291,12 @@ func migrateConvName(w *sql.DB) error {
 // (第三批需求 #2 方案 A,2026-10-23 拍板)。
 //
 // 背景:产品没有推送、客户端离线是常态。PULL 只按 since_seq 返回**新增**消息,
-// 而编辑/撤回是原地改写旧 seq(不产生新 seq)——离线期间别人改了/撤了你已拉过
+// 而撤回是原地改写旧 seq(不产生新 seq)——离线期间别人撤了你已拉过
 // 的消息,重连补拉得到 0 条,本地永远留着原文。解法是会话级单调计数 rev:
 //
 //	conversations.rev   每次原地变更 +1(变更游标);
 //	messages.rev        该行最近一次变更所处的会话 rev 代次(0=从未变更);
-//	messages.updated_at 最近一次编辑/撤回时刻(毫秒,NULL=从未变更)。
+//	created_at / updated_at:消息创建与最近一次原地变更时刻(毫秒,NULL=从未变更)。
 //
 // 仅补结构,不回填:既有行 rev=0/updated_at=NULL 的语义正是「从未变更」。
 //

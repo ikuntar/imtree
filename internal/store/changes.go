@@ -1,11 +1,11 @@
 // changes.go:会话级 rev 变更同步(第三批需求 #2 方案 A,2026-10-23 拍板)的读面。
 //
 // 问题:产品没有推送、客户端离线是常态。PULL 只按 since_seq 返回**新增**消息,
-// 而编辑/撤回是原地改写旧 seq、不产生新 seq —— 离线期间别人编辑/撤回了你已拉
-// 过的消息,重连补拉得到 0 条,本地永远保留原文。且时间戳由调用方传入
-// (created_at 是秒、编辑/撤回时刻是毫秒,口径不齐且可回拨),不能当时钟游标用。
+// 而撤回是原地改写旧 seq、不产生新 seq —— 离线期间别人撤回了你已拉过的消息,
+// 重连补拉得到 0 条,本地永远保留原文。且时间戳由调用方传入
+// (created_at 是秒、撤回时刻是毫秒,口径不齐且可回拨),不能当时钟游标用。
 //
-// 方案:会话级单调计数 conversations.rev。每次原地变更(编辑/撤回)在同一写事务
+// 方案:会话级单调计数 conversations.rev。每次原地变更(撤回)在同一写事务
 // 内 rev+1,并把新 rev 与该次变更时刻写回被改的那一行(messages.rev /
 // messages.updated_at)。客户端上报 since_rev,服务端回：
 //
@@ -32,27 +32,28 @@ const (
 	// ChangesDefaultLimit 是 ListChangesSince 的默认页长(调用方未给或给负数时)。
 	ChangesDefaultLimit = 200
 	// ChangesMaxLimit 是单次补拉的硬上限:超过一律夹到该值,防止一次拉爆内存
-	// (离线很久 + 大量编辑时的重复行也受此约束,客户端按 rev 游标多次翻页)。
+	// (离线很久 + 大量撤回时的重复行也受此约束,客户端按 rev 游标多次翻页)。
 	ChangesMaxLimit = 500
 )
 
-// ChangeRow 是一条**被原地改写过**的消息的快照(编辑/撤回),不含未变更的行。
+// ChangeRow 是一条**被原地改写过**的消息的快照(撤回),不含未变更的行。
 //
 // 字段与消息协议对齐:可空列在这里一律折叠成零值 —— 空串(sender_id 系统消息、
 // body 墓碑、attachments/head 空)与 0(edited_at/updated_at 从未设置),调用方
 // 不需要再区分 NULL 与非 NULL(与 schema 约定「NULL 与空同义」一致)。
 //
 // 时间单位不统一(现状如此,不在本层纠偏):CreatedAt 原样透传 messages.created_at
-// ——api 落库为 epoch **秒**(api/handlers.go:71);EditedAt/UpdatedAt 是编辑/撤回
-// 时刻,为 epoch **毫秒**(handlers.go:140/244)。换算责任在 HTTP 数据面。
+// ——api 落库为 epoch **秒**(api/handlers.go:71);UpdatedAt 是撤回时刻,
+// 为 epoch **毫秒**(handlers.go:193)。换算责任在 HTTP 数据面。
+// EditedAt/EditCount 为历史兼容列(消息编辑已于 2026-12-24 移除,新行恒 0)。
 type ChangeRow struct {
 	Seq         int64  // 消息 seq(原地未变)
 	Rev         int64  // 该行最近一次变更所处的会话 rev 代次(>0)
 	CreatedAt   int64  // 原样透传 messages.created_at(单位随列:见上)
-	EditedAt    int64  // 最近一次**编辑**时刻(毫秒);仅编辑写,撤回不动
-	UpdatedAt   int64  // 最近一次编辑/撤回时刻(毫秒);0=从未变更(理论不出现)
-	EditCount   int64  // 编辑计数
-	Kind        string // 当前 kind(text/image/.../edit/revoke)
+	EditedAt    int64  // 历史兼容:编辑已移除,新行恒 0
+	UpdatedAt   int64  // 最近一次撤回时刻(毫秒);0=从未变更(理论不出现)
+	EditCount   int64  // 历史兼容:编辑已移除,新行恒 0
+	Kind        string // 当前 kind(text/image/.../revoke)
 	SenderID    string // 空=系统消息
 	ClientMsgID string // 客户端幂等键(可空)
 	Body        string // 撤回后为空
@@ -64,7 +65,7 @@ type ChangeRow struct {
 //
 // 只允许在「变更确实落库」的同一事务里调用:rev 是客户端发现原地变更的唯一线索,
 // 误 bump 会让所有客户端白拉一次(噪音但不丢数据),漏 bump 则客户端永远看不到
-// 这次编辑/撤回(丢数据)。因此调用点都在 UPDATE 成功之后,migrateChangeRev 保证
+// 这次撤回(丢数据)。因此调用点都在 UPDATE 成功之后,migrateChangeRev 保证
 // 列存在。会话行不存在 → ErrNotFound(随调用方事务整体回滚,不留下半个 rev)。
 func bumpConvRev(tx *sql.Tx, convID string) (int64, error) {
 	if _, err := tx.Exec(`UPDATE conversations SET rev = rev + 1 WHERE id=?`, convID); err != nil {

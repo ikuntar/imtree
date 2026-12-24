@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""imtree 长稳 soak(48h):自起 imtreed + node + echo,常连负载 + 编辑/撤回 + 云盘循环 + 节点重启,
+"""imtree 长稳 soak(48h):自起 imtreed + node + echo,常连负载 + 撤回 + 云盘循环 + 节点重启,
 每 15 分钟采样进程/DB/延迟/服务状态,结束做审计链、integrity、数据丢失与(可选)备份演练检查。
 
 用法:
@@ -327,18 +327,14 @@ class Load:
                 last_ts = now()
                 revoked = False
                 sends += 1
-                # 每 ~120 次发送做一次编辑/撤回(保持 120s 窗口内)
+                # 每 ~120 次发送做一次撤回(保持 120s 窗口内;消息编辑已移除)
                 if sends % 120 == 0 and last_seq and now() - last_ts < 90:
                     try:
-                        if rnd.random() < 0.5:
-                            fc.call(TYPE_MSG, {"conv_id": conv, "kind": "edit", "seq": last_seq,
-                                               "body": body + "-edited", "head": {}})
-                        else:
-                            fc.call(TYPE_MSG, {"conv_id": conv, "client_msg_id": f"soak-{uuid.uuid4()}",
-                                               "kind": "revoke", "head": {"reply": last_seq}})
-                            revoked = True
+                        fc.call(TYPE_MSG, {"conv_id": conv, "client_msg_id": f"soak-{uuid.uuid4()}",
+                                           "kind": "revoke", "head": {"reply": last_seq}})
+                        revoked = True
                     except Exception as e:
-                        self.bump_err(f"editrevoke:{str(e)[:24]}")
+                        self.bump_err(f"revoke:{str(e)[:24]}")
             except Exception as e:
                 self.bump_err(f"send:{str(e)[:32]}")
                 if fc.closed and not fc.reconnect(2.0):

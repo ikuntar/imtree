@@ -168,7 +168,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if action == "changes" {
-				h.convChanges(w, r, uid, id) // 第三批 #2:原地变更(编辑/撤回)同步
+				h.convChanges(w, r, uid, id) // 第三批 #2:原地变更(撤回)同步
 				return
 			}
 			if action == "resources" {

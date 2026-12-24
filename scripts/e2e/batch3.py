@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """第三批来件真连验收(BACKEND-REQUESTS-batch3):
 
-  ① 编辑授权(P0):作者编辑 → MSG_ACK;他人编辑 → ERR_SCOPE_DENIED,且库内正文不变
-  ② 变更同步:离线方用 GET /v1/convs/{id}/changes?since_rev 补到撤回墓碑与编辑正文
+  ① 消息不可编辑:kind=edit 被拒(ERR_BAD_FRAME,2026-12-24 移除编辑)
+  ② 变更同步:离线方用 GET /v1/convs/{id}/changes?since_rev 补到撤回墓碑
   ③ 云盘:GET /files 列本人(不含 uploading)、DELETE 释放磁盘、删后下载 410
   ④ 列表:GET /v1/convs 带 my_role / rev
 
@@ -55,18 +55,14 @@ def main():
         seq2 = json.loads(pl).get("seq")
         check("发出一条消息拿到 seq", bool(seq1) and bool(seq2), "seq=%s/%s" % (seq1, seq2))
 
-        # 作者编辑 → MSG_ACK(P0 回归点:此前回 ERR_SCOPE_DENIED)
-        a.send(0x10, {"conv_id": conv, "kind": "edit", "seq": seq2, "body": "改后正文"})
-        typ, pl = a.recv()
-        check("作者编辑 → MSG_ACK(0x11)", typ == 0x11, "%s %s" % (hex(typ), pl[:80]))
-
-        # 他人编辑 → ERR_SCOPE_DENIED
-        b = J.FrameClient("b3-bob-f")
-        b.auth("bob", "bobpw")
-        b.send(0x10, {"conv_id": conv, "kind": "edit", "seq": seq2, "body": "别人改的"})
-        typ, pl = b.recv()
+        # 消息不可编辑:kind=edit 被拒(未知 kind → ERR_BAD_FRAME 并断连)
+        e = J.FrameClient("b3-edit")
+        e.auth("alice", "alicepw")
+        e.send(0x10, {"conv_id": conv, "kind": "edit", "seq": seq2, "body": "改后正文"})
+        typ, pl = e.recv()
         code = json.loads(pl).get("code") if typ == 0x03 else ""
-        check("他人编辑 → ERR_SCOPE_DENIED", typ == 0x03 and code == "ERR_SCOPE_DENIED", "%s %s" % (hex(typ), code))
+        check("编辑已移除 → ERR_BAD_FRAME", typ == 0x03 and code == "ERR_BAD_FRAME", "%s %s" % (hex(typ), code))
+        e.close()
 
         # 撤回 seq1(作者,窗口内)
         # 撤回帧形态(PROTOCOL §4.3):kind=revoke + client_msg_id(新 UUID)+ head.reply=原 seq
@@ -75,15 +71,12 @@ def main():
         typ, pl = a.recv()
         check("作者撤回 → 成功应答", typ in (0x11, 0x02), "%s %s" % (hex(typ), pl[:80]))
         a.close()
-        b.close()
 
-        # ② bob 离线期间发生的编辑/撤回,重连后靠 rev 游标补到
+        # ② bob 离线期间发生的撤回,重连后靠 rev 游标补到
         st, ch = rest(tb, "GET", "/v1/convs/%s/changes?since_rev=0" % conv)
         rows = {int(c["seq"]): c for c in ch.get("changes", [])} if st == 200 else {}
         check("changes 补到撤回墓碑", st == 200 and rows.get(seq1, {}).get("kind") == "revoke", "%s" % (st,))
-        check("changes 补到编辑后正文", rows.get(seq2, {}).get("body") == "改后正文",
-              "%s" % (rows.get(seq2, {}).get("body"),))
-        check("changes 不回非作者篡改内容", rows.get(seq2, {}).get("body") != "别人改的", "")
+        check("被拒编辑未改正文(seq2 不在变更流)", seq2 not in rows, "%s" % (rows.get(seq2),))
         cur = int(ch.get("rev", 0)) if st == 200 else 0
         check("changes 返回会话 rev>0", cur > 0, "rev=%s" % (cur,))
         st, ch2 = rest(tb, "GET", "/v1/convs/%s/changes?since_rev=%d" % (conv, cur))

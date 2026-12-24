@@ -89,14 +89,6 @@ func (a *StoreAdapter) RevokeTarget(convID string, targetSeq uint64, now int64) 
 	return targetSeq, nil
 }
 
-// EditMessage 编辑=原地更新(store.EditMessage,§4.3);senderID 剥前缀进库
-// (messages.sender_id 存裸 id),found/author/editCount 原样透传。
-func (a *StoreAdapter) EditMessage(convID, senderID string, targetSeq uint64,
-	body, head string, editedAt int64) (bool, bool, int64, error) {
-	return a.DB.EditMessage(context.Background(), convID, stripPrincipal(senderID),
-		int64(targetSeq), body, head, editedAt)
-}
-
 // MessageMeta 撤回授权元信息(G-14):sender 剥前缀与库里裸 id 对齐。
 func (a *StoreAdapter) MessageMeta(convID string, targetSeq uint64) (string, int64, bool, error) {
 	sender, createdAt, found, err := a.DB.MessageMeta(context.Background(), convID, int64(targetSeq))

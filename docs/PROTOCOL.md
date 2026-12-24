@@ -50,7 +50,7 @@ offset  size  field     说明
 - 载荷二分(按帧类型定;勘误 2026-10-16,消除码段自相矛盾):
   - **JSON 帧**(0x01-0x3F,以及 0x90/0x91 SVC_* 与 0xF0/0xF1):载荷 = UTF-8 JSON object,无 BOM,不允许 NaN/Infinity;字段表见各类型小节。字段名 snake_case。
   - **二进制帧**(仅 0x80 DATA;0x81-0x8F 预留二进制):载荷 = 裸字节流,网关只转发、不解析(哑管道)。
-- 时间戳一律:JSON 层用 RFC 3339 UTC 字符串;`seq` 类一律 u64。**例外(拍板 2026-10-16):`msg_ts`/`edited_at` 等数值型时间字段统一为 u64 UTC epoch 毫秒**(int,非字符串),与服务端实现一致。ID 类:conv_id/file_id/service_id/stream_id 为字符串(UUID 或雪花,≤64 字符),rid 是唯一例外(帧头内 u32)。
+- 时间戳一律:JSON 层用 RFC 3339 UTC 字符串;`seq` 类一律 u64。**例外(拍板 2026-10-16):`msg_ts`/`updated_at` 等数值型时间字段统一为 u64 UTC epoch 毫秒**(int,非字符串),与服务端实现一致。ID 类:conv_id/file_id/service_id/stream_id 为字符串(UUID 或雪花,≤64 字符),rid 是唯一例外(帧头内 u32)。
 
 ### 2.2 帧类型枚举
 
@@ -122,17 +122,15 @@ offset  size  field     说明
 |---|---|---|
 | conv_id* | string | 会话 |
 | client_msg_id* | string | UUID;幂等键(§4.2) |
-| kind* | string | text\|image\|file\|audio\|video\|edit\|revoke(§4.3) |
+| kind* | string | text\|image\|file\|audio\|video\|revoke(§4.3;消息不可编辑,`edit` 已移除) |
 | body | string | ≤4000 rune,超长拒收不拆分 |
-| head | object | 预留键:attachments(≤8 项)、reply、mentions;edit 时 edited_at/edit_count |
+| head | object | 预留键:attachments(≤8 项)、reply、mentions |
 | ts_client | int | 客户端时间,仅参考,排序以服务端 seq 为准 |
-| seq | u64 | 仅 S→C 投递时携带;客户端发送时必须省略——**唯一例外:`kind=edit` 时必须带目标 `seq`** |
+| seq | u64 | 仅 S→C 投递时携带;客户端发送时必须省略 |
 | sender_id | string | 仅 S→C 投递时携带。**形态=principal(`user:<id>`)**,见下方统一口径 |
 | msg_ts | int | **仅 S→C**:服务端消息时间(epoch **毫秒**)。实时投递与 PULL_RESP 都带;客户端渲染时间线只能靠它(2026-10-29 补齐) |
 
-**编辑/撤回的状态约束(2026-10-29 白盒红队修复)**:① 墓碑(`kind=revoke`)是**终态**,对它再发 `kind=edit` 一律 `ERR_SCOPE_DENIED`(否则作者可把正文写回,撤回等于没撤);② 编辑帧**不得**携带 `head.attachments` → `ERR_BAD_REQUEST`(附件只能随新消息挂接并过属主/ready 校验);③ `kind=revoke` 目标已撤回时幂等成功。
-
-**`kind=edit` 例外(勘误 G-10)**:编辑帧的 `seq` 指向**被编辑的那条消息**(原地 update,不产生新 seq);此形态下 `seq` 与 `client_msg_id` 互斥——必须给 `seq`,`client_msg_id` 可省。编辑帧的 `body` 是**替换文本**(整体覆盖,不是 diff),`head` 承载 replace 位;仅**原作者**可改(他人 → `ERR_SCOPE_DENIED`),可编辑时限(如 24h)为**二期定义**,v1 不限制。
+**撤回状态约束(2026-10-29 白盒红队修复;2026-12-24 编辑移除)**:① 墓碑(`kind=revoke`)是**终态**,不可再修改;② `kind=revoke` 目标已撤回时幂等成功;③ **消息编辑已移除(2026-12-24 拍板)**:发送后的消息不可修改(正文/附件/head 均不可改),唯一原地变更是撤回;`kind=edit` 不在词表内,旧编辑帧按未知 kind 回 `ERR_BAD_FRAME` 并断连。
 
 **`sender_id` 形态统一口径(第三批 #9,2026-10-23 成文)**:线协议一律用 principal —— **MSG 投递与 PULL_RESP 里的 `sender_id` 是 `user:<id>`**;数据库内部(`messages.sender_id`)、`POST /v1/convs` 的 `members`、`GET /v1/users?ids=` 与 `GET /v1/convs` 的成员数组是**裸 id**(`u-alice`,不带前缀)。客户端在两者之间做一次归一(前端已实现 `bareUserId()`)。之所以不在 v1 统一:principal 前缀是鉴权主体的通用形态(`sub`),改线协议要动全部帧与旧客户端;裸 id 是存储主键。此差异属**已知契约**,不是缺陷。
 
@@ -232,9 +230,9 @@ offset  size  field     说明
 - 重复发送同 client_msg_id:服务端**不新增行**,返回原 MSG_ACK(同 seq,status=duplicate);窗口外的重复按新消息处理(v1 接受窗口边界,客户端 outbox 必须在窗口内补发完毕)。
 - 发送失败(网络断开/无 MSG_ACK):客户端 outbox 原样重发同一 client_msg_id——这是唯一合法重试路径。
 
-### 4.3 编辑与撤回(单真相系统,原地更新)
-- **授权与时限(2026-10-21 拍板,G-14)**:撤回 = **作者本人**或**管理员**;作者撤回窗口 **120 秒**(以服务端收到撤回帧的时刻为准,超窗拒绝);管理员撤他人消息**不受时间窗限制**(治理动作,需落审计)。**编辑仅作者本人**,管理员不可编辑他人消息(只可撤回)。
-- **编辑 = 原地 update** 同行 + head.edited_at/edit_count 递增(kind=edit 帧携带 conv_id+seq+新 body/head;不改 client_msg_id、不产生新 seq)。不用 Matrix 追加式。
+### 4.3 撤回(消息不可编辑;单真相系统,原地墓碑)
+- **消息不可编辑(2026-12-24 拍板)**:发送后的消息正文/附件/head 不可修改,只能撤回;`kind=edit` 已从 MSG kind 词表移除(未知 kind → `ERR_BAD_FRAME`)。数据库 `messages.edited_at`/`edit_count` 列与 `kind CHECK` 中的 `'edit'` 仅为历史兼容保留(新行恒 NULL/0)。
+- **授权与时限(2026-10-21 拍板,G-14)**:撤回 = **作者本人**或**管理员**;作者撤回窗口 **120 秒**(以服务端收到撤回帧的时刻为准,超窗拒绝);管理员撤他人消息**不受时间窗限制**(治理动作,需落审计)。
 - **撤回 = 原地 kind=revoke + 清空 body/attachments + 墓碑行**;**保留 seq,禁止物理删行**——否则补拉空洞检测/游标全崩(Q12 裁决)。撤回触发帧:v1 冻结为 `MSG(kind=revoke, client_msg_id=新 UUID, head.reply=原 seq)`,服务端据此把原行改写为墓碑并回 MSG_ACK;墓碑本身**不占新 seq**(改写原行),故撤回不产生序号消耗。
 - 墓碑在 PULL 结果中以 `{"kind":"revoke","seq":N,"tombstone":true}` 出现——客户端游标正常推进过它,不计为空洞;本地全文索引剔除墓碑(PARAMS Q16)。
 - head 键预留:attachments(`[{file_id,kind,name,mime,size,w?,h?,dur?,thumb_*?}]` ≤8 项)、reply、mentions;整条消息落库 ≤64KB,body ≤4000 rune,超限拒收(`ERR_MSG_TOO_LARGE`,不拆分)。
@@ -340,8 +338,8 @@ initiate ──▶ uploading ──(complete+sha256 校验通过)──▶ ready
 | ERR_TOKEN_REVOKED | 401 | jti 黑名单命中,或**旧 refresh 重用**(§3.1 泄露信号) | 清除本地凭证,强制引导重新登录;**禁止任何自动重试** |
 | ERR_DEVICE_MISMATCH | 403 | 绑定凭证在第二台设备提交(cnf 公钥不符) | 提示"凭证已绑定其他设备",回网页重签;**禁止重试** |
 | ERR_SCOPE_DENIED | 403 | 请求动作不在 scope 白名单/词表未知 | 提示权限不足;不重试 |
-| ERR_BAD_REQUEST | 400 | 编辑帧携带 attachments;GRP_ADD 成员不存在/id 非法 | 修正请求;不重试 |
-| ERR_CONV_FROZEN | 403 | 会话被管理员冻结(只读);新消息/群成员变更/**改名**(HTTP 同名端点)被拒 | 提示「已冻结」;编辑与撤回仍允许 |
+| ERR_BAD_REQUEST | 400 | 群管理/业务参数或前置条件不合法(GRP_ADD 成员不存在/id 非法等) | 修正请求;不重试 |
+| ERR_CONV_FROZEN | 403 | 会话被管理员冻结(只读);新消息/群成员变更/**改名**(HTTP 同名端点)被拒 | 提示「已冻结」;**撤回仍允许**(消息不可编辑) |
 | ERR_ACCOUNT_DISABLED | 403 | 账号被管理员停用(登录/续期拒;在线连接被踢时也用它) | 提示「账号已停用」;**不重连、不重试**(凭证已吊销) |
 | ERR_SESSION_SUPERSEDED | 409 | 同 device_id 顶号 | 关闭旧会话;新会话接管,不自动回抢 |
 | **ERR_PROTOCOL_STATE** | 409 | 状态机冲突(如已认证连接重复 AUTH) | 状态错误,不可重试;调用方纠正协议用法(与 ERR_INTERNAL 区分,勘误 2026-10-16 拆码) |
@@ -351,7 +349,7 @@ initiate ──▶ uploading ──(complete+sha256 校验通过)──▶ ready
 | ERR_MSG_TOO_LARGE | 413 | body>4000 rune 或整条>64KB | 提示截断或改走文件;**禁止拆分发送**(Q12:超长拒收不拆分) |
 | ERR_CONV_NOT_FOUND | 404 | conv_id 不存在或已删除 | 刷新会话列表 |
 | ERR_NOT_MEMBER | 403 | 非会话成员操作 | 刷新会话列表 |
-| **ERR_MSG_NOT_FOUND** | 404 | 编辑/撤回目标 seq 不存在(§4.3) | 刷新消息;不重试 |
+| **ERR_MSG_NOT_FOUND** | 404 | 撤回目标 seq 不存在(§4.3;消息不可编辑,旧编辑帧回 ERR_BAD_FRAME) | 刷新消息;不重试 |
 | **ERR_STREAM_TIMEOUT** | 408 | 流/会话心跳失联(§2.3),随 CLOSE 下发 | 重连补拉;流级重开 |
 | **ERR_BAD_REQUEST** | 400 | HTTP 数据面请求体/参数非法(未列码通则的 HTTP 形态) | 修请求;不重试 |
 | ERR_SEQ_GAP | 500 | 补拉两次仍有 seq 空洞(服务端状态异常) | 保留游标不跳过,上报;可整会话重同步 |

@@ -7,7 +7,7 @@
 --   docs/PARAMS.md   Q8 存储(SQLite WAL/PG 迁移触发点)、Q9 审计(哈希链/保留/
 --                    安全事件不可静默删)、Q10 邀请(invites 字段/单事务核销/
 --                    配额)、Q11 agent=L2 principal+scope 白名单+SVC_LIST、
---                    Q12 消息 schema(kind/attachments/edited_at/编辑计数/墓碑)、
+--                    Q12 消息 schema(kind/attachments/墓碑;编辑已移除)、
 --                    Q13 文件状态机(uploading|ready|linked|deleted、completed_at/
 --                    initiated_at/hold、GC 判据、tombstone 30 天)、Q16 同步
 --   docs/PROTOCOL.md §4 消息语义(seq/client_msg_id/head)、§5 文件与共享、§6 服务转发
@@ -145,19 +145,18 @@ CREATE INDEX idx_members_user ON conversation_members(user_id);  -- 反向查"�
 -- ----------------------------------------------------------------------------
 -- messages —— 骨架 DESIGN §7(conv_id,seq,sender_id,client_msg_id,body,head)
 -- + PK(conv_id,seq);扩展依据 PARAMS Q12 / PROTOCOL §4:
---   kind: text|image|file|audio|video|edit|revoke
+--   kind: text|image|file|audio|video|revoke(编辑已移除;CHECK 保留 edit 兼容旧库)
 --   attachments: JSON 数组 [{file_id,kind,name,mime,size,w?,h?,dur?,thumb_*?}]
---   编辑 = 原地 UPDATE body + edited_at + edit_count(单真相,不用 Matrix 追加式)
+--   消息不可编辑(2026-12-24 拍板):发送后仅可撤回;edited_at/edit_count 列
+--   保留为历史兼容(新行恒 NULL/0)
 --   撤回 = 原地 kind='revoke' + 清空 body/attachments,**保留 seq 墓碑行,
 --          禁止物理删行**(否则补拉空洞检测/游标全崩)→ 应用层禁止 DELETE,
 --          DDL 无法强制禁删,在 FTS 触发器里体现为"墓碑不进索引"
 --   created_at: §8 时间戳以服务器为准,仅展示/按时间归档(Q16 全量档按时间分页)
 --   rev/updated_at(第三批需求 #2 方案 A):行级变更标记。
 --     rev=0 → 从未变更;>0 → 该行最近一次原地变更所对应的会话 rev 代次。
---     updated_at=最近一次编辑/撤回的毫秒时刻(NULL=从未变更)。
---     ★ updated_at 与 edited_at 不同:edited_at 只记「编辑」,撤回不写;
---       updated_at 两者都写,给客户端做「这次是编辑还是撤回、什么时候」的展示。
---   新消息插入不写这两列(取默认 0/NULL),变更只由 EditMessage/RevokeMessage 触发。
+--     updated_at=最近一次撤回的毫秒时刻(NULL=从未变更)。
+--   新消息插入不写这两列(取默认 0/NULL),变更只由 RevokeMessage 触发。
 -- 应用层校验(不背进 DDL):body ≤4000 rune、整条落库 ≤64KB、附件 ≤8。
 -- ----------------------------------------------------------------------------
 CREATE TABLE messages (
@@ -170,10 +169,10 @@ CREATE TABLE messages (
   body          TEXT,                              -- revoke 墓碑置 NULL/'';≤4000 rune 应用层
   attachments   TEXT,                              -- JSON 数组或 NULL;≤8 项应用层
   head          TEXT,                              -- JSON:replace/del 位 + reply/mentions 预留(§8)
-  edited_at     INTEGER,                           -- Q12 编辑时间,NULL=从未编辑
-  edit_count    INTEGER NOT NULL DEFAULT 0 CHECK (edit_count >= 0),  -- Q12 编辑计数
+  edited_at     INTEGER,                           -- 历史兼容(编辑已移除,新行恒 NULL)
+  edit_count    INTEGER NOT NULL DEFAULT 0 CHECK (edit_count >= 0),  -- 历史兼容(恒 0)
   rev           INTEGER NOT NULL DEFAULT 0,         -- 行级变更标记:最近一次变更的会话 rev 代次
-  updated_at    INTEGER,                           -- 最近一次编辑/撤回毫秒时刻,NULL=从未变更
+  updated_at    INTEGER,                           -- 最近一次撤回毫秒时刻,NULL=从未变更
   created_at    INTEGER NOT NULL,
   PRIMARY KEY (conv_id, seq)
 );
@@ -569,11 +568,13 @@ CREATE TABLE schema_version (
 --     裁决要点:无推送产品里「编辑/撤回原地改写旧 seq、不产生新 seq」导致离线
 --     补拉(按 since_seq)永远看不到这些变更;用会话级单调计数 rev 作变更游标,
 --     不依赖时钟。三列默认值 0/0/NULL ⇒ 既有行语义 = 「从未变更」,无回填;
---     新消息插入不写这三列(bump 只发生在 EditMessage/RevokeMessage 的事务内)。
+--     新消息插入不写这三列(bump 只发生在 RevokeMessage 的事务内)。
+--     消息编辑已于 2026-12-24 移除;messages.kind CHECK 仍保留 'edit' 仅供
+--     旧库/历史数据兼容,协议层与该写路径均已删除。
 --     存量库由 store.migrateChangeRev 幂等补列补索引。均可一行删改,不动其他表。
---     ★ 遗留边界(未裁决,本文件不擅自定):①编辑成与原文相同的 body 仍算一次
---     变更(bump 一次);②会话名/成员变动是否也 bump rev(当前不 bump,只覆盖
---     消息原地变更);③rev 无上界保护(INTEGER 溢出前需切代际,远景问题)。
+--     ★ 遗留边界(未裁决,本文件不擅自定):①会话名/成员变动是否也 bump rev
+--     (当前不 bump,只覆盖消息原地变更);
+--     ②rev 无上界保护(INTEGER 溢出前需切代际,远景问题)。
 -- ============================================================================
 
 -- ------------------------------------------------------------------ 凭证簿记

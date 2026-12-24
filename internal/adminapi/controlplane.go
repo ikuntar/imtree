@@ -35,7 +35,7 @@ type ConvStore interface {
 	CreateConv(ctx context.Context, convID, convType, createdBy string, memberIDs []string, now int64) error
 	SetConvName(ctx context.Context, convID, name string) error
 	// ListChangesSince 会话级变更同步(第三批 #2):rev > sinceRev 的原地变更行
-	// (编辑/撤回)+ 当前会话 rev。
+	// (撤回)+ 当前会话 rev。
 	ListChangesSince(ctx context.Context, convID string, sinceRev int64, limit int) ([]store.ChangeRow, int64, error)
 	// IsMember 成员判定(changes 端点的授权闸)。
 	IsMember(ctx context.Context, convID, userID string) (bool, error)
@@ -177,6 +177,7 @@ func (h *Handler) listConvs(w http.ResponseWriter, r *http.Request, uid string) 
 // convChangeJSON 一条变更行的线上形态(第三批 #2)。sender_id 是**裸 id**(与
 // 成员数组、messages.sender_id 一致;帧面才是 principal),客户端按会话本地库
 // 直接覆盖同 seq 行即可。
+// EditedAt/EditCount 为历史兼容字段(消息编辑 2026-12-24 移除,新变更恒省略)。
 type convChangeJSON struct {
 	Seq         int64  `json:"seq"`
 	Rev         int64  `json:"rev"`
@@ -188,13 +189,13 @@ type convChangeJSON struct {
 	CreatedAt   int64  `json:"created_at"` // 毫秒(库里是秒,出口统一毫秒)
 	EditedAt    int64  `json:"edited_at,omitempty"`
 	EditCount   int64  `json:"edit_count,omitempty"`
-	UpdatedAt   int64  `json:"updated_at"` // 最近一次编辑/撤回时刻(毫秒)
+	UpdatedAt   int64  `json:"updated_at"` // 最近一次撤回时刻(毫秒)
 }
 
 // convChanges GET /v1/convs/{id}/changes?since_rev=N&limit=M
 //
-// 为什么需要:编辑/撤回是**原地改写旧 seq**,不产生新 seq;而 PULL 只按
-// seq 区间补拉。客户端离线期间别人撤回/编辑了它已拉过的消息,重连补拉
+// 为什么需要:撤回是**原地改写旧 seq**,不产生新 seq;而 PULL 只按
+// seq 区间补拉。客户端离线期间别人撤回了它已拉过的消息,重连补拉
 // 0 条,本地永远保留原文。这里用一个不依赖时钟的会话级计数 rev 提供
 // 「我落后了哪些原地变更」(第三批 #2 方案 A)。
 func (h *Handler) convChanges(w http.ResponseWriter, r *http.Request, uid, convID string) {

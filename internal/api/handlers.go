@@ -33,11 +33,11 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 		return
 	}
 	// 防御式判空(三层修复之 b):解引用不依赖 Validate 的隐含前置校验;
-	// kind=edit 时 client_msg_id 允许省略(§4.3 编辑不改原 client_msg_id),
-	// 其余 kind 仍必须非 nil,杜绝 *p.XXX nil panic。
-	if p.ConvID == nil || p.Kind == nil || (p.ClientMsgID == nil && *p.Kind != "edit") {
+	// conv_id/kind/client_msg_id 三者必填,杜绝 *p.XXX nil panic
+	// (消息不可编辑:原 kind=edit 分支已移除,所有 MSG 均需 client_msg_id)。
+	if p.ConvID == nil || p.Kind == nil || p.ClientMsgID == nil {
 		sess.closeAfter(errFromCode(ErrBadFrameCode,
-			"MSG 缺必填指针字段(conv_id/kind;非 edit 需 client_msg_id)", f.RID))
+			"MSG 缺必填指针字段(conv_id/kind/client_msg_id)", f.RID))
 		return
 	}
 	if utf8.RuneCountInString(p.Body) > MaxBodyRunes || len(f.Payload) > MaxMsgBytes {
@@ -52,11 +52,6 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 		return
 	}
 	conv, uid := *p.ConvID, sess.UserID()
-	// kind=edit:原地 update 专路径(不产生新 seq,§4.3)
-	if *p.Kind == "edit" {
-		srv.handleEdit(sess, f, &p, conv, uid)
-		return
-	}
 	cmid := *p.ClientMsgID
 	if *p.Kind == "revoke" {
 		srv.handleRevoke(sess, f, &p, conv, uid)
@@ -65,8 +60,8 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 	if !srv.requireMember(sess, f, conv, uid) {
 		return
 	}
-	// 冻结闸(会话治理):冻结=只读。编辑/撤回在上面已分流,不受冻结影响——
-	// 治理的目的是停止生产内容,不是阻止纠错。
+	// 冻结闸(会话治理):冻结=只读。撤回在上面已分流,不受冻结影响——
+	// 治理的目的是停止生产内容,不是阻止撤回纠错。
 	if frozen, dissolved, found, cerr := srv.store.ConvState(conv); cerr != nil {
 		srv.enqueueInternalErr(sess, f, cerr)
 		return
@@ -136,71 +131,6 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 		Head: p.Head, Seq: &seq, SenderID: sender, MsgTs: &nowMs,
 	})
 	srv.deliver(conv, msg, sess)
-}
-
-// handleEdit 编辑 = 原地 update(§4.3):不产生新 seq、不改原消息 client_msg_id;
-// 仅原 sender 可编辑;列与 head JSON 同步 edited_at(epoch 毫秒)/edit_count;
-// 成功后回 MSG_ACK(seq=目标 seq),并向会话其他在线成员重投 kind=edit 的 MSG。
-func (srv *Server) handleEdit(sess *Session, f *frame.Frame, p *frame.MsgPayload, conv, uid string) {
-	// 防御式判空:p.Seq=编辑目标(Validate 已保证 edit 帧 seq 必填)。
-	if p.Seq == nil {
-		sess.Enqueue(errFromCode(ErrBadFrameCode, "编辑帧缺 seq(目标消息)", f.RID))
-		return
-	}
-	if !srv.requireMember(sess, f, conv, uid) {
-		return
-	}
-	// W2:编辑路径没有附件校验(AttachFilesToMessage 只走新消息路径)。若允许
-	// 编辑携带 head.attachments,就能在自己消息上挂一个别人的/未 ready 的 file_id。
-	// 编辑语义只改正文,附件变更请走新消息 —— 直接拒,而不是悄悄丢弃。
-	if _, attachJSON := splitHead(p.Head); attachJSON != "" {
-		sess.Enqueue(errFromCode(ErrBadRequestCode,
-			"编辑不能修改 attachments(附件只能随新消息发送,§4.3)", f.RID))
-		return
-	}
-	now := time.Now().UnixMilli() // edited_at/msg_ts = epoch 毫秒(§4.3)
-	headJSON, _ := splitHead(p.Head)
-	found, author, editCount, err := srv.store.EditMessage(conv, uid, *p.Seq, p.Body, headJSON, now)
-	if err != nil {
-		srv.enqueueInternalErr(sess, f, err)
-		return
-	}
-	if !found {
-		sess.Enqueue(errFromCode(ErrMsgNotFound, "编辑目标消息不存在(§7)", f.RID))
-		return
-	}
-	if !author {
-		sess.Enqueue(errFromCode(ErrScopeDenied, "仅原发送者可编辑该消息(§4.3)", f.RID))
-		return
-	}
-	// MSG_ACK 回发送方(§2.3;client_msg_id 帧内无则空串,seq=目标 seq,msg_ts=毫秒)
-	cmid := ""
-	if p.ClientMsgID != nil {
-		cmid = *p.ClientMsgID
-	}
-	status := "ok"
-	convID, seq := conv, *p.Seq
-	sess.Enqueue(frame.MustJSONFrame(frame.TypeMsgAck, f.RID, frame.MsgAckPayload{
-		ClientMsgID: &cmid, Seq: &seq, ConvID: &convID, Status: &status, MsgTs: &now,
-	}))
-	// 重投 MSG(kind=edit,带 seq/新 body/新 head)给会话其他在线成员(§4.3/§4.5)
-	kind := "edit"
-	srv.deliver(conv, frame.MustJSONFrame(frame.TypeMsg, f.RID, frame.MsgPayload{
-		ConvID: &convID, Kind: &kind, Body: p.Body,
-		Head: headWithEditMeta(p.Head, now, editCount), Seq: &seq, SenderID: uid,
-	}), sess)
-}
-
-// headWithEditMeta 复制 head 并叠加编辑元数据(edited_at epoch 毫秒/edit_count),
-// 供编辑重投使用(与 store.mergeHeadEditMeta 落库值一致;不改客户端传入的 map)。
-func headWithEditMeta(head map[string]any, editedAt, editCount int64) map[string]any {
-	out := make(map[string]any, len(head)+2)
-	for k, v := range head {
-		out[k] = v
-	}
-	out["edited_at"] = editedAt
-	out["edit_count"] = editCount
-	return out
 }
 
 // handleRevoke 撤回:MSG(kind=revoke, head.reply=原 seq)→ 原行改写墓碑、

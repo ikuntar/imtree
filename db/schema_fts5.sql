@@ -30,7 +30,8 @@ BEGIN
   INSERT INTO messages_fts(rowid, body) VALUES (NEW.rowid, NEW.body);
 END;
 
--- 编辑(kind='edit' 原地 update):先摘旧值,再由下一条触发器挂新值。
+-- 原地更新(撤回等):先摘旧值,再由下一条触发器挂新值(消息编辑已移除,
+-- kind 变更仅撤回;AU 触发器保留供合法更新路径维护索引)。
 -- external-content 的删除必须用 'delete' 命令并给出旧值,普通 DELETE 无效。
 CREATE TRIGGER trg_messages_fts_au_del AFTER UPDATE OF body, kind ON messages
 WHEN OLD.body IS NOT NULL AND OLD.body != ''

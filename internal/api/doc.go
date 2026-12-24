@@ -87,13 +87,6 @@ type Store interface {
 	// 用户不存在返回空串(按非管理员处理)。
 	UserRole(userID string) (string, error)
 
-	// EditMessage 原地更新编辑(§4.3):仅原 sender 可编辑,不产生新 seq、不改
-	// client_msg_id;head JSON 与列同步 edited_at(epoch 毫秒)/edit_count。
-	// found=false=目标消息不存在;found=true 且 author=false=非作者被拒;
-	// editCount 为更新后的编辑计数(仅 author=true 时有意义)。
-	EditMessage(convID, senderID string, targetSeq uint64, body, head string,
-		editedAt int64) (found, author bool, editCount int64, err error)
-
 	// ConvState 会话治理状态(冻结/解散):发送与群成员变更前的准入闸。
 	// found=false = 会话不存在。
 	ConvState(convID string) (frozen, dissolved, found bool, err error)

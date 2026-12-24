@@ -96,10 +96,10 @@ func TestFrameValidateRequiredFields(t *testing.T) {
 		{"MSG 客户端携带 seq 拒", func() error {
 			return (&MsgPayload{ConvID: sptr("c1"), ClientMsgID: sptr("m1"), Kind: sptr("text"), Seq: u64ptr(7)}).Validate()
 		}, ErrBadFrame},
-		{"MSG edit 帧带 seq 通过(seq 必填=编辑目标)", func() error {
+		{"MSG kind=edit 已移除(旧编辑帧形状)", func() error {
 			return (&MsgPayload{ConvID: sptr("c1"), Kind: sptr("edit"), Seq: u64ptr(42)}).Validate()
-		}, nil},
-		{"MSG edit 帧缺 seq 拒", func() error {
+		}, ErrBadFrame},
+		{"MSG kind=edit 已移除(带 client_msg_id)", func() error {
 			return (&MsgPayload{ConvID: sptr("c1"), ClientMsgID: sptr("m1"), Kind: sptr("edit")}).Validate()
 		}, ErrBadFrame},
 
@@ -268,10 +268,7 @@ func msgReqOK(p *MsgPayload) bool {
 	if p.ConvID == nil || *p.ConvID == "" || p.Kind == nil || !msgKinds[*p.Kind] {
 		return false
 	}
-	if *p.Kind == "edit" {
-		return p.Seq != nil // edit 帧 seq 必填(=编辑目标)
-	}
-	return ptrNonEmpty(p.ClientMsgID) && p.Seq == nil // 其余方向禁带 seq
+	return ptrNonEmpty(p.ClientMsgID) && p.Seq == nil // 发送方向禁带 seq
 }
 
 func msgAckReqOK(p *MsgAckPayload) bool {
