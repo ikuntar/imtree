@@ -105,9 +105,14 @@ func writeErr(w http.ResponseWriter, e *APIError) {
 	writeJSON(w, status, errEnvelope{Error: e})
 }
 
-// writeJSON 统一 JSON 应答。
+// writeJSON 统一 JSON 应答(默认禁缓存,防令牌/证书/邀请码响应被中间件或浏览器缓存)。
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	h := w.Header()
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	if h.Get("Cache-Control") == "" {
+		h.Set("Cache-Control", "no-store")
+		h.Set("Pragma", "no-cache")
+	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }

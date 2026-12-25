@@ -14,6 +14,7 @@ import (
 
 	"imtree/internal/api"
 	"imtree/internal/frame"
+	"imtree/internal/httpx"
 	"imtree/internal/ratelimit"
 )
 
@@ -32,6 +33,8 @@ type WSServer struct {
 
 	// origins 浏览器 Origin 白名单(空=拒绝带 Origin 的升级);装配期 SetOrigins 注入。
 	origins []string
+	// trustedProxies 可信反代白名单(空=不信任转发头);装配期 SetTrustedProxies 注入。
+	trustedProxies *httpx.TrustedProxies
 
 	mu     sync.Mutex
 	conns  map[*websocket.Conn]struct{}
@@ -50,6 +53,9 @@ func (w *WSServer) SetConnLimits(max, perIP int) { w.csl = newConnLimiter(max, p
 // 仅启动装配期调用(与 SetLimiter 同风格);nil/空 = 不信任任何带 Origin 的
 // 升级(见 originAllowed),单个元素 "*" = 全放。
 func (w *WSServer) SetOrigins(allowed []string) { w.origins = allowed }
+
+// SetTrustedProxies 注入可信反向代理白名单(仅启动装配期调用)。
+func (w *WSServer) SetTrustedProxies(tp *httpx.TrustedProxies) { w.trustedProxies = tp }
 
 // originAllowed 是当前升级的 Origin 判定(Upgrader.CheckOrigin):
 //  1. Origin 为空 → 放行:非浏览器客户端(clid/节点/脚本)不带该头,
@@ -101,9 +107,13 @@ func (w *WSServer) Handler() http.HandlerFunc {
 			http.Error(rw, "shutting down", http.StatusServiceUnavailable)
 			return
 		}
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			host = r.RemoteAddr
+		host := w.trustedProxies.ClientIP(r)
+		if host == "" {
+			if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+				host = h
+			} else {
+				host = r.RemoteAddr
+			}
 		}
 		// 限速闸(接线③):升级前 Allow(KindConn, 远端 IP);拒绝=不发帧直接拒,
 		// 回 429(尚未 hijack,HTTP 层拒绝最接近 TCP 侧"关连接不发帧"语义)。
@@ -133,7 +143,7 @@ func (w *WSServer) Handler() http.HandlerFunc {
 
 		w.wg.Add(1)
 		defer w.wg.Done()
-		w.apiSrv.ServeConn(newWSConn(ws)) // 返回即会话收敛(内部已 Close)
+		w.apiSrv.ServeConn(newWSConnWithIP(ws, host)) // 返回即会话收敛(内部已 Close)
 		w.mu.Lock()
 		delete(w.conns, ws)
 		w.mu.Unlock()

@@ -33,6 +33,8 @@ const (
 	// maxLanTickets 内存票据总量上限:超限前先清过期,仍满则拒发(ok=false,
 	// STREAM_OPEN 落回原有云端 relay 逻辑/错误路径,防 OOM)。
 	maxLanTickets = 4096
+	// maxLanTicketsPerUser 单用户活跃票据上限:防止单个用户占满全局票据池。
+	maxLanTicketsPerUser = 32
 	// lanTicketTokenBytes 随机票据原始字节数(32B → base64.RawURLEncoding 43 字符 ≤64)。
 	lanTicketTokenBytes = 32
 )
@@ -111,9 +113,18 @@ func (srv *Server) issueLanTicket(sess *Session, ent *services.Entry) (token str
 	if st.byToken == nil {
 		st.byToken = make(map[string]*lanTicket)
 	}
-	// 先清过期再判总量上限:稳定负载下不会因历史过期条目误拒发。
+	// 先清过期再判总量上限与单用户上限:稳定负载下不会因历史过期条目误拒发。
 	st.pruneLocked(nowMs)
 	if len(st.byToken) >= maxLanTickets {
+		return "", 0, false
+	}
+	userCount := 0
+	for _, t := range st.byToken {
+		if t.uid == uid {
+			userCount++
+		}
+	}
+	if userCount >= maxLanTicketsPerUser {
 		return "", 0, false
 	}
 	if _, dup := st.byToken[token]; dup { // 32B 随机碰撞几乎不可能;保守拒发

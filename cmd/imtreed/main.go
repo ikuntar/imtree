@@ -21,6 +21,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -657,21 +658,43 @@ func run() error {
 		}
 		webTLS.Certificates = []tls.Certificate{browserCert}
 	}
+	trustedProxies, err := httpx.ParseTrustedProxies(cfg.TrustedProxies)
+	if err != nil {
+		return err
+	}
+	var proxyHost string
+	if cfg.ProxyPublicURL != "" {
+		pu, perr := url.Parse(cfg.ProxyPublicURL)
+		if perr != nil || pu.Host == "" {
+			return fmt.Errorf("config: proxy_public_url 非法: %q", cfg.ProxyPublicURL)
+		}
+		proxyHost = pu.Host
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-	filesH.Register(mux)                       // 云盘数据面(/files,PROTOCOL §5)
-	mux.Handle("/proxy/", httpProxy.Handler()) // §5.2 网页 HTTP 七层代理
-	wsSrv := transport.NewWSServer(apiSrv)     // WS 帧通道(/ws,PROTOCOL §2.1)
+	filesH.Register(mux) // 云盘数据面(/files,PROTOCOL §5)
+	if proxyHost != "" {
+		httpProxy.SetIsolatedOrigin(true)
+		mux.Handle("/proxy/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, http.StatusText(http.StatusMisdirectedRequest), http.StatusMisdirectedRequest)
+		}))
+	} else {
+		httpProxy.SetIsolatedOrigin(false)
+		mux.Handle("/proxy/", httpProxy.Handler()) // 同源模式:强制 sandbox CSP
+	}
+	wsSrv := transport.NewWSServer(apiSrv)            // WS 帧通道(/ws,PROTOCOL §2.1)
 	wsSrv.SetLimiter(lim)
 	wsSrv.SetConnLimits(cfg.MaxConns, cfg.PerIPConns) // 并发连接上限(config 拍板)
 	wsSrv.SetOrigins(cfg.AllowedOrigins)              // 浏览器 Origin 白名单(空=拒带 Origin 的升级)
+	wsSrv.SetTrustedProxies(trustedProxies)
 	mux.Handle("/ws", wsSrv.Handler())
 	// 管理/口令 REST(L1/建号/邀请/账号自助/grants,§8/§3.5)。
 	// grants 资源属主查询=服务注册表 Entry.Owner;授权持久面=store.DB。
-	adminH := adminapi.NewHandler(authSvc, db,
+	adminOpts := []adminapi.Option{
 		adminapi.WithServiceOwnerLookup(func(resource string) (string, bool) {
 			sid := strings.TrimPrefix(resource, "svc:")
 			if ent, ok := svcReg.Lookup(sid); ok {
@@ -695,14 +718,53 @@ func run() error {
 		adminapi.WithSessionKicker(apiSrv.Registry()), // 管理端停用/踢线立即断连(§3.4)
 		adminapi.WithAudit(auditor),                   // Q9:管理面操作落审计 + GET /v1/admin/audit 查询面
 		adminapi.WithLimiter(lim),                     // 补线:/v1/* 端点防刷(KindHTTP,按操作者)
+		adminapi.WithTrustedProxies(trustedProxies),   // 可信反代白名单(空=不信任转发头)
 		adminapi.WithMailManager(mailMgr),             // 邮件管理器(动态配置/发信/统计)
 		adminapi.WithMailSendLog(db),                  // 发信日志(日统计/列表)
 		adminapi.WithTempShareStore(db),
 		adminapi.WithTempAgentIssuer(authSvc),
 		adminapi.WithTempShareCloser(apiSrv),
-	)
+	}
+	if cfg.PublicURL != "" {
+		pubURL := cfg.PublicURL
+		adminOpts = append(adminOpts, adminapi.WithTempPublicURL(func(*http.Request) string { return pubURL }))
+	}
+	if cfg.ProxyPublicURL != "" {
+		adminOpts = append(adminOpts, adminapi.WithTempProxyURL(cfg.ProxyPublicURL))
+	}
+	adminH := adminapi.NewHandler(authSvc, db, adminOpts...)
 	mux.Handle("/v1/", adminH)
 	mux.HandleFunc("GET /s", adminH.LandingPage) // 临时分享落地页(服务器地址 /s#ticket)
+	var proxyMux *http.ServeMux
+	if proxyHost != "" || cfg.ProxyListenAddr != "" {
+		proxyMux = http.NewServeMux()
+		proxyMux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		})
+		proxyMux.Handle("/proxy/", httpProxy.Handler())
+		proxyMux.HandleFunc("GET /s/proxy", adminH.ProxyLandingPage)
+		proxyMux.HandleFunc("POST /v1/temp-shares/redeem", adminH.ServeHTTP)
+		proxyMux.HandleFunc("POST /v1/temp-shares/{id}/stop", adminH.ServeHTTP)
+	}
+	if proxyHost != "" {
+		mux.HandleFunc("GET /s/proxy", func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, http.StatusText(http.StatusMisdirectedRequest), http.StatusMisdirectedRequest)
+		})
+	}
+
+	mainHandler := httpx.CORS(cfg.AllowedOrigins, pathGuard(mux))
+	if proxyHost != "" {
+		isolatedHandler := pathGuard(proxyMux)
+		baseMain := mainHandler
+		mainHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.EqualFold(r.Host, proxyHost) {
+				isolatedHandler.ServeHTTP(w, r)
+				return
+			}
+			baseMain.ServeHTTP(w, r)
+		})
+	}
 
 	// 超时策略(审计 L-4):此前只有 ReadHeaderTimeout,慢速 body/坏客户端可长期
 	// 占用连接与 goroutine。ReadTimeout 覆盖「头+body」总读取时长(客户端上传
@@ -715,7 +777,7 @@ func run() error {
 	// CORS 必须在 pathGuard 外层:OPTIONS 预检不带业务凭证,不能被路径闸拦。
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           httpx.CORS(cfg.AllowedOrigins, pathGuard(mux)),
+		Handler:           mainHandler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       120 * time.Second,
 		WriteTimeout:      300 * time.Second,
@@ -723,13 +785,32 @@ func run() error {
 		TLSConfig:         webTLS, // 浏览器口:外部证书(已配置时)或自签叶
 	}
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go func() {
 		logger.Info("HTTP 监听启动(TLS)", "addr", cfg.ListenAddr)
 		if err := srv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
+
+	var proxySrv *http.Server
+	if cfg.ProxyListenAddr != "" {
+		proxySrv = &http.Server{
+			Addr:              cfg.ProxyListenAddr,
+			Handler:           pathGuard(proxyMux),
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       120 * time.Second,
+			WriteTimeout:      300 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			TLSConfig:         webTLS,
+		}
+		go func() {
+			logger.Info("隔离代理 HTTPS 监听启动", "addr", cfg.ProxyListenAddr)
+			if err := proxySrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+	}
 
 	// 帧会话 TCP 监听(PROTOCOL §1;默认 127.0.0.1:8444,config/IMTREE_FRAME_ADDR 覆盖)
 	frameAddr := cfg.FrameAddr
@@ -906,6 +987,11 @@ func run() error {
 	_ = tcpSrv.Shutdown() // 关帧 TCP 监听与在连
 	if err := srv.Shutdown(shutCtx); err != nil {
 		logger.Warn("HTTP 优雅关闭超时", "err", err)
+	}
+	if proxySrv != nil {
+		if err := proxySrv.Shutdown(shutCtx); err != nil {
+			logger.Warn("隔离代理 HTTP 优雅关闭超时", "err", err)
+		}
 	}
 	if opsSrv != nil {
 		opsCtx, opsCancel := context.WithTimeout(context.Background(), 5*time.Second)

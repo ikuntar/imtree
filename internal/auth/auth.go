@@ -143,8 +143,43 @@ func (s *Service) Init(ctx context.Context) error {
 				return fmt.Errorf("auth: 建辅助表: %w", err)
 			}
 		}
+		// 幂等补列:若 devices 表已存在但缺少 cnf_pubkey 列,补齐以持久化设备公钥指纹(§6 cnf)。
+		if err := ensureColumnIfTableExists(ctx, tx, "devices", "cnf_pubkey", "TEXT"); err != nil {
+			return fmt.Errorf("auth: 迁移 devices.cnf_pubkey: %w", err)
+		}
 		return nil
 	})
+}
+
+func ensureColumnIfTableExists(ctx context.Context, tx *sql.Tx, table, column, colType string) error {
+	rows, err := tx.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	exists := false
+	hasCol := false
+	for rows.Next() {
+		exists = true
+		var cid int
+		var name, typ string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !exists || hasCol {
+		return nil
+	}
+	_, err = tx.ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN "+column+" "+colType)
+	return err
 }
 
 // Proof §3.2 首用绑定自证(DPoP 式):{pubkey, sig}——

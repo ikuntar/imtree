@@ -43,7 +43,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// (KindInvite 10/分钟)防穷举 —— 原来寄在 KindHTTP(240/min)下,12 次错码
 	// 一次都没触发限速(黑盒红队 D6)。
 	if rest == "invites/redeem" {
-		key := "invite:" + peerHost(r.RemoteAddr)
+		key := "invite:" + h.clientIP(r)
 		if h.limiter != nil {
 			if ok, afterMs := h.limiter.Allow(ratelimit.KindInvite, key); !ok {
 				writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
@@ -214,7 +214,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if h.limiter != nil {
 				ok, afterMs := h.limiter.Allow(ratelimit.KindLogin, "em:"+uid)
 				if ok {
-					ok, afterMs = h.limiter.Allow(ratelimit.KindLogin, "emip:"+peerHost(r.RemoteAddr))
+					ok, afterMs = h.limiter.Allow(ratelimit.KindLogin, "emip:"+h.clientIP(r))
 				}
 				if !ok {
 					writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
@@ -228,7 +228,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if h.limiter != nil {
 				ok, afterMs := h.limiter.Allow(ratelimit.KindLogin, "pw:"+uid)
 				if ok {
-					ok, afterMs = h.limiter.Allow(ratelimit.KindLogin, "pwip:"+peerHost(r.RemoteAddr))
+					ok, afterMs = h.limiter.Allow(ratelimit.KindLogin, "pwip:"+h.clientIP(r))
 				}
 				if !ok {
 					writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))

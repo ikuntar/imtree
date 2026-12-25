@@ -109,10 +109,28 @@ func TestTempShareOwnerFlowAndIsolation(t *testing.T) {
 		t.Fatalf("browser redeem 应 200，实际 %d %s", rec.Code, rec.Body.String())
 	}
 	cookies := rec.Result().Cookies()
-	if len(cookies) != 1 || cookies[0].Name != "__Secure-imtree-temp-"+created.ID ||
-		cookies[0].Path != "/proxy/node:web/" || !cookies[0].HttpOnly || !cookies[0].Secure ||
-		cookies[0].SameSite != http.SameSiteStrictMode {
-		t.Fatalf("cookie 形态不符: %+v", cookies)
+	if len(cookies) != 2 {
+		t.Fatalf("cookie 数量应为 2 (proxy + stop),实际 %+v", cookies)
+	}
+	var proxyCookie, stopCookie *http.Cookie
+	for _, c := range cookies {
+		switch c.Name {
+		case "__Secure-imtree-temp-" + created.ID:
+			proxyCookie = c
+		case "__Secure-imtree-temp-stop-" + created.ID:
+			stopCookie = c
+		}
+	}
+	if proxyCookie == nil || proxyCookie.Path != "/proxy/node:web/" ||
+		!proxyCookie.HttpOnly || !proxyCookie.Secure || proxyCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("proxy cookie 形态不符: %+v", proxyCookie)
+	}
+	if stopCookie == nil || stopCookie.Path != "/v1/temp-shares/"+created.ID+"/stop" ||
+		!stopCookie.HttpOnly || !stopCookie.Secure || stopCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("stop cookie 形态不符: %+v", stopCookie)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control 应为 no-store,实际 %q", got)
 	}
 	if rec := cpDo(h, http.MethodPost, "/v1/temp-shares/redeem",
 		`{"ticket":"`+created.Ticket+`","client":"browser"}`, ""); rec.Code != http.StatusNotFound {
@@ -202,5 +220,85 @@ func TestLandingPage(t *testing.T) {
 	}
 	if rec.Header().Get("Referrer-Policy") != "no-referrer" {
 		t.Fatal("landing 应带 Referrer-Policy: no-referrer")
+	}
+}
+
+func TestTempShareStopCookieAndProxyIsolation(t *testing.T) {
+	h, _, closer, tok := newTempTestHandler(t)
+	h.tempProxyURL = "https://proxy.example.com"
+	alice := tok("u-alice")
+
+	// Create share.
+	rec := cpDo(h, http.MethodPost, "/v1/temp-shares", `{"service_id":"node:web"}`, alice)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct{ ID, Ticket string }
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+
+	// inspect returns proxy_origin.
+	rec = cpDo(h, http.MethodPost, "/v1/temp-shares/inspect", `{"ticket":"`+created.Ticket+`"}`, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"proxy_origin":"https://proxy.example.com"`) {
+		t.Fatalf("inspect should expose proxy_origin: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Browser redeem on main host is rejected (403).
+	badReq := httptest.NewRequest(http.MethodPost, "/v1/temp-shares/redeem",
+		strings.NewReader(`{"ticket":"`+created.Ticket+`","client":"browser"}`))
+	badReq.Host = "im.example.com"
+	badReq.Header.Set("Content-Type", "application/json")
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusForbidden {
+		t.Fatalf("browser redeem on main host should 403, got %d %s", badRec.Code, badRec.Body.String())
+	}
+
+	// Browser redeem on isolated proxy host succeeds and sets stop cookie.
+	okReq := httptest.NewRequest(http.MethodPost, "/v1/temp-shares/redeem",
+		strings.NewReader(`{"ticket":"`+created.Ticket+`","client":"browser"}`))
+	okReq.Host = "proxy.example.com"
+	okReq.Header.Set("Content-Type", "application/json")
+	okRec := httptest.NewRecorder()
+	h.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("browser redeem on proxy host should 200, got %d %s", okRec.Code, okRec.Body.String())
+	}
+	var stopCookie *http.Cookie
+	for _, c := range okRec.Result().Cookies() {
+		if c.Name == "__Secure-imtree-temp-stop-"+created.ID {
+			stopCookie = c
+		}
+	}
+	if stopCookie == nil {
+		t.Fatal("missing stop cookie")
+	}
+
+	// Browser guest can stop the share using the stop cookie.
+	stopReq := httptest.NewRequest(http.MethodPost, "/v1/temp-shares/"+created.ID+"/stop", nil)
+	stopReq.Host = "proxy.example.com"
+	stopReq.AddCookie(stopCookie)
+	stopRec := httptest.NewRecorder()
+	h.ServeHTTP(stopRec, stopReq)
+	if stopRec.Code != http.StatusOK || !strings.Contains(stopRec.Body.String(), `"revoked":true`) {
+		t.Fatalf("stop with stop cookie failed: %d %s", stopRec.Code, stopRec.Body.String())
+	}
+	if closer.count() == 0 {
+		t.Fatal("stop should trigger CloseByShare")
+	}
+
+	// ProxyLandingPage rejects wrong Host with 421, accepts proxy Host.
+	plBad := httptest.NewRecorder()
+	rBad := httptest.NewRequest(http.MethodGet, "/s/proxy", nil)
+	rBad.Host = "im.example.com"
+	h.ProxyLandingPage(plBad, rBad)
+	if plBad.Code != http.StatusMisdirectedRequest {
+		t.Fatalf("ProxyLandingPage wrong host should 421, got %d", plBad.Code)
+	}
+	plOk := httptest.NewRecorder()
+	rOk := httptest.NewRequest(http.MethodGet, "/s/proxy", nil)
+	rOk.Host = "proxy.example.com"
+	h.ProxyLandingPage(plOk, rOk)
+	if plOk.Code != http.StatusOK {
+		t.Fatalf("ProxyLandingPage proxy host should 200, got %d", plOk.Code)
 	}
 }

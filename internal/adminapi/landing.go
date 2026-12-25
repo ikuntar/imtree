@@ -4,7 +4,10 @@
 // 按钮：「在 imtree 中打开」和（proto=http 时）「在浏览器打开」。
 package adminapi
 
-import "net/http"
+import (
+	"net/http"
+	"strings"
+)
 
 func (h *Handler) LandingPage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -17,6 +20,24 @@ func (h *Handler) LandingPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy",
 		"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'")
 	_, _ = w.Write([]byte(landingHTML))
+}
+
+// ProxyLandingPage 隔离代理域落地页 GET /s/proxy（从 #ticket 同源核销后跳转 /proxy/<service_id>/）。
+func (h *Handler) ProxyLandingPage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if ph := h.tempProxyHost(); ph != "" && !strings.EqualFold(r.Host, ph) {
+		http.Error(w, http.StatusText(http.StatusMisdirectedRequest), http.StatusMisdirectedRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy",
+		"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'")
+	_, _ = w.Write([]byte(proxyLandingHTML))
 }
 
 const landingHTML = `<!doctype html>
@@ -84,6 +105,10 @@ const landingHTML = `<!doctype html>
     if (info.browser_ok) {
       openBrowser.hidden = false;
       openBrowser.onclick = function () {
+        if (info.proxy_origin && info.proxy_origin !== location.origin) {
+          location.href = info.proxy_origin + '/s/proxy#' + encodeURIComponent(ticket);
+          return;
+        }
         openBrowser.disabled = true;
         post('/v1/temp-shares/redeem', {ticket: ticket, client: 'browser'}).then(function (res) {
           location.href = res.redirect;
@@ -93,6 +118,44 @@ const landingHTML = `<!doctype html>
     if (!info.app_ok && !info.browser_ok) {
       hint.textContent = '当前分享没有可用入口。';
     }
+  }).catch(function (e) { fail(e.message); });
+})();
+</script>
+</body>
+</html>
+`
+
+const proxyLandingHTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>imtree 临时代理</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; }
+  body { margin: 0; padding: 24px; max-width: 520px; margin-inline: auto; line-height: 1.6; }
+  .err { color: #b91c1c; }
+</style>
+</head>
+<body>
+<div id="msg">正在打开临时分享…</div>
+<div id="err" class="err" role="alert"></div>
+<script>
+(function () {
+  var ticket = decodeURIComponent(location.hash.slice(1) || '');
+  var msg = document.getElementById('msg');
+  var err = document.getElementById('err');
+  function fail(m) { msg.textContent = '分享不可用'; err.textContent = m; }
+  if (!ticket) { fail('地址缺少 ticket。'); return; }
+  fetch('/v1/temp-shares/redeem', {
+    method: 'POST', credentials: 'same-origin',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ticket: ticket, client: 'browser'})
+  }).then(function (r) {
+    return r.json().then(function (j) {
+      if (!r.ok) { throw new Error((j.error && j.error.message) || '请求失败'); }
+      location.replace(j.redirect);
+    });
   }).catch(function (e) { fail(e.message); });
 })();
 </script>

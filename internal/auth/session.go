@@ -80,12 +80,22 @@ func (s *Service) IssuePair(ctx context.Context, userID, deviceID string) (*Toke
 // Rotate refresh 轮换(§3.1):旧 refresh 一次性;**发现已轮换/已吊销的旧值再
 // 被提交=重用(泄露信号)→ 吊销该用户全部会话**(TV-07)。
 func (s *Service) Rotate(ctx context.Context, refreshToken string) (*TokenPair, error) {
+	return s.RotateForDevice(ctx, refreshToken, "")
+}
+
+// RotateForDevice 同 Rotate,并在消费/轮换 refresh 之前校验 claims.DeviceID 与
+// expectedDeviceID 一致(expectedDeviceID 非空且 claims.DeviceID 非空时生效)。
+// 不匹配立即返回 ERR_DEVICE_MISMATCH 且不触碰 issued_tokens。
+func (s *Service) RotateForDevice(ctx context.Context, refreshToken, expectedDeviceID string) (*TokenPair, error) {
 	claims, err := ParseToken(refreshToken, s.verify, s.Now().Unix())
 	if err != nil {
 		return nil, err // ErrCodeTokenExpired / NotAuthenticated(jwt.go 语义)
 	}
 	if claims.Aud != "refresh" {
 		return nil, newErr(ErrCodeNotAuthenticated, "非 refresh 凭证不可续期(§3.1)")
+	}
+	if expectedDeviceID != "" && claims.DeviceID != "" && claims.DeviceID != expectedDeviceID {
+		return nil, newErr(ErrCodeDeviceMismatch, "device_id 与刷新令牌绑定设备不一致")
 	}
 	uid, err := userIDFrom(claims.Sub)
 	if err != nil {

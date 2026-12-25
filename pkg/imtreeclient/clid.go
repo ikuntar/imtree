@@ -64,7 +64,11 @@ type Client struct {
 	// UseSystemRoots 为 true 时 TLS 使用操作系统根证书（公网证书路线）；否则仍按
 	// CAPEM/CAPath 的自有根 CA 校验。始终保留服务端叶 EKU 断言。
 	UseSystemRoots bool
-	DeviceID       string // 稳定设备号(显式配置优先;留空=从 Store 恢复,再空则生成 eng-<hex16>)
+	// AllowPlaintextDirect 默认 false:忽略服务端通告的无认证明文 LAN 直连提示
+	// (direct_hint="lan" + node.lan),防止被诱导明文直连任意私网目标。
+	// 仅显式 opt-in(且非 AgentToken 临时分享会话)时允许旧明文直连路径。
+	AllowPlaintextDirect bool
+	DeviceID             string // 稳定设备号(显式配置优先;留空=从 Store 恢复,再空则生成 eng-<hex16>)
 	// DeviceName 可读设备名(空=自动「imtree-cli <GOOS>/<GOARCH>」)。
 	DeviceName string
 	Mappings   map[string]string // service_id(形如 "node:webdav")→ 本地端口

@@ -33,8 +33,8 @@ func openStream(t *testing.T, cli, prov *side, sid, svc string, cliRID uint32) u
 	if err := f.DecodeJSON(&p); err != nil {
 		t.Fatal(err)
 	}
-	if p.StreamID == nil || *p.StreamID != sid {
-		t.Fatalf("STREAM_OPEN 载荷 stream_id 应 %q,实际 %v(严禁改载荷)", sid, p.StreamID)
+	if p.StreamID == nil || *p.StreamID == "" || *p.StreamID == sid {
+		t.Fatalf("STREAM_OPEN 转发到提供方应使用网关分配的隔离 provStreamID(不同于客户端 %q),实际 %v", sid, p.StreamID)
 	}
 	return f.RID // = 网关分配的 prid
 }

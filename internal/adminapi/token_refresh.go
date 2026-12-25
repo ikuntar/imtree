@@ -36,7 +36,11 @@ func (h *Handler) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 防刷:按来源 IP 固定键(无 uid 可用),避免拿别人的 refresh 做离线爆破。
-	if ok, afterMs := h.allowIn("refresh:" + clientIP(r)); !ok {
+	ip := h.clientIP(r)
+	if ip == "" {
+		ip = "unknown"
+	}
+	if ok, afterMs := h.allowIn("refresh:" + ip); !ok {
 		writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
 		return
 	}

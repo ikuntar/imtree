@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"net/http"
 
 	"imtree/internal/audit"
 	"imtree/internal/auth"
+	"imtree/internal/httpx"
 	"imtree/internal/mail"
 	"imtree/internal/pki"
 	"imtree/internal/ratelimit"
@@ -26,6 +28,21 @@ func WithAudit(a *audit.Logger) Option {
 // WithLimiter 注入限速器(端点防刷,KindHTTP 档按操作者计;见 allowIn)。
 func WithLimiter(l *ratelimit.Limiter) Option {
 	return func(h *Handler) { h.limiter = l }
+}
+
+// WithTrustedProxies 注入可信反向代理 IP/CIDR 白名单(nil=不信任任何转发头)。
+func WithTrustedProxies(tp *httpx.TrustedProxies) Option {
+	return func(h *Handler) { h.trustedProxies = tp }
+}
+
+// clientIP 返回经可信代理校验后的客户端 IP;未配置可信代理时恒返回 r.RemoteAddr 主机部分。
+func (h *Handler) clientIP(r *http.Request) string {
+	if h != nil && h.trustedProxies != nil {
+		if ip := h.trustedProxies.ClientIP(r); ip != "" {
+			return ip
+		}
+	}
+	return peerHost(r.RemoteAddr)
 }
 
 // WithMailer 注入邮件发送通道(nil 安全:未配置=邮箱验证码端点 503)。

@@ -15,8 +15,12 @@ import (
 	"imtree/internal/frame"
 )
 
+// maxConsecutiveNonBinary 连续跳过非二进制 WS 消息的上限,防文本帧泛洪空转 CPU。
+const maxConsecutiveNonBinary = 16
+
 type wsConn struct {
-	ws *websocket.Conn
+	ws         *websocket.Conn
+	overrideIP string
 
 	wmu sync.Mutex // gorilla 写不并发安全
 	rmu sync.Mutex // 读缓冲互斥
@@ -25,11 +29,16 @@ type wsConn struct {
 
 func newWSConn(ws *websocket.Conn) *wsConn { return &wsConn{ws: ws} }
 
+func newWSConnWithIP(ws *websocket.Conn, ip string) *wsConn {
+	return &wsConn{ws: ws, overrideIP: ip}
+}
+
 // Read 连续读字节;WS 消息耗尽则取下一条二进制消息。文本等非协议消息
-// 宽容忽略(向前兼容),控制帧由 gorilla 内部处理。
+// 宽容忽略(向前兼容),连续超限则按 BAD_FRAME 拒绝;控制帧由 gorilla 内部处理。
 func (c *wsConn) Read(p []byte) (int, error) {
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
+	skipped := 0
 	for len(c.buf) == 0 {
 		mt, b, err := c.ws.ReadMessage()
 		if err != nil {
@@ -39,6 +48,10 @@ func (c *wsConn) Read(p []byte) (int, error) {
 			return 0, err
 		}
 		if mt != websocket.BinaryMessage {
+			skipped++
+			if skipped > maxConsecutiveNonBinary {
+				return 0, frame.ErrBadFrame
+			}
 			continue
 		}
 		c.buf = b
@@ -64,9 +77,16 @@ func (c *wsConn) Write(p []byte) (int, error) {
 func (c *wsConn) Close() error { return c.ws.Close() }
 
 // RemoteAddr 委托底层连接(可选能力):api 会话层据此取远端 IP 做 AUTH
-// 限速主键与未认证审计 actor(ip:<addr>,M-2)。裸 TCP 连接天然实现,
-// 此方法让 WS 绑定与 TCP 行为一致。
-func (c *wsConn) RemoteAddr() net.Addr { return c.ws.RemoteAddr() }
+// 限速主键与未认证审计 actor(ip:<addr>,M-2)。当经可信反代解析出真实客户端 IP
+// 时返回该 IP。
+func (c *wsConn) RemoteAddr() net.Addr {
+	if c.overrideIP != "" {
+		if ip := net.ParseIP(c.overrideIP); ip != nil {
+			return &net.TCPAddr{IP: ip}
+		}
+	}
+	return c.ws.RemoteAddr()
+}
 
 // SetReadDeadline/SetWriteDeadline 委托底层 gorilla 连接(deadlineConn 能力;
 // api 会话层的读/写超时经此生效,与裸 TCP 同语义)。

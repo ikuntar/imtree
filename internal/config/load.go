@@ -7,11 +7,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"imtree/internal/httpx"
 )
 
 // boolPtr 返回布尔值指针(用于 *bool 可选配置字段的默认值)。
@@ -173,6 +176,25 @@ func Load(path string) (*Config, error) {
 	}
 	if v := os.Getenv("IMTREE_NODE_ADDR"); v != "" {
 		cfg.NodeAddr = v
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_TRUSTED_PROXIES")); v != "" {
+		parts := strings.Split(v, ",")
+		proxies := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if p = strings.TrimSpace(p); p != "" {
+				proxies = append(proxies, p)
+			}
+		}
+		cfg.TrustedProxies = proxies
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_PUBLIC_URL")); v != "" {
+		cfg.PublicURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_PROXY_PUBLIC_URL")); v != "" {
+		cfg.ProxyPublicURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_PROXY_LISTEN_ADDR")); v != "" {
+		cfg.ProxyListenAddr = v
 	}
 
 	// 浏览器 HTTPS 口的外部证书(前端第三批 #10)。Certbot 续期脚本可直接用
@@ -413,10 +435,51 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: mail.tls_mode=none 仅允许回环主机(127.0.0.1/localhost/::1),实际 %q", c.Mail.Host)
 		}
 	}
+	if _, err := httpx.ParseTrustedProxies(c.TrustedProxies); err != nil {
+		return fmt.Errorf("config: trusted_proxies 非法: %w", err)
+	}
+	if c.PublicURL != "" {
+		u, err := validateBaseURL("public_url", c.PublicURL)
+		if err != nil {
+			return err
+		}
+		c.PublicURL = u
+	}
+	if c.ProxyPublicURL != "" {
+		u, err := validateBaseURL("proxy_public_url", c.ProxyPublicURL)
+		if err != nil {
+			return err
+		}
+		c.ProxyPublicURL = u
+	}
+	if c.ProxyListenAddr != "" {
+		if strings.ContainsAny(c.ProxyListenAddr, " \t\r\n\x00") {
+			return fmt.Errorf("config: proxy_listen_addr 含非法空白或控制字符")
+		}
+	}
 	if err := validateEmbeddedNode(&c.Node); err != nil {
 		return err
 	}
 	return nil
+}
+
+// validateBaseURL 校验 http/https 基地址并规范化去掉尾随 '/'。
+func validateBaseURL(name, raw string) (string, error) {
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return "", fmt.Errorf("config: %s 含非法控制字符", name)
+	}
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", fmt.Errorf("config: %s 解析失败: %w", name, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("config: %s 仅支持 http/https,实际 %q", name, u.Scheme)
+	}
+	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("config: %s 非法(须含合法 host 且禁止 userinfo/query/fragment)", name)
+	}
+	return s, nil
 }
 
 // rejectHeaderControl 拒绝邮件头关键字段中的 CR/LF/NUL(防头注入)。

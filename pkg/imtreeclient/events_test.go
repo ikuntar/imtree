@@ -67,6 +67,7 @@ func (r *eventRec) wait(t *testing.T, pred func(Event) bool) Event {
 func TestEventStateSequence(t *testing.T) {
 	fc := newFakeCloud(t)
 	c := newTestClient(fc, nil)
+	c.AllowPlaintextDirect = true
 	c.ListOnly = true
 	rec := newEventRec()
 	c.OnEvent = rec.on
@@ -118,6 +119,7 @@ func TestEventServicesPayload(t *testing.T) {
 			Node: map[string]any{"lan": "192.0.2.10:8080"}},
 	})
 	c := newTestClient(fc, nil)
+	c.AllowPlaintextDirect = true
 	c.ListOnly = true
 	rec := newEventRec()
 	c.OnEvent = rec.on
@@ -143,6 +145,7 @@ func TestEventServicesPayload(t *testing.T) {
 func TestEventCallbackPanicIgnored(t *testing.T) {
 	fc := newFakeCloud(t)
 	c := newTestClient(fc, nil)
+	c.AllowPlaintextDirect = true
 	c.ListOnly = true
 	var calls atomic.Int32
 	var mu sync.Mutex

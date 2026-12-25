@@ -26,6 +26,7 @@ import (
 // AUTH_OK 载荷里由 auth 实现自填,见 AuthenticateResult)。
 type AuthResult struct {
 	UserID    string // user:<id> / agent:<id>(§2.3)
+	DeviceID  string // 服务端权威设备号(空则回落请求 DeviceID)
 	SessionID string // 会话标识(§2.3 AUTH_OK.session_id)
 	ExpiresAt string // RFC3339 UTC(§2.3)
 	// DevicePubkey 会话设备公钥(§6 cnf;base64url 裸 32B 或 64 位 hex 指纹)。

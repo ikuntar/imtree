@@ -138,6 +138,7 @@ type Session struct {
 	devicePubkey string          // 设备公钥(cnf;可选,来源 AuthResult.DevicePubkey)
 	isAgent      bool            // 是否 agent 主体(H-7)
 	scopes       map[string]bool // agent 作用域集(H-7)
+	expiresAt    time.Time       // 凭证到期时刻(零值=不限;非零到期强制断连)
 	authed       bool
 
 	// remoteIP 建连时的远端 IP(transport 层连接自带 RemoteAddr;假连接为空)。
@@ -271,6 +272,32 @@ func (s *Session) markAuthed(userID, deviceID, devicePubkey string) {
 	s.mu.Unlock()
 	s.noteInbound()    // 鉴权帧即入站活动
 	s.startHeartbeat() // 服务端主动心跳(鉴权成功才起,见 heartbeat.go)
+}
+
+func (s *Session) setExpiresAt(expStr string) {
+	if expStr == "" {
+		return
+	}
+	t, err := time.Parse(time.RFC3339, expStr)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	s.expiresAt = t
+	s.mu.Unlock()
+}
+
+// ExpiresAt 返回会话凭证到期时间(零值表示未设置)。
+func (s *Session) ExpiresAt() time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.expiresAt
+}
+
+// IsExpired 报告会话凭证在 now 时刻是否已到期。
+func (s *Session) IsExpired(now time.Time) bool {
+	exp := s.ExpiresAt()
+	return !exp.IsZero() && !now.Before(exp)
 }
 
 func (s *Session) setAgentScopes(isAgent bool, scopes []string) {

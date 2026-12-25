@@ -166,7 +166,14 @@ func TestStreamOpenAuthorizationRequired(t *testing.T) {
 	ownSid := "s-own"
 	_ = openStream(t, own, prov, ownSid, svc, 30)
 	srv.streams.mu.Lock()
-	b, ok := srv.streams.byStream[ownSid]
+	var b *streamBinding
+	var ok bool
+	for _, cand := range srv.streams.byStream {
+		if cand.streamID == ownSid && cand.client != nil && cand.client.DeviceID() == "a-cli" {
+			b, ok = cand, true
+			break
+		}
+	}
 	srv.streams.mu.Unlock()
 	if !ok {
 		t.Fatalf("属主 STREAM_OPEN 后应建立流绑定,实际无")

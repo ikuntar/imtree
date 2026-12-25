@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -88,15 +89,23 @@ func (h *Handler) tempBaseURL(r *http.Request) string {
 			return u
 		}
 	}
-	scheme := "https"
-	if r.TLS == nil {
-		if p := r.Header.Get("X-Forwarded-Proto"); p == "http" || p == "https" {
-			scheme = p
-		} else {
-			scheme = "http"
-		}
+	scheme := h.trustedProxies.TrustedScheme(r)
+	host := strings.TrimSpace(r.Host)
+	if host == "" || strings.ContainsAny(host, " \t\r\n\x00/@\\") {
+		host = "localhost"
 	}
-	return scheme + "://" + r.Host
+	return scheme + "://" + host
+}
+
+func (h *Handler) tempProxyHost() string {
+	if h.tempProxyURL == "" {
+		return ""
+	}
+	u, err := url.Parse(h.tempProxyURL)
+	if err != nil {
+		return ""
+	}
+	return u.Host
 }
 
 // createTempShare POST /v1/temp-shares（需 L2；属主或有 svc:forward 的用户）。
@@ -286,7 +295,7 @@ func (h *Handler) tempGuestRateLimit(w http.ResponseWriter, r *http.Request) boo
 	if h.limiter == nil {
 		return true
 	}
-	if ok, afterMs := h.limiter.Allow(ratelimit.KindInvite, "temp:"+peerHost(r.RemoteAddr)); !ok {
+	if ok, afterMs := h.limiter.Allow(ratelimit.KindInvite, "temp:"+h.clientIP(r)); !ok {
 		writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
 		return false
 	}
@@ -313,7 +322,7 @@ func (h *Handler) stopTempShare(w http.ResponseWriter, r *http.Request, id strin
 		writeErr(w, newErr(ErrNotFound, "临时分享不存在"))
 		return
 	}
-	actor := "ip:" + peerHost(r.RemoteAddr)
+	actor := "ip:" + h.clientIP(r)
 	authorized := false
 	if tok := bearerToken(r); tok != "" {
 		if h.tempAgent == nil {
@@ -333,11 +342,14 @@ func (h *Handler) stopTempShare(w http.ResponseWriter, r *http.Request, id strin
 		actor = claims.Sub
 		authorized = true
 	} else {
-		name := "__Secure-imtree-temp-" + id
-		if c, cerr := r.Cookie(name); cerr == nil && c.Value != "" {
-			e, ok, eerr := h.tempShares.TempSessionByTokenHash(r.Context(), hashToken(c.Value), now)
-			if eerr == nil && ok && e.ShareID == id {
-				authorized = true
+		// 优先使用 /v1/temp-shares/{id}/stop 专用 Path 的 stop cookie,兼容旧 cookie 名。
+		for _, name := range []string{"__Secure-imtree-temp-stop-" + id, "__Secure-imtree-temp-" + id} {
+			if c, cerr := r.Cookie(name); cerr == nil && c.Value != "" {
+				e, ok, eerr := h.tempShares.TempSessionByTokenHash(r.Context(), hashToken(c.Value), now)
+				if eerr == nil && ok && e.ShareID == id {
+					authorized = true
+					break
+				}
 			}
 		}
 	}
@@ -357,13 +369,15 @@ func (h *Handler) stopTempShare(w http.ResponseWriter, r *http.Request, id strin
 	if revoked && h.tempCloser != nil {
 		h.tempCloser.CloseByShare(id)
 	}
-	// 浏览器侧同时清掉限定 cookie（失败不影响服务端撤销）。
-	if c, cerr := r.Cookie("__Secure-imtree-temp-" + id); cerr == nil && c.Value != "" {
-		http.SetCookie(w, &http.Cookie{
-			Name: "__Secure-imtree-temp-" + id, Value: "", Path: "/proxy/" + share.ServiceID + "/",
-			HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: -1,
-		})
-	}
+	// 浏览器侧同时清掉代理 cookie 与 stop 专用 cookie（失败不影响服务端撤销）。
+	http.SetCookie(w, &http.Cookie{
+		Name: "__Secure-imtree-temp-" + id, Value: "", Path: "/proxy/" + share.ServiceID + "/",
+		HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: -1,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name: "__Secure-imtree-temp-stop-" + id, Value: "", Path: "/v1/temp-shares/" + id + "/stop",
+		HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: -1,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "revoked": revoked})
 }
 
@@ -412,11 +426,15 @@ func (h *Handler) inspectTempShare(w http.ResponseWriter, r *http.Request) {
 	name, proto, _ := h.serviceMeta(share.ServiceID)
 	browserOK := proto == "http" && (share.Mode == "browser" || share.Mode == "both")
 	appOK := share.Mode == "app" || share.Mode == "both"
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"service_id": share.ServiceID, "service_name": name, "proto": proto,
 		"browser_ok": browserOK, "app_ok": appOK, "mode": share.Mode,
 		"expires_at": share.ExpiresAt,
-	})
+	}
+	if browserOK && h.tempProxyURL != "" {
+		resp["proxy_origin"] = h.tempProxyURL
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // redeemTempShare POST /v1/temp-shares/redeem（无登录，原子核销）。
@@ -447,7 +465,7 @@ func (h *Handler) redeemTempShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !found || !h.tempUsable(r, share, now) {
-		h.auditOpDetail("ip:"+peerHost(r.RemoteAddr), audit.ActionTempForwardDenied, "temp_forward", map[string]any{
+		h.auditOpDetail("ip:"+h.clientIP(r), audit.ActionTempForwardDenied, "temp_forward", map[string]any{
 			"client": req.Client,
 		}, true)
 		writeErr(w, newErr(ErrNotFound, "分享不存在或已失效"))
@@ -459,11 +477,16 @@ func (h *Handler) redeemTempShare(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, newErr(ErrInternal, "生成会话: %v", err))
 		return
 	}
-	guestActor := "ip:" + peerHost(r.RemoteAddr)
+	guestActor := "ip:" + h.clientIP(r)
 	switch req.Client {
 	case "browser":
 		if proto != "http" || (share.Mode != "browser" && share.Mode != "both") {
 			writeErr(w, newErr(ErrNotFound, "该服务不支持浏览器打开"))
+			return
+		}
+		// 若配置了独立隔离域,禁止在主站源核销并种下浏览器临时代理 Cookie。
+		if ph := h.tempProxyHost(); ph != "" && !strings.EqualFold(r.Host, ph) {
+			writeErr(w, newErr(ErrScopeDenied, "请通过隔离代理域名打开该分享"))
 			return
 		}
 		token, err := randToken(32)
@@ -477,11 +500,17 @@ func (h *Handler) redeemTempShare(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, newErr(ErrNotFound, "分享不存在或已失效"))
 			return
 		}
-		cookieName := "__Secure-imtree-temp-" + share.ID
+		maxAge := int(sess.ExpiresAt - now)
 		http.SetCookie(w, &http.Cookie{
-			Name: cookieName, Value: token, Path: "/proxy/" + share.ServiceID + "/",
+			Name: "__Secure-imtree-temp-" + share.ID, Value: token, Path: "/proxy/" + share.ServiceID + "/",
 			HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode,
-			MaxAge: int(sess.ExpiresAt - now),
+			MaxAge: maxAge,
+		})
+		// 停止专用 Cookie:Path 精确限定到 /v1/temp-shares/{id}/stop,让浏览器访客可自行停止分享。
+		http.SetCookie(w, &http.Cookie{
+			Name: "__Secure-imtree-temp-stop-" + share.ID, Value: token, Path: "/v1/temp-shares/" + share.ID + "/stop",
+			HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode,
+			MaxAge: maxAge,
 		})
 		h.auditOpDetail(guestActor, audit.ActionTempForwardOpen, "temp_share:"+share.ID, map[string]any{
 			"share_id": share.ID, "service_id": share.ServiceID, "mode": "browser", "issuer": share.IssuerUserID,

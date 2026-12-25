@@ -410,3 +410,8 @@ func (a *StoreAdapter) NodeEnrollment(ctx context.Context, nodeID string) (api.N
 		Found:         st.Found,
 	}, nil
 }
+
+// RevokeTempSharesForConvMember 退群/踢群时级联撤销该成员通过群 svc:forward 签发的临时分享。
+func (a *StoreAdapter) RevokeTempSharesForConvMember(ctx context.Context, convID, userID, reason string, now int64) ([]string, error) {
+	return a.DB.RevokeTempSharesForConvMember(ctx, convID, userID, reason, now)
+}

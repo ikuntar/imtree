@@ -8,7 +8,9 @@ package imtreeclient
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +23,15 @@ import (
 	"imtree/internal/auth"
 	"imtree/internal/frame"
 )
+
+// newClientStreamID 生成随机唯一客户端 stream_id(cli-<32hex>),防确定性编号碰撞。
+func newClientStreamID(r uint32) string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return "cli-" + hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("cli-%d-%d", time.Now().UnixNano(), r)
+}
 
 // sess 一条云端帧会话的薄封装(写互斥 + rid 计数)。
 type sess struct {
@@ -325,9 +336,9 @@ func (c *Client) svcList(s *sess) error {
 					lan, lanAddr = v, v
 				}
 			}
-			// 直传候选登记(§6.2 按服务 opt-in):仅 DirectHint=lan 且 lan 非空才入表,
-			// 缺键/空地址 = 该服务永远 relay;整表刷新,重连会话以最新 SVC_LIST 为准。
-			if svc.DirectHint == "lan" && lanAddr != "" {
+			// 直传候选登记(§6.2):默认关闭无认证明文 LAN 直连,仅在客户端显式
+			// opt-in(AllowPlaintextDirect=true)且非临时分享会话(AgentToken=="")时入表。
+			if c.AllowPlaintextDirect && c.AgentToken == "" && svc.DirectHint == "lan" && lanAddr != "" {
 				direct[svc.ID] = lanAddr
 			}
 			ids = append(ids, svc.ID)
@@ -488,7 +499,7 @@ func (c *Client) serveMappings(ctx context.Context, s *sess, p *pending) error {
 // 条目(防 pending map 泄漏)。
 func (c *Client) openStream(s *sess, p *pending, svcID string, lanRelay bool) (r uint32, sid string, detail map[string]any, ok bool) {
 	r = s.nextRID()
-	sid = fmt.Sprintf("cli-%d", r)
+	sid = newClientStreamID(r)
 	ch := p.wait(r)
 	svc := svcID
 	payload := frame.StreamOpenPayload{StreamID: &sid, ServiceID: &svc}
@@ -528,19 +539,21 @@ func (c *Client) handleLocal(u *upstream, svcID string, local net.Conn) {
 	// 直传短路(§6.2 按服务 opt-in):先探测(dial lan,超时 2s);
 	// 成功即本地↔lan 直接 TCP 对拷;探测失败立即回落 relay(同连接续走旧路径),
 	// 对拷中错 → 关连接,该服务本会话摘出候选表(后续连接开云端流,旧行为)。
-	if lanAddr, ok := c.directLANGet(svcID); ok {
-		used, derr := c.tryDirect(ctx, svcID, lanAddr, local)
-		if used {
-			_ = local.Close()
-			if derr == nil {
-				return // 直传对拷正常收尾
+	if c.AllowPlaintextDirect && c.AgentToken == "" {
+		if lanAddr, ok := c.directLANGet(svcID); ok {
+			used, derr := c.tryDirect(ctx, svcID, lanAddr, local)
+			if used {
+				_ = local.Close()
+				if derr == nil {
+					return // 直传对拷正常收尾
+				}
+				// 对拷中错:ERR_DIRECT_FAILED 可观测(告警日志+本地提示)+ 摘候选表。
+				c.directFallback(svcID, s.userID, derr)
+				return
 			}
-			// 对拷中错:ERR_DIRECT_FAILED 可观测(告警日志+本地提示)+ 摘候选表。
+			// 探测未建立:同上,立即降级 relay,同连接续走云端流(永久兜底)。
 			c.directFallback(svcID, s.userID, derr)
-			return
 		}
-		// 探测未建立:同上,立即降级 relay,同连接续走云端流(永久兜底)。
-		c.directFallback(svcID, s.userID, derr)
 	}
 	defer local.Close()
 

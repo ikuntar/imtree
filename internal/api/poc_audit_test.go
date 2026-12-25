@@ -117,9 +117,15 @@ func TestPoC_CloseOtherUsersStream_Rejected(t *testing.T) {
 	}
 	// 绑定仍在:未被 bob 拆除
 	srv.streams.mu.Lock()
-	_, ok := srv.streams.byStream["s1"]
+	found := false
+	for _, b := range srv.streams.byStream {
+		if b.streamID == "s1" && b.client != nil && b.client.DeviceID() == "a-cli" {
+			found = true
+			break
+		}
+	}
 	srv.streams.mu.Unlock()
-	if !ok {
+	if !found {
 		t.Fatalf("P1 已证实:越权 CLOSE 解绑了他人流")
 	}
 	// 提供方不应收到透传的 CLOSE

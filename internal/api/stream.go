@@ -20,9 +20,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"imtree/internal/audit"
@@ -38,6 +40,9 @@ import (
 const (
 	MaxUserInflightStreams = 3                // 每用户 in-flight bulk 流 ≤3
 	MaxUserStreamQueue     = 20               // 每用户等待队列 ≤20
+	MaxUserProxyStreams    = 8                // 每用户 /proxy/ 并发流 ≤8
+	maxSvcRegServices      = 64               // 单次 SVC_REG 最大服务条目数
+	maxSvcRegShares        = 64               // 单次 SVC_REG 最大共享目录条目数
 	streamQueueTimeout     = 10 * time.Minute // 排队超时(超时出队回 ERR_QUEUE_FULL)
 )
 
@@ -63,16 +68,20 @@ func (s *Server) SetStreams(r *streamRouter) { s.streams = r }
 func (s *Server) SetBWLimit(b *bwlimit.Limiter) { s.bw = b }
 
 // streamBinding 一条服务流两端绑定(client=发起端,provider=提供方)。
+// streamID 为客户端自选 ID(仅在 client 会话内唯一),provStreamID 为网关
+// 分配的全局唯一提供方流 ID(防止跨用户撞号或覆盖提供方 noded.byStream)。
 // cliRID/provRID 是两端流标签(帧头 RID):cliRID 客户端自选,provRID 网关
 // 分配(每提供方会话单调递增唯一,防不同客户端的 RID 撞号)。
 type streamBinding struct {
-	streamID  string
-	serviceID string
-	client    *Session
-	provider  services.Provider
-	cliRID    uint32
-	provRID   uint32
-	shareID   string // 临时转发来源(空=普通流；撤销时 CloseByShare 据此断流)
+	streamID       string
+	provStreamID   string
+	serviceID      string
+	client         *Session
+	provider       services.Provider
+	cliRID         uint32
+	provRID        uint32
+	shareID        string // 临时转发来源(空=普通流；撤销时 CloseByShare 据此断流)
+	proxySlotOwner string // 非空时为 /proxy/ 并发槽归属主体(解绑时释放)
 	// ---- 网关内部拨号的附加落点(client==nil 时启用,见 httpproxy.go)----
 	// 网关自己作为发起端(HTTP 七层代理)时没有客户端会话可投递:提供方腿的
 	// DATA/CLOSE 交 sink,STREAM_OPEN 的 ACK/ERR 交 openAck。client!=nil 的
@@ -94,6 +103,12 @@ type ridKey struct {
 	rid  uint32
 }
 
+// cliStreamKey (客户端会话,客户端 stream_id) 复合键:跨用户 stream_id 彻底隔离。
+type cliStreamKey struct {
+	sess     *Session
+	streamID string
+}
+
 // StreamAuthorizer 流经平面连接授权器(可选注入面)。CanConnect 判定 userID 是否
 // 有权连接服务条目 ent。默认(未注入)=内置模型「仅属主可连」;需要 ACL/grant
 // 时由上层注入实现。注意:实现可能被在注册表读锁外调用,但不得重入本包注册表。
@@ -108,15 +123,17 @@ func defaultCanConnect(userID string, ent *services.Entry) bool {
 	return ent != nil && ent.Owner != "" && principal.Same(ent.Owner, userID)
 }
 
-// streamRouter stream_id ↔ 两端绑定表(并发安全)。两轴流标签:byCliRID 按
-// (客户端,cliRID) 定位、byProvRID 按 (提供方,provRID) 定位;pridSeq 是每
-// 提供方会话的 prid 单调计数器。DATA 归属只认流标签,无会话级回退(见包注)。
+// streamRouter provStreamID ↔ 两端绑定表(并发安全)。
+// byStream 以全局唯一 provStreamID 为键;byCliStream 按 (客户端会话,客户端 stream_id)
+// 隔离;两轴流标签:byCliRID 按 (客户端,cliRID)、byProvRID 按 (提供方,provRID)。
 type streamRouter struct {
-	mu        sync.Mutex
-	byStream  map[string]*streamBinding
-	byCliRID  map[ridKey]*streamBinding
-	byProvRID map[ridKey]*streamBinding
-	pridSeq   map[*Session]uint32
+	mu            sync.Mutex
+	byStream      map[string]*streamBinding
+	byCliStream   map[cliStreamKey]*streamBinding
+	byCliRID      map[ridKey]*streamBinding
+	byProvRID     map[ridKey]*streamBinding
+	pridSeq       map[*Session]uint32
+	provStreamSeq atomic.Uint64
 	// authz 可选授权器(装配期写、运行期只读;nil=内置默认「仅属主可连」)。
 	// 经 SetAuthorizer 注入,Server.SetStreamAuthorizer 转调。
 	authz StreamAuthorizer
@@ -125,21 +142,60 @@ type streamRouter struct {
 	registered map[*Session][]string
 	// 并发闸(PARAMS 拍板):每用户 in-flight bulk 流计数 + FIFO 等待队列。
 	// 独立 capMu(与 r.mu 分开,避免与绑定路径锁序交叉);惰性初始化。
-	capMu    sync.Mutex
-	inflight map[string]int
-	queues   map[string][]*queuedOpen
+	capMu         sync.Mutex
+	inflight      map[string]int
+	proxyInflight map[string]int
+	queues        map[string][]*queuedOpen
 }
 
 // NewStreamRouter 建空路由表(导出:装配在 cmd 层)。
 func NewStreamRouter() *streamRouter {
 	return &streamRouter{
-		byStream:   map[string]*streamBinding{},
-		byCliRID:   map[ridKey]*streamBinding{},
-		byProvRID:  map[ridKey]*streamBinding{},
-		pridSeq:    map[*Session]uint32{},
-		registered: map[*Session][]string{},
-		inflight:   map[string]int{},
-		queues:     map[string][]*queuedOpen{},
+		byStream:      map[string]*streamBinding{},
+		byCliStream:   map[cliStreamKey]*streamBinding{},
+		byCliRID:      map[ridKey]*streamBinding{},
+		byProvRID:     map[ridKey]*streamBinding{},
+		pridSeq:       map[*Session]uint32{},
+		registered:    map[*Session][]string{},
+		inflight:      map[string]int{},
+		proxyInflight: map[string]int{},
+		queues:        map[string][]*queuedOpen{},
+	}
+}
+
+// nextProvStreamID 生成网关全局唯一的提供方流 ID(普通客户端流与网关拨号互不碰撞)。
+func (r *streamRouter) nextProvStreamID() string {
+	return fmt.Sprintf("gw-st-%d", r.provStreamSeq.Add(1))
+}
+
+// acquireProxySlot 占用一个 /proxy/ 单用户并发槽;超限返回 false。
+func (r *streamRouter) acquireProxySlot(principal string) bool {
+	if principal == "" {
+		return false
+	}
+	r.capMu.Lock()
+	defer r.capMu.Unlock()
+	if r.proxyInflight == nil {
+		r.proxyInflight = map[string]int{}
+	}
+	if r.proxyInflight[principal] >= MaxUserProxyStreams {
+		return false
+	}
+	r.proxyInflight[principal]++
+	return true
+}
+
+// releaseProxySlot 释放一个 /proxy/ 单用户并发槽(幂等,下限 0)。
+func (r *streamRouter) releaseProxySlot(principal string) {
+	if principal == "" {
+		return
+	}
+	r.capMu.Lock()
+	defer r.capMu.Unlock()
+	if r.proxyInflight[principal] > 1 {
+		r.proxyInflight[principal]--
+	} else {
+		delete(r.proxyInflight, principal)
 	}
 }
 
@@ -347,12 +403,19 @@ func (r *streamRouter) inflightOf(userID string) int {
 }
 
 func (r *streamRouter) bind(b *streamBinding) {
+	if b.provStreamID == "" {
+		b.provStreamID = b.streamID
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.byStream[b.streamID] = b
-	// 客户端腿的流标签无论提供方是否会话化都必须登记,否则该流只有下行能走、
-	// 上行 DATA 永远无归属。provRID=0 时 handleData 原样透传(不改写 RID)。
+	if r.byCliStream == nil {
+		r.byCliStream = map[cliStreamKey]*streamBinding{}
+	}
+	r.byStream[b.provStreamID] = b
+	// 客户端腿的流标签与会话级 stream_id 无论提供方是否会话化都必须登记,
+	// 否则该流只有下行能走、上行 DATA/CLOSE 永远无归属。
 	if b.client != nil {
+		r.byCliStream[cliStreamKey{b.client, b.streamID}] = b
 		r.byCliRID[ridKey{b.client, b.cliRID}] = b
 	}
 	// 提供方腿标签只在提供方会话化时存在(需会话做键 + prid 分配)。
@@ -361,32 +424,43 @@ func (r *streamRouter) bind(b *streamBinding) {
 	}
 }
 
-// unbind 摘除单条绑定并释放其占用的每用户并发槽(顺带把槽授予队首排队者)。
+// unbind 摘除单条绑定(按 provStreamID)并释放其占用的并发槽。
 // 槽释放须在 r.mu 之外执行(授予路径会回调 bind 重新取 r.mu)。
-func (r *streamRouter) unbind(streamID string) {
+func (r *streamRouter) unbind(provStreamID string) {
 	r.mu.Lock()
-	b, ok := r.byStream[streamID]
-	var uid string
+	b, ok := r.byStream[provStreamID]
+	var uid, proxyOwner string
 	if ok {
 		if b.client != nil {
 			uid = b.client.UserID()
 		}
-		r.unbindLocked(streamID)
+		proxyOwner = b.proxySlotOwner
+		r.unbindLocked(provStreamID)
 	}
 	r.mu.Unlock()
 	if ok {
-		r.releaseSlot(uid)
+		if proxyOwner != "" {
+			r.releaseProxySlot(proxyOwner)
+		}
+		if uid != "" {
+			r.releaseSlot(uid)
+		}
 	}
 }
 
 // unbindLocked 摘除单条绑定(调用方须持 r.mu)。仅在映射仍指向本绑定时清理,
 // 避免抹掉同会话更新的流(多流并发)。
-func (r *streamRouter) unbindLocked(streamID string) {
-	b, ok := r.byStream[streamID]
+func (r *streamRouter) unbindLocked(provStreamID string) {
+	b, ok := r.byStream[provStreamID]
 	if !ok {
 		return
 	}
 	if b.client != nil {
+		if r.byCliStream != nil {
+			if k := (cliStreamKey{b.client, b.streamID}); r.byCliStream[k] == b {
+				delete(r.byCliStream, k)
+			}
+		}
 		if k := (ridKey{b.client, b.cliRID}); r.byCliRID[k] == b {
 			delete(r.byCliRID, k)
 		}
@@ -396,14 +470,28 @@ func (r *streamRouter) unbindLocked(streamID string) {
 			delete(r.byProvRID, k)
 		}
 	}
-	delete(r.byStream, streamID)
+	delete(r.byStream, provStreamID)
 }
 
-// binding 按 stream_id 定位绑定(无锁返回指针;用于 STREAM_OPEN 冲突判定)。
-func (r *streamRouter) binding(streamID string) (*streamBinding, bool) {
+// binding 按提供方全局唯一 provStreamID 定位绑定。
+func (r *streamRouter) binding(provStreamID string) (*streamBinding, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	b, ok := r.byStream[streamID]
+	b, ok := r.byStream[provStreamID]
+	return b, ok
+}
+
+// cliBinding 按 (客户端会话, 客户端 stream_id) 定位绑定。
+func (r *streamRouter) cliBinding(sess *Session, streamID string) (*streamBinding, bool) {
+	if sess == nil || streamID == "" {
+		return nil, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.byCliStream == nil {
+		return nil, false
+	}
+	b, ok := r.byCliStream[cliStreamKey{sess, streamID}]
 	return b, ok
 }
 
@@ -450,29 +538,37 @@ func (r *streamRouter) unbindSessionWithReason(sess *Session, code, reason strin
 	}
 	r.dropQueuedForSession(sess)
 	r.mu.Lock()
-	var released []string   // 本会话摘除的流的发起端 userID(槽释放须在 r.mu 外)
-	var internal []sinkNote // 网关内部拨号流(client==nil)的收尾通知(同样在锁外投递)
+	var released []string      // 本会话摘除的流的发起端 userID(槽释放须在 r.mu 外)
+	var releasedProxy []string // 本会话摘除的 /proxy/ 流归属主体(槽释放须在 r.mu 外)
+	var internal []sinkNote    // 网关内部拨号流(client==nil)的收尾通知(同样在锁外投递)
 	for id, b := range r.byStream {
 		if !r.owns(b, sess) {
 			continue
 		}
-		fr := closeFrameFor(id, code, reason)
+		provSID := b.provStreamID
+		if provSID == "" {
+			provSID = id
+		}
 		switch {
 		case b.client == nil:
 			// 网关内部拨号(httpproxy,见 httpproxy.go):没有会话对端可投递,
 			// CLOSE 交拨号方 sink,让在途 HTTP 请求立刻失败而不是等到超时。
 			if b.sink != nil {
-				internal = append(internal, sinkNote{streamID: id, sink: b.sink})
+				internal = append(internal, sinkNote{streamID: provSID, sink: b.sink})
 			}
 		case b.client == sess:
-			// 本会话是发起端 → 通知提供方;自环(提供方亦本会话)则不发。
+			// 本会话是发起端 → 通知提供方(用提供方流 ID);自环(提供方亦本会话)则不发。
 			if ps, ok := b.provider.Ref.(*Session); !ok || ps != sess {
 				if b.provider.Send != nil {
-					b.provider.Send(fr)
+					b.provider.Send(closeFrameFor(provSID, code, reason))
 				}
 			}
 		default:
-			b.client.Enqueue(fr) // 本会话是提供方 → 通知发起端(client 非 nil)
+			// 本会话是提供方 → 通知发起端(用客户端原 stream_id)。
+			b.client.Enqueue(closeFrameFor(b.streamID, code, reason))
+		}
+		if b.proxySlotOwner != "" {
+			releasedProxy = append(releasedProxy, b.proxySlotOwner)
 		}
 		if b.client != nil {
 			released = append(released, b.client.UserID())
@@ -480,6 +576,11 @@ func (r *streamRouter) unbindSessionWithReason(sess *Session, code, reason strin
 		r.unbindLocked(id)
 	}
 	// 彻底清扫标签表/计数器里的本会话键(防绑定被并发覆盖后残留导致指针泄漏)。
+	for k := range r.byCliStream {
+		if k.sess == sess {
+			delete(r.byCliStream, k)
+		}
+	}
 	for k := range r.byCliRID {
 		if k.sess == sess {
 			delete(r.byCliRID, k)
@@ -497,6 +598,9 @@ func (r *streamRouter) unbindSessionWithReason(sess *Session, code, reason strin
 		n.sink(closeFrameFor(n.streamID, code, reason))
 	}
 	// 槽释放(及其触发的队首授槽 resume)在 r.mu 外执行,避免锁序交叉/重入。
+	for _, po := range releasedProxy {
+		r.releaseProxySlot(po)
+	}
 	for _, uid := range released {
 		r.releaseSlot(uid)
 	}
@@ -591,6 +695,11 @@ func (srv *Server) handleSvcReg(sess *Session, f *frame.Frame) {
 		sess.Enqueue(errFromCode(ErrBadFrameCode, err.Error(), f.RID))
 		return
 	}
+	if len(p.Services) > maxSvcRegServices || len(p.Shares) > maxSvcRegShares {
+		sess.Enqueue(errFromCode(ErrBadFrameCode,
+			fmt.Sprintf("SVC_REG 条目超限(services≤%d, shares≤%d)", maxSvcRegServices, maxSvcRegShares), f.RID))
+		return
+	}
 	if srv.requireNodeMTLS && sess.NodeCN() == "" {
 		srv.auditEvent(sess.UserID(), audit.ActionAdminOp, "node:"+*p.NodeID, "svc_reg_denied:non_mtls", true)
 		sess.Enqueue(errFromCode(ErrScopeDenied, "SVC_REG 仅允许经 mTLS 节点口(:8445)注册", f.RID))
@@ -637,6 +746,16 @@ func (srv *Server) handleSvcReg(sess *Session, f *frame.Frame) {
 			srv.auditEvent(sess.UserID(), audit.ActionAdminOp, "node:"+*p.NodeID, "svc_reg_denied:self_binding", true)
 			sess.Enqueue(errFromCode(ErrScopeDenied, "节点属主或证书与登记绑定不一致", f.RID))
 			return
+		}
+		// 安全策略:自助注册节点不允许通告无认证明文 LAN 直连(direct_hint="lan" / node.lan),
+		// 强制收敛为 relay(保留 TLS 1.3 + 票据核验的 node.relay / lan_relay 通道)。
+		for i := range p.Services {
+			if p.Services[i].DirectHint == "lan" {
+				p.Services[i].DirectHint = "relay"
+			}
+			if p.Services[i].Node != nil {
+				delete(p.Services[i].Node, "lan")
+			}
 		}
 	}
 	if oc, ok := srv.store.(svcOwnerChecker); ok {
@@ -782,20 +901,23 @@ func (srv *Server) handleStreamOpen(sess *Session, f *frame.Frame) {
 			}
 		}
 	}
-	// stream_id 冲突:已被**其他会话**占用 → 拒绝(防抢注他人流);同会话
-	// 复用同 stream_id=幂等重开,先拆旧再绑。
-	if old, exists := srv.streams.binding(*p.StreamID); exists {
-		if old.client != sess {
-			sess.Enqueue(errFromCode(ErrBadFrameCode, "stream_id 已被其他会话占用: "+*p.StreamID, f.RID))
-			return
+	// 客户端 stream_id 仅在本会话内隔离(跨用户彻底不碰撞);同会话复用同
+	// stream_id=幂等重开,先向旧提供方发 CLOSE 并拆旧再绑。
+	if old, exists := srv.streams.cliBinding(sess, *p.StreamID); exists {
+		if ps, ok := old.provider.Ref.(*Session); (!ok || ps != sess) && old.provider.Send != nil {
+			oldProvSID := old.provStreamID
+			if oldProvSID == "" {
+				oldProvSID = old.streamID
+			}
+			old.provider.Send(closeFrameFor(oldProvSID, ErrNodeOfflineCode, "stream replaced"))
 		}
-		srv.streams.unbind(*p.StreamID) // 同会话幂等:拆旧绑定后重绑
+		srv.streams.unbind(old.provStreamID)
 	}
 	// 并发闸(PARAMS 拍板):每用户 in-flight bulk 流 ≤3;满则 FIFO 排队(≤20,
 	// **延迟 ACK**——入队时一律不回帧,客户端等 ACK 后才发 DATA;轮到号时由解绑
 	// 路径授予槽并触发 resume);队列满(≥20)立即回 ERR_QUEUE_FULL(queue_pos=在飞数)。
 	uid := sess.UserID()
-	resume := func() { srv.bindStreamOpen(sess, f, p, ent) }
+	resume := func() { srv.bindStreamOpen(sess, f, p) }
 	timeoutFn := func() {
 		sess.Enqueue(errFromCodeQueue(ErrQueueFullCode,
 			"排队超时(10min)服务端并发已满,请稍后重试", f.RID, srv.streams.inflightOf(uid)))
@@ -811,39 +933,81 @@ func (srv *Server) handleStreamOpen(sess *Session, f *frame.Frame) {
 	// pos>0:已入队等待——延迟 ACK,此处不回任何帧。
 }
 
-// bindStreamOpen 实际绑定一条已获并发槽的 STREAM_OPEN:分配 prid、登记绑定、
-// 把 STREAM_OPEN 转发给提供方(帧头 RID 改写为 prid,载荷不动),最后回 ACK
-// (rid 回填客户端原 RID)。立即授槽与排队授槽共用此路径——排队者的 ACK 因此
-// 被延迟到轮到号时。授槽后提供方若已离线:释放槽并回 ERR_NODE_OFFLINE。
-func (srv *Server) bindStreamOpen(sess *Session, f *frame.Frame, p frame.StreamOpenPayload, ent *services.Entry) {
-	if !ent.Provider.Alive() {
-		sess.Enqueue(errFromCode(ErrNodeOfflineCode, "提供方离线,退避重连(§7)", f.RID))
-		srv.streams.releaseSlot(sess.UserID())
+// bindStreamOpen 实际绑定一条已获并发槽的 STREAM_OPEN:
+// 出队授槽时可能已等待数分钟,必须重新校验会话存活、服务存在性、canConnect 授权、
+// agent 作用域、proto_hint 与同会话 stream_id 冲突(防 TOCTOU 越权与绑定覆写)。
+func (srv *Server) bindStreamOpen(sess *Session, f *frame.Frame, p frame.StreamOpenPayload) {
+	uid := sess.UserID()
+	if !sess.IsAuthenticated() || sess.IsClosed() || sess.IsClosing() {
+		srv.streams.releaseSlot(uid)
 		return
 	}
+	ent, ok := srv.services.Lookup(*p.ServiceID)
+	if !ok || !srv.canConnect(uid, sess.DevicePubkey(), ent) {
+		sess.Enqueue(errFromCode(ErrSvcNotFoundCode, "服务不存在: "+*p.ServiceID, f.RID))
+		srv.streams.releaseSlot(uid)
+		return
+	}
+	if ent.RequiredScope != "" && sess.IsAgent() && !sess.HasScope(ent.RequiredScope) {
+		sess.Enqueue(errFromCode(ErrScopeDenied, "agent 缺少服务所需作用域 "+ent.RequiredScope, f.RID))
+		srv.streams.releaseSlot(uid)
+		return
+	}
+	switch {
+	case p.ProtoHint == "udp" && ent.Proto != "udp":
+		sess.Enqueue(errFromCode(ErrBadRequestCode,
+			"服务 "+*p.ServiceID+" 非 UDP,不接受 proto_hint=udp", f.RID))
+		srv.streams.releaseSlot(uid)
+		return
+	case p.ProtoHint == "tcp" && ent.Proto == "udp":
+		sess.Enqueue(errFromCode(ErrBadRequestCode,
+			"服务 "+*p.ServiceID+" 为 UDP,proto_hint 须为空或 udp", f.RID))
+		srv.streams.releaseSlot(uid)
+		return
+	}
+	if !ent.Provider.Alive() {
+		sess.Enqueue(errFromCode(ErrNodeOfflineCode, "提供方离线,退避重连(§7)", f.RID))
+		srv.streams.releaseSlot(uid)
+		return
+	}
+	// 绑定前复查同会话 stream_id 是否在排队期间被同会话复用;若是则先安全拆旧。
+	if old, exists := srv.streams.cliBinding(sess, *p.StreamID); exists {
+		if ps, isSess := old.provider.Ref.(*Session); (!isSess || ps != sess) && old.provider.Send != nil {
+			oldProvSID := old.provStreamID
+			if oldProvSID == "" {
+				oldProvSID = old.streamID
+			}
+			old.provider.Send(closeFrameFor(oldProvSID, ErrNodeOfflineCode, "stream replaced"))
+		}
+		srv.streams.unbind(old.provStreamID)
+	}
 	// 流标签:客户端腿 = STREAM_OPEN 帧头 RID(f.RID);提供方腿 = 网关分配
-	// 的唯一 prid(每提供方会话单调递增,防不同客户端 RID 撞号)。
+	// 的唯一 prid 与全局唯一 provStreamID(防不同客户端撞号)。
 	ps, _ := ent.Provider.Ref.(*Session)
 	prid := srv.streams.nextProvRID(ps)
+	provSID := srv.streams.nextProvStreamID()
 	srv.streams.bind(&streamBinding{
-		streamID: *p.StreamID, serviceID: *p.ServiceID, client: sess, provider: ent.Provider,
+		streamID: *p.StreamID, provStreamID: provSID, serviceID: *p.ServiceID,
+		client: sess, provider: ent.Provider,
 		cliRID: f.RID, provRID: prid,
-		shareID: srv.tempShareFor(sess.UserID(), *p.ServiceID),
+		shareID: srv.tempShareFor(uid, *p.ServiceID),
 	})
-	// 转发 STREAM_OPEN 给提供方:帧头 RID 改写为 prid(载荷一字节不动);
-	// 帧被多处共享 → 拷贝帧,严禁原地改。
+	// 转发给提供方的 STREAM_OPEN:使用全局唯一 provStreamID 并清掉 lan_relay。
+	provPayload := p
+	provPayload.StreamID = &provSID
+	provPayload.LanRelay = false
+	outRID := f.RID
 	if ps != nil {
-		ent.Provider.Send(copyWithRID(f, prid))
-	} else {
-		ent.Provider.Send(f) // 提供方非会话化:退回原帧透传
+		outRID = prid
 	}
+	ent.Provider.Send(frame.MustJSONFrame(frame.TypeStreamOpen, outRID, provPayload))
 	sess.Enqueue(ackFrame(f.RID, map[string]any{"service_id": *p.ServiceID, "transport": "relay"}))
 	// 审计(Q9:STREAM_OPEN 必录但精简):actor=请求者,target=service_id(不含载荷)。
 	// security=true:Q9 把 STREAM_OPEN 列入「必录」集,不能因非安全事件开关被丢弃。
-	srv.auditEvent(sess.UserID(), audit.ActionStreamOpen, *p.ServiceID, "", true)
+	srv.auditEvent(uid, audit.ActionStreamOpen, *p.ServiceID, "", true)
 }
 
-// handleStreamClose 关流:原帧透传对端+双向解绑+ACK(幂等,未知流也 ACK)。
+// handleStreamClose 关流:原帧透传对端(翻译 stream_id ↔ provStreamID)+双向解绑+ACK(幂等)。
 func (srv *Server) handleStreamClose(sess *Session, f *frame.Frame) {
 	if srv.streams == nil {
 		sess.Enqueue(errFromCode(ErrInternalCode, "流经平面未装配", f.RID))
@@ -854,28 +1018,35 @@ func (srv *Server) handleStreamClose(sess *Session, f *frame.Frame) {
 		sess.Enqueue(errFromCode(ErrBadFrameCode, "CLOSE 载荷非法", f.RID))
 		return
 	}
-	srv.streams.mu.Lock()
-	b, ok := srv.streams.byStream[*p.StreamID]
-	srv.streams.mu.Unlock()
-	// 归属校验:只有该流的两端(发起端或提供方会话)能关闭它。非归属者
-	// 一律当「未知流」——不透传、不解绑,仅回幂等 ACK(不泄露流是否存在的)。
-	if ok && srv.streams.owns(b, sess) {
-		// 向对端透传(发起端关→给提供方;提供方关→给发起端)
-		switch {
-		case b.client == nil:
-			// 网关内部拨号(httpproxy):无会话对端,CLOSE 交拨号方 sink
-			// 收敛在途请求;不向任何人再转发。
-			if b.sink != nil {
-				b.sink(f)
+	// 先查客户端腿(按会话 + 客户端 stream_id 隔离),未命中再查提供方腿(provStreamID)。
+	if b, ok := srv.streams.cliBinding(sess, *p.StreamID); ok {
+		if ps, isSess := b.provider.Ref.(*Session); !isSess || ps != sess {
+			provSID := b.provStreamID
+			if provSID == "" {
+				provSID = b.streamID
 			}
-		case b.client == sess:
-			if ps, isSess := b.provider.Ref.(*Session); !isSess || ps != sess {
-				b.provider.Send(f)
+			cp := p
+			cp.StreamID = &provSID
+			if b.provider.Send != nil {
+				b.provider.Send(frame.MustJSONFrame(frame.TypeClose, f.RID, cp))
 			}
-		default:
-			b.client.Enqueue(f)
 		}
-		srv.streams.unbind(*p.StreamID)
+		srv.streams.unbind(b.provStreamID)
+	} else if b, ok := srv.streams.binding(*p.StreamID); ok {
+		// 归属校验:提供方腿仅允许该流绑定的提供方会话关闭(防客户端会话误进此分支)。
+		if ps, isSess := b.provider.Ref.(*Session); isSess && ps == sess {
+			if b.client == nil {
+				if b.sink != nil {
+					b.sink(f)
+				}
+			} else {
+				cliSID := b.streamID
+				cp := p
+				cp.StreamID = &cliSID
+				b.client.Enqueue(frame.MustJSONFrame(frame.TypeClose, f.RID, cp))
+			}
+			srv.streams.unbind(b.provStreamID)
+		}
 	}
 	sess.Enqueue(ackFrame(f.RID, nil)) // 幂等:未知流/越权流同样确认
 }

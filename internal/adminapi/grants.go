@@ -167,13 +167,17 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request, uid string
 		writeErr(w, newErr(CodeBadRequest, "kind 仅支持 token / acl"))
 		return
 	}
+	// principal 形态与时效:conv: 型=服务分享到会话(不套 2h 上限),agent 型≤1h,
+	// user 型≤2h(0/负数=上限)。
+	conv := pr.IsConv()
 	if isAgent && kind == "acl" {
 		writeErr(w, newErr(CodeBadRequest, "agent 主体禁止签发永久 acl 授权"))
 		return
 	}
-	// principal 形态与时效:conv: 型=服务分享到会话(不套 2h 上限),agent 型≤1h,
-	// user 型≤2h(0/负数=上限)。
-	conv := pr.IsConv()
+	if !isShare && !conv && kind == "acl" {
+		writeErr(w, newErr(CodeBadRequest, "用户/agent 服务授权仅支持短时 token，不支持永久 acl"))
+		return
+	}
 	if conv {
 		if req.ExpSeconds <= 0 {
 			req.ExpSeconds = grantConvDefaultExpSeconds // 「直到我撤销」默认 3650 天

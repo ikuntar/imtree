@@ -377,6 +377,7 @@ func TestDirectShortcut(t *testing.T) {
 	port := freePort(t)
 	var buf lockedBuf
 	c := newTestClientOut(fc, map[string]string{"node:echo": strconv.Itoa(port)}, &buf)
+	c.AllowPlaintextDirect = true
 	c.testAllowLoopbackDirect = true // 假 LAN 回显起在 127.0.0.1(生产默认拒绝回环)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -417,6 +418,7 @@ func TestDirectFallbackRelay(t *testing.T) {
 
 	var buf lockedBuf
 	c := newTestClientOut(fc, map[string]string{"node:echo": strconv.Itoa(port)}, &buf)
+	c.AllowPlaintextDirect = true
 	c.testAllowLoopbackDirect = true // 假 LAN 地址是 127.0.0.1(死端口:仍须走探测失败路径)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -456,6 +458,42 @@ func TestDirectFallbackRelay(t *testing.T) {
 	}
 	if _, ok := c.directLANGet("node:echo"); ok {
 		t.Fatal("降级后该服务应摘出直传候选表(后续连接直接 relay)")
+	}
+}
+
+// TestDefaultIgnoresPlaintextDirectHint H-5 回归:默认配置(AllowPlaintextDirect=false)下
+// 忽略服务端通告的 direct_hint="lan" 与 node.lan,强制走云端 relay,且 stream_id 为随机值。
+func TestDefaultIgnoresPlaintextDirectHint(t *testing.T) {
+	fc := newFakeCloud(t)
+	lanAddr, stopLAN := lanEchoServer(t)
+	defer stopLAN()
+	fc.setSvc([]frame.SvcEntry{{
+		ID: "node:echo", Proto: "tcp", DirectHint: "lan",
+		Node: map[string]any{"lan": lanAddr},
+	}})
+
+	port := freePort(t)
+	var buf lockedBuf
+	c := newTestClientOut(fc, map[string]string{"node:echo": strconv.Itoa(port)}, &buf)
+	c.testAllowLoopbackDirect = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = c.Run(ctx) }()
+
+	conn := waitLocalDial(t, port)
+	defer conn.Close()
+	if got := roundTripLocal(t, conn, "must-relay"); got != "must-relay" {
+		t.Fatalf("回显失真: %q", got)
+	}
+	fc.mu.Lock()
+	opened := append([]string(nil), fc.opened...)
+	fc.mu.Unlock()
+	if len(opened) == 0 || opened[0] != "node:echo" {
+		t.Fatalf("默认应拒绝明文 LAN 直连并走云端 relay,收到 STREAM_OPEN: %v", opened)
+	}
+	sid1, sid2 := newClientStreamID(3), newClientStreamID(3)
+	if sid1 == sid2 || !strings.HasPrefix(sid1, "cli-") || len(sid1) < 20 {
+		t.Fatalf("client stream_id 应为随机唯一值,实际 %q / %q", sid1, sid2)
 	}
 }
 

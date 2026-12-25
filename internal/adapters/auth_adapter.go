@@ -157,7 +157,7 @@ func (a *AuthAdapter) authPassword(ctx context.Context, p *frame.AuthPayload, de
 	if auth.IsLegacySHA256Hash(passHash) {
 		a.upgradePassHash(ctx, uid, p.Password)
 	}
-	return a.issuePair(ctx, uid, deviceID, deviceUA(p))
+	return a.issuePair(ctx, uid, deviceID, deviceUA(p), "")
 }
 
 // authEmailCode 邮箱+验证码登录(2026-12-19 拍板):规范化邮箱 → 查绑定用户
@@ -187,7 +187,7 @@ func (a *AuthAdapter) authEmailCode(ctx context.Context, p *frame.AuthPayload, d
 		auth.EmailPurposeLogin, strings.TrimSpace(p.Code)); err != nil {
 		return nil, err
 	}
-	return a.issuePair(ctx, uid, deviceID, deviceUA(p))
+	return a.issuePair(ctx, uid, deviceID, deviceUA(p), "")
 }
 
 // upgradePassHash 登录升级回写:argon2id 重算 + UPDATE users.pass_hash。
@@ -204,7 +204,7 @@ func (a *AuthAdapter) upgradePassHash(ctx context.Context, uid, password string)
 }
 
 // resultWithPair 以新签发双凭证组装 AUTH_OK(§2.3 access/refresh/expires_at)。
-func (a *AuthAdapter) resultWithPair(uid, deviceID string, pair *auth.TokenPair) *api.AuthenticateResult {
+func (a *AuthAdapter) resultWithPair(uid, deviceID, devicePubkey string, pair *auth.TokenPair) *api.AuthenticateResult {
 	exp := time.Unix(pair.ExpiresAt, 0).UTC().Format(time.RFC3339)
 	ok := &frame.AuthOKPayload{
 		AccessToken:  pair.AccessToken,
@@ -212,45 +212,70 @@ func (a *AuthAdapter) resultWithPair(uid, deviceID string, pair *auth.TokenPair)
 		ExpiresAt:    &exp,
 	}
 	return &api.AuthenticateResult{
-		AuthResult: api.AuthResult{UserID: "user:" + uid, ExpiresAt: exp},
-		OK:         ok,
+		AuthResult: api.AuthResult{
+			UserID:       "user:" + uid,
+			DeviceID:     deviceID,
+			ExpiresAt:    exp,
+			DevicePubkey: devicePubkey,
+		},
+		OK: ok,
 	}
 }
 
 // authAccessToken 双义(§3.1):token 为有效 access→断线重连免密复用;
 // 否则按 refresh 轮换换新对(过期/吊销语义由 Rotate 精确返回,含 TV-07 重用检测)。
+// 安全绑定:强制校验 token 内 claims.DeviceID 与 AUTH 请求 device_id 一致,
+// 并以 claims.DeviceID 作为权威会话设备号,防幽灵会话与吊销绕过。
 func (a *AuthAdapter) authAccessToken(ctx context.Context, p *frame.AuthPayload, deviceID string) (*api.AuthenticateResult, error) {
 	if p.Token == "" {
 		return nil, auth.ErrNotAuthenticated
 	}
 	if claims, err := a.Svc.VerifyAccess(ctx, p.Token); err == nil {
+		if claims.DeviceID != "" && claims.DeviceID != deviceID {
+			return nil, &auth.Error{Code: auth.ErrCodeDeviceMismatch, Message: "device_id 与访问令牌绑定设备不一致"}
+		}
 		uid, uerr := uidFromSub(claims.Sub)
 		if uerr != nil {
 			return nil, uerr
 		}
+		canonicalDev := deviceID
+		if claims.DeviceID != "" {
+			canonicalDev = claims.DeviceID
+		}
+		devPub, _ := a.Svc.GetDevicePubkey(ctx, uid, canonicalDev)
 		exp := time.Unix(claims.Exp, 0).UTC().Format(time.RFC3339)
 		return &api.AuthenticateResult{
-			AuthResult: api.AuthResult{UserID: "user:" + uid, ExpiresAt: exp},
-			OK:         &frame.AuthOKPayload{ExpiresAt: &exp}, // 复用现 access,不换新对
+			AuthResult: api.AuthResult{
+				UserID:       "user:" + uid,
+				DeviceID:     canonicalDev,
+				ExpiresAt:    exp,
+				DevicePubkey: devPub,
+			},
+			OK: &frame.AuthOKPayload{ExpiresAt: &exp}, // 复用现 access,不换新对
 		}, nil
 	} else if auth.CodeOf(err) == auth.ErrCodeAccountDisabled {
 		return nil, err
 	}
-	pair, err := a.Svc.Rotate(ctx, p.Token) // refresh 续期(§3.1 滑动)
+	pair, err := a.Svc.RotateForDevice(ctx, p.Token, deviceID) // refresh 续期(§3.1 滑动+设备绑定)
 	if err != nil {
-		return nil, err // Rotate 的错已含 expired/revoked/重用语义
+		return nil, err // Rotate 的错已含 expired/revoked/重用/设备不符语义
 	}
-	uid, uerr := uidFromSub(mustSub(a.Svc, ctx, pair.AccessToken))
+	canonicalDev := deviceID
+	var uid string
+	var uerr error
+	if c, e := a.Svc.VerifyAccess(ctx, pair.AccessToken); e == nil {
+		uid, uerr = uidFromSub(c.Sub)
+		if c.DeviceID != "" {
+			canonicalDev = c.DeviceID
+		}
+	} else {
+		uid, uerr = uidFromSub(mustSub(a.Svc, ctx, pair.AccessToken))
+	}
 	if uerr != nil {
-		// 轮换成功但反查主体失败属内部异常;从原 token 解主体兜底
-		if c, e := a.Svc.VerifyAccess(ctx, pair.AccessToken); e == nil {
-			uid, uerr = uidFromSub(c.Sub)
-		}
-		if uerr != nil {
-			return nil, uerr
-		}
+		return nil, uerr
 	}
-	return a.resultWithPair(uid, deviceID, pair), nil
+	devPub, _ := a.Svc.GetDevicePubkey(ctx, uid, canonicalDev)
+	return a.resultWithPair(uid, canonicalDev, devPub, pair), nil
 }
 
 // authL1 一次性核销码登录(§3.2 两段式):proof 公钥指纹首用绑定(TV-12,换 kid
@@ -274,7 +299,7 @@ func (a *AuthAdapter) authL1(ctx context.Context, p *frame.AuthPayload, deviceID
 	if err != nil {
 		return nil, err
 	}
-	return a.issuePair(ctx, uid, deviceID, deviceUA(p))
+	return a.issuePair(ctx, uid, deviceID, deviceUA(p), kid)
 }
 
 // deviceUA 从 AUTH.client_caps 取可读设备名(第三批 #7):优先 device_name,
@@ -299,8 +324,8 @@ func deviceUA(p *frame.AuthPayload) string {
 }
 
 // issuePair 登录收尾:设备登记(同 device_id 顶号由 api 注册表踢线,§3.4)→
-// 签发 L2 双凭证(§3.1)。
-func (a *AuthAdapter) issuePair(ctx context.Context, uid, deviceID, ua string) (*api.AuthenticateResult, error) {
+// 签发 L2 双凭证(§3.1)→ 更新设备 cnf 公钥绑定(L1 写入经验签 kid,口令/邮箱清空)。
+func (a *AuthAdapter) issuePair(ctx context.Context, uid, deviceID, ua, devicePubkey string) (*api.AuthenticateResult, error) {
 	// 停用拦截必须在设备登记**之前**:UpsertDevice 会把 devices.revoked 复位成
 	// 0(重新登录=设备恢复可用),先登记再拒绝会留下一个"已解封"的设备行。
 	if err := a.Svc.EnsureActive(ctx, uid); err != nil {
@@ -309,11 +334,12 @@ func (a *AuthAdapter) issuePair(ctx context.Context, uid, deviceID, ua string) (
 	if _, err := a.Svc.UpsertDevice(ctx, uid, deviceID, "", ua); err != nil {
 		return nil, err
 	}
+	_ = a.Svc.BindDevicePubkey(ctx, uid, deviceID, devicePubkey)
 	pair, err := a.Svc.IssuePair(ctx, uid, deviceID)
 	if err != nil {
 		return nil, err
 	}
-	return a.resultWithPair(uid, deviceID, pair), nil
+	return a.resultWithPair(uid, deviceID, devicePubkey, pair), nil
 }
 
 // uidFromSub "user:<id>" → <id>(§2.3 principal 语义)。

@@ -204,7 +204,7 @@ func (h *Handler) redeemInvite(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, mapAuthErr(err))
 				return
 			}
-			h.auditOp(audit.IPActor(peerHost(r.RemoteAddr)), audit.ActionInviteDenied,
+			h.auditOp(audit.IPActor(h.clientIP(r)), audit.ActionInviteDenied,
 				"invite:unknown", true)
 			writeErr(w, codeRedeemErr())
 			return
@@ -259,7 +259,7 @@ func (h *Handler) redeemInvite(w http.ResponseWriter, r *http.Request) {
 					writeErr(w, mapAuthErr(regErr))
 					return
 				}
-				h.auditOp(audit.IPActor(peerHost(r.RemoteAddr)), audit.ActionInviteDenied,
+				h.auditOp(audit.IPActor(h.clientIP(r)), audit.ActionInviteDenied,
 					"invite:unknown", true)
 				writeErr(w, codeRedeemErr())
 				return
@@ -276,7 +276,7 @@ func (h *Handler) redeemInvite(w http.ResponseWriter, r *http.Request) {
 					writeErr(w, mapAuthErr(regErr))
 					return
 				}
-				h.auditOp(audit.IPActor(peerHost(r.RemoteAddr)), audit.ActionInviteDenied,
+				h.auditOp(audit.IPActor(h.clientIP(r)), audit.ActionInviteDenied,
 					"invite:unknown", true)
 				writeErr(w, codeRedeemErr())
 				return
@@ -296,7 +296,7 @@ func (h *Handler) redeemInvite(w http.ResponseWriter, r *http.Request) {
 		invID, err := h.cred.RedeemInvite(r.Context(), code, newUID)
 		if err != nil {
 			h.deleteUser(newUID)
-			h.auditOp(audit.IPActor(peerHost(r.RemoteAddr)), audit.ActionInviteDenied,
+			h.auditOp(audit.IPActor(h.clientIP(r)), audit.ActionInviteDenied,
 				"invite:unknown", true)
 			writeErr(w, codeRedeemErr())
 			return

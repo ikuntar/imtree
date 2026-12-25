@@ -181,7 +181,7 @@ func (h *Handler) enrollNode(w http.ResponseWriter, r *http.Request, uid string)
 	if h.limiter != nil {
 		ok, afterMs := h.limiter.Allow(ratelimit.KindLogin, "node-enroll:"+uid)
 		if ok {
-			ok, afterMs = h.limiter.Allow(ratelimit.KindLogin, "node-enroll-ip:"+peerHost(r.RemoteAddr))
+			ok, afterMs = h.limiter.Allow(ratelimit.KindLogin, "node-enroll-ip:"+h.clientIP(r))
 		}
 		if !ok {
 			writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
@@ -350,7 +350,7 @@ func (h *Handler) renewEnrolledNode(w http.ResponseWriter, r *http.Request, uid,
 	if h.limiter != nil {
 		ok, afterMs := h.limiter.Allow(ratelimit.KindLogin, "node-renew:"+uid)
 		if ok {
-			ok, afterMs = h.limiter.Allow(ratelimit.KindLogin, "node-renew-ip:"+peerHost(r.RemoteAddr))
+			ok, afterMs = h.limiter.Allow(ratelimit.KindLogin, "node-renew-ip:"+h.clientIP(r))
 		}
 		if !ok {
 			writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
@@ -373,6 +373,28 @@ func (h *Handler) renewEnrolledNode(w http.ResponseWriter, r *http.Request, uid,
 	isAdmin, e := h.nodeCallerAdmin(ctx, uid)
 	if e != nil {
 		writeErr(w, e)
+		return
+	}
+	// 先校验存在性、吊销状态与归属权,再消耗 CA 签发 CSR(防未授权触发签发)。
+	pre, err := h.nodes.NodeEnrollState(ctx, nodeID)
+	if err != nil {
+		if errors.Is(err, store.ErrNodeNotFound) {
+			writeErr(w, newErr(ErrNotFound, "节点不存在"))
+			return
+		}
+		writeErr(w, newErr(ErrInternal, "查节点状态: %v", err))
+		return
+	}
+	if !pre.Found || pre.EnrollmentSource != "self" {
+		writeErr(w, newErr(ErrNotFound, "节点不存在"))
+		return
+	}
+	if pre.Revoked {
+		writeErr(w, newErr(ErrScopeDenied, "节点已吊销"))
+		return
+	}
+	if !isAdmin && pre.EnrolledBy != uid {
+		writeErr(w, newErr(ErrScopeDenied, "该节点不属于当前用户"))
 		return
 	}
 	certPEM, certSerial, certExp, err := h.nodeCA.SignCSR(pki.CSRSignRequest{
@@ -456,7 +478,7 @@ func (h *Handler) revokeEnrolledNode(w http.ResponseWriter, r *http.Request, uid
 		writeErr(w, e)
 		return
 	}
-	_, err := h.nodes.RevokeEnrolledNode(ctx, nodeID, uid, isAdmin, h.now().Unix())
+	res, err := h.nodes.RevokeEnrolledNode(ctx, nodeID, uid, isAdmin, h.now().Unix())
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNodeNotFound):
@@ -467,6 +489,9 @@ func (h *Handler) revokeEnrolledNode(w http.ResponseWriter, r *http.Request, uid
 			writeErr(w, newErr(ErrInternal, "吊销节点: %v", err))
 		}
 		return
+	}
+	if len(res.TempShareIDs) > 0 {
+		h.closeTempShares(uid, "owner", "node_revoked", res.TempShareIDs)
 	}
 	kicked := false
 	if h.nodeKicker != nil {

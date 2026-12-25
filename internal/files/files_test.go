@@ -296,6 +296,23 @@ func TestDownloadStateGuards(t *testing.T) {
 	if code, body := doJSON(t, h, http.MethodPost, "/files/"+id+"/complete", "u1", nil); code != http.StatusOK {
 		t.Fatalf("complete: %d %s", code, body)
 	}
+	// L-3: ready 下载必须携带防执行/防嗅探安全响应头。
+	dlReq := httptest.NewRequest(http.MethodGet, "/files/"+id, nil)
+	dlReq.Header.Set("Authorization", "Bearer tok-u1")
+	dlRec := httptest.NewRecorder()
+	h.ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("ready 下载应 200,实际 %d %s", dlRec.Code, dlRec.Body.String())
+	}
+	if dlRec.Header().Get("Content-Disposition") != "attachment" {
+		t.Fatalf("Content-Disposition 应 attachment,实际 %q", dlRec.Header().Get("Content-Disposition"))
+	}
+	if dlRec.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		t.Fatalf("CSP 应 default-src 'none'; sandbox,实际 %q", dlRec.Header().Get("Content-Security-Policy"))
+	}
+	if dlRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("X-Content-Type-Options 应 nosniff,实际 %q", dlRec.Header().Get("X-Content-Type-Options"))
+	}
 	now := clockOf(t, h)
 	*now = now.Add(49 * time.Hour)
 	gc := NewGCer(h, 0) // tick=0 → 兜底 1h(测试只调 Once,不用 ticker)
@@ -324,6 +341,23 @@ func TestHoldReleaseRoundTrip(t *testing.T) {
 	}
 	if code, body := doJSON(t, h, http.MethodPost, "/files/"+id+"/complete", "u1", nil); code != http.StatusOK {
 		t.Fatalf("complete: %d %s", code, body)
+	}
+	// L-3: ready 下载必须携带防执行/防嗅探安全响应头。
+	dlReq := httptest.NewRequest(http.MethodGet, "/files/"+id, nil)
+	dlReq.Header.Set("Authorization", "Bearer tok-u1")
+	dlRec := httptest.NewRecorder()
+	h.ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("ready 下载应 200,实际 %d %s", dlRec.Code, dlRec.Body.String())
+	}
+	if dlRec.Header().Get("Content-Disposition") != "attachment" {
+		t.Fatalf("Content-Disposition 应 attachment,实际 %q", dlRec.Header().Get("Content-Disposition"))
+	}
+	if dlRec.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		t.Fatalf("CSP 应 default-src 'none'; sandbox,实际 %q", dlRec.Header().Get("Content-Security-Policy"))
+	}
+	if dlRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("X-Content-Type-Options 应 nosniff,实际 %q", dlRec.Header().Get("X-Content-Type-Options"))
 	}
 	code, body := doJSON(t, h, http.MethodPost, "/files/"+id+"/hold", "u1", nil)
 	if code != http.StatusOK {

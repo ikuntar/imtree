@@ -521,6 +521,8 @@ func TestNodeRenewReplacesSerialAndKicks(t *testing.T) {
 
 func TestNodeRevokeSoftDeleteCleanup(t *testing.T) {
 	e := newNodesTestEnv(t)
+	closer := &tempCloserSpy{}
+	e.h.tempCloser = closer
 	ctx := context.Background()
 	tokA := e.token("u-alice")
 	tokB := e.token("u-bob")
@@ -536,12 +538,15 @@ func TestNodeRevokeSoftDeleteCleanup(t *testing.T) {
 			VALUES('share:` + id + `:docs','` + id + `','docs','/srv/docs','dir','u-alice',1)`,
 		`INSERT INTO grants(id,principal,resource,perm,exp,jti,kind,revoked,issued_at)
 			VALUES('g-svc','user:u-bob','svc:svc-node','svc:connect',0,'j-svc','acl',0,1),
-			       ('g-share','user:u-bob','share:share:` + id + `:docs','dav:mount',0,'j-share','acl',0,1),
+			       ('g-share','user:u-bob','share:` + id + `:docs','dav:mount',0,'j-share','acl',0,1),
 			       ('g-other','user:u-bob','svc:unrelated','svc:connect',0,'j-other','acl',0,1)`,
 		`INSERT INTO temp_shares(id,issuer_user_id,service_owner_user_id,service_id,
 			ticket_hash,mode,expires_at,created_at)
 			VALUES('ts-node','u-alice','u-alice','svc-node','th1','browser',100,1),
 			       ('ts-other','u-alice','u-alice','other','th2','browser',100,1)`,
+		`INSERT INTO temp_sessions(id,share_id,kind,token_hash,expires_at,revoked,created_at)
+			VALUES('sess-node','ts-node','browser','tk1',100,0,1),
+			       ('sess-other','ts-other','browser','tk2',100,0,1)`,
 	}
 	for _, s := range stmts {
 		if _, err := e.db.ExecRaw(ctx, s); err != nil {
@@ -631,6 +636,24 @@ func TestNodeRevokeSoftDeleteCleanup(t *testing.T) {
 		if rev != c.rev {
 			t.Fatalf("temp_shares %s revoked=%d,期望 %d", c.id, rev, c.rev)
 		}
+	}
+	for _, c := range []struct {
+		id  string
+		rev int
+	}{{"sess-node", 1}, {"sess-other", 0}} {
+		var rev int
+		if err := e.db.RawDB().QueryRow(`SELECT revoked FROM temp_sessions WHERE id=?`, c.id).Scan(&rev); err != nil {
+			t.Fatal(err)
+		}
+		if rev != c.rev {
+			t.Fatalf("temp_sessions %s revoked=%d,期望 %d", c.id, rev, c.rev)
+		}
+	}
+	closer.mu.Lock()
+	closedIDs := append([]string(nil), closer.ids...)
+	closer.mu.Unlock()
+	if len(closedIDs) != 1 || closedIDs[0] != "ts-node" {
+		t.Fatalf("CloseByShare 应收到 [ts-node],实际 %v", closedIDs)
 	}
 	actor, target, _, sec := e.lastAudit(t, audit.ActionNodeRevoke)
 	if actor != "user:u-alice" || target != "node:"+id || sec != 1 {

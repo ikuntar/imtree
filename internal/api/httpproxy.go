@@ -65,9 +65,10 @@ var (
 	errProxySvcMissing = errors.New("httpproxy: 服务不存在或无连接授权")
 	errProxySvcOffline = errors.New("httpproxy: 提供方离线")
 	errProxyOpenTimout = errors.New("httpproxy: 开流超时(节点未应答 STREAM_OPEN)")
-	errProxyNoToken    = errors.New("httpproxy: 缺少 Bearer 凭证")
-	errProxyBadToken   = errors.New("httpproxy: 凭证无效")
-	errProxyNoVerifier = errors.New("httpproxy: 未注入 L2 凭证校验器")
+	errProxyNoToken        = errors.New("httpproxy: 缺少 Bearer 凭证")
+	errProxyBadToken       = errors.New("httpproxy: 凭证无效")
+	errProxyNoVerifier     = errors.New("httpproxy: 未注入 L2 凭证校验器")
+	errProxyTooManyStreams = errors.New("httpproxy: 并发代理流超限")
 )
 
 // gwStreamSeq 网关内部拨号的 stream_id 序号(gw-<n>);绑定表随进程生命周期,
@@ -88,9 +89,10 @@ const (
 
 // HTTPProxy 网关侧 HTTP 七层代理(§5.2)。零值不可用,用 NewHTTPProxy 构造。
 type HTTPProxy struct {
-	srv     *Server
-	verify  func(token string) (string, error) // L2 access token 校验注入
-	timeout time.Duration
+	srv            *Server
+	verify         func(token string) (string, error) // L2 access token 校验注入
+	timeout        time.Duration
+	isolatedOrigin bool // true=已部署在独立隔离域;false=同源模式,强制施加 sandbox CSP
 	// 横切接线(补线,nil=不启用):/proxy/ 请求限速按操作者(principal)计。
 	// 复用 Server 注入的同一 Limiter 实例(档位 KindHTTP,240/min),不新造限速器。
 	limiter *ratelimit.Limiter
@@ -152,13 +154,24 @@ func NewHTTPProxy(srv *Server) *HTTPProxy {
 			pr.Out.Header.Set("User-Agent", "imtree-gateway/1")
 			pr.SetXForwarded()
 		},
-		// 响应侧安全隔离:上游服务不能替浏览器种 Cookie(网关 Host 是共享的),
-		// 且统一加防嗅探/防嵌套/防 Referer 泄露头。
+		// 响应侧安全隔离:上游服务不能替浏览器种 Cookie、注册根作用域 SW、
+		// 清除站点数据或放开 CORS;同源模式下强制施加 sandbox CSP(不透明源且禁脚本)。
 		ModifyResponse: func(resp *http.Response) error {
 			resp.Header.Del("Set-Cookie")
+			resp.Header.Del("Service-Worker-Allowed")
+			resp.Header.Del("Clear-Site-Data")
+			resp.Header.Del("Link")
+			resp.Header.Del("Access-Control-Allow-Origin")
+			resp.Header.Del("Access-Control-Allow-Credentials")
 			resp.Header.Set("X-Content-Type-Options", "nosniff")
 			resp.Header.Set("Referrer-Policy", "no-referrer")
 			resp.Header.Set("X-Frame-Options", "DENY")
+			resp.Header.Set("Cross-Origin-Opener-Policy", "same-origin")
+			resp.Header.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+			if !p.isolatedOrigin {
+				resp.Header.Set("Content-Security-Policy",
+					"sandbox; default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:")
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -166,6 +179,8 @@ func NewHTTPProxy(srv *Server) *HTTPProxy {
 			switch {
 			case errors.Is(err, errProxySvcMissing):
 				status = http.StatusNotFound
+			case errors.Is(err, errProxyTooManyStreams):
+				status = http.StatusTooManyRequests
 			case errors.Is(err, context.DeadlineExceeded):
 				status = http.StatusGatewayTimeout
 			}
@@ -179,6 +194,10 @@ func NewHTTPProxy(srv *Server) *HTTPProxy {
 // SetTokenVerifier 注入 L2 access token 校验(装配期):token → principal
 // ("user:<id>",与 services.Entry.Owner 同形态)。未注入时代理 fail-closed 503。
 func (p *HTTPProxy) SetTokenVerifier(f func(token string) (string, error)) { p.verify = f }
+
+// SetIsolatedOrigin 标记 /proxy/ 是否部署在与主站/API 彻底隔离的独立 Origin。
+// 未启用隔离域(false)时,ModifyResponse 强制施加 sandbox CSP。
+func (p *HTTPProxy) SetIsolatedOrigin(v bool) { p.isolatedOrigin = v }
 
 // SetLimiter 注入请求限速器(装配期;nil=不启用)。与 Server/files/adminapi
 // 共用同一 *ratelimit.Limiter 实例:按 principal(操作者)计 KindHTTP 档。
@@ -199,6 +218,16 @@ func (p *HTTPProxy) Handler() http.Handler { return http.HandlerFunc(p.serveHTTP
 func (p *HTTPProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.srv == nil || p.srv.services == nil || p.srv.streams == nil {
 		writeProxyStatus(w, http.StatusServiceUnavailable)
+		return
+	}
+	// 禁止在代理路径下加载/注册 Service Worker 或 Shared Worker(防持久化源级劫持)。
+	if r.Header.Get("Service-Worker") != "" {
+		writeProxyStatus(w, http.StatusForbidden)
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest"))) {
+	case "serviceworker", "sharedworker":
+		writeProxyStatus(w, http.StatusForbidden)
 		return
 	}
 	if p.verify == nil && (p.srv == nil || p.srv.temp == nil) { // 未装配凭证校验:拒绝服务而不是裸奔
@@ -443,8 +472,12 @@ func (srv *Server) DialStream(ctx context.Context, serviceID, principal string) 
 	if ps == nil {
 		return nil, errProxySvcOffline // 非会话化提供方无法承载帧流
 	}
+	if !srv.streams.acquireProxySlot(principal) {
+		return nil, errProxyTooManyStreams
+	}
 	prid := srv.streams.nextProvRID(ps)
 	if prid == 0 {
+		srv.streams.releaseProxySlot(principal)
 		return nil, errProxySvcOffline
 	}
 
@@ -458,8 +491,9 @@ func (srv *Server) DialStream(ctx context.Context, serviceID, principal string) 
 	}
 	ack := make(chan *frame.Frame, 1)
 	srv.streams.bind(&streamBinding{
-		streamID: sid, serviceID: serviceID, client: nil, provider: ent.Provider,
+		streamID: sid, provStreamID: sid, serviceID: serviceID, client: nil, provider: ent.Provider,
 		cliRID: prid, provRID: prid, sink: c.deliver, openAck: ack, shareID: shareID,
+		proxySlotOwner: principal,
 	})
 	svc := serviceID
 	ent.Provider.Send(frame.MustJSONFrame(frame.TypeStreamOpen, prid, frame.StreamOpenPayload{

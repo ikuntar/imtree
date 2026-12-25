@@ -4,6 +4,7 @@ package adminapi
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
 
 	"imtree/internal/auth"
@@ -58,4 +59,9 @@ type TempPublicURLFunc func(*http.Request) string
 // WithTempPublicURL 覆盖落地页链接的基地址（反向代理/外部域名部署时用）。
 func WithTempPublicURL(fn TempPublicURLFunc) Option {
 	return func(h *Handler) { h.tempPublicURL = fn }
+}
+
+// WithTempProxyURL 配置 /proxy/ 隔离域基地址（非空时浏览器核销与代理仅允许该 Host）。
+func WithTempProxyURL(rawURL string) Option {
+	return func(h *Handler) { h.tempProxyURL = strings.TrimRight(strings.TrimSpace(rawURL), "/") }
 }

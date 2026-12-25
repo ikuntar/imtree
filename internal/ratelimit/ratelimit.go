@@ -28,6 +28,9 @@ const (
 	// 邮箱验证码档:按邮箱/用户与来源 IP 分档防穷举(5/小时、15/小时)。
 	KindEmailCode   = "email_code"
 	KindEmailCodeIP = "email_code_ip"
+	// 帧控制面与节点注册限速档(防控制面泛洪与审计写放大)。
+	KindCtrl   = "ctrl"    // user/node 维度:120/分钟(STREAM_OPEN/PULL/NOTE/SVC_LIST/LAN_AUTH_REQ)
+	KindSvcReg = "svc_reg" // node 维度:30/分钟(SVC_REG)
 )
 
 // ErrUnknownKind 供上层做严格校验(保留;本包 Allow 对未知 kind 默认放行)。
@@ -79,5 +82,7 @@ func DefaultRules() map[string]Rule {
 		KindInvite:      {Cap: 10, Per: 10, Period: time.Minute},
 		KindEmailCode:   {Cap: 5, Per: 5, Period: time.Hour},
 		KindEmailCodeIP: {Cap: 15, Per: 15, Period: time.Hour},
+		KindCtrl:        {Cap: 120, Per: 120, Period: time.Minute},
+		KindSvcReg:      {Cap: 30, Per: 30, Period: time.Minute},
 	}
 }

@@ -77,6 +77,7 @@ type NodeRevokeResult struct {
 	AlreadyRevoked bool
 	ServiceIDs     []string
 	ShareIDs       []string
+	TempShareIDs   []string
 }
 
 // EnrollNode 落库一台自助节点。
@@ -332,12 +333,23 @@ func revokeNodeCleanupTx(ctx context.Context, tx *sql.Tx, nodeID, actorUID strin
 	}
 
 	// grants:撤销资源指向该节点服务/共享的未撤销授权。
+	// shares.id 已包含 "share:" 前缀(ShareID),避免双拼 "share:share:..."。
 	resources := make([]string, 0, len(res.ServiceIDs)+len(res.ShareIDs))
+	seenRes := make(map[string]bool, len(res.ServiceIDs)+len(res.ShareIDs))
+	addRes := func(r string) {
+		if r != "" && !seenRes[r] {
+			seenRes[r] = true
+			resources = append(resources, r)
+		}
+	}
 	for _, sid := range res.ServiceIDs {
-		resources = append(resources, "svc:"+sid)
+		addRes("svc:" + sid)
 	}
 	for _, shid := range res.ShareIDs {
-		resources = append(resources, "share:"+shid)
+		addRes(shid)
+		if !strings.HasPrefix(shid, "share:") {
+			addRes("share:" + shid)
+		}
 	}
 	if len(resources) > 0 {
 		args := make([]any, 0, len(resources)+1)
@@ -353,18 +365,54 @@ func revokeNodeCleanupTx(ctx context.Context, tx *sql.Tx, nodeID, actorUID strin
 		}
 	}
 
-	// temp_shares:按 service_id 撤销未撤销临时分享。
+	// temp_shares & temp_sessions:按 service_id 收集并级联撤销。
 	if len(res.ServiceIDs) > 0 {
-		args := make([]any, 0, len(res.ServiceIDs)+1)
-		args = append(args, now)
+		selArgs := make([]any, 0, len(res.ServiceIDs))
 		for _, sid := range res.ServiceIDs {
-			args = append(args, sid)
+			selArgs = append(selArgs, sid)
 		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE temp_shares SET revoked=1, revoked_at=?, revoked_reason='node_revoked'
-			 WHERE revoked=0 AND service_id IN (`+nodePlaceholders(len(res.ServiceIDs))+`)`,
-			args...); err != nil {
-			return res, fmt.Errorf("store: 撤销节点临时分享(%s): %w", nodeID, err)
+		trows, err := tx.QueryContext(ctx,
+			`SELECT id FROM temp_shares WHERE revoked=0 AND service_id IN (`+nodePlaceholders(len(res.ServiceIDs))+`)`,
+			selArgs...)
+		if err != nil {
+			return res, fmt.Errorf("store: 列节点临时分享(%s): %w", nodeID, err)
+		}
+		for trows.Next() {
+			var tid string
+			if err := trows.Scan(&tid); err != nil {
+				trows.Close()
+				return res, err
+			}
+			res.TempShareIDs = append(res.TempShareIDs, tid)
+		}
+		if err := trows.Err(); err != nil {
+			trows.Close()
+			return res, fmt.Errorf("store: 遍历节点临时分享(%s): %w", nodeID, err)
+		}
+		trows.Close()
+		if len(res.TempShareIDs) > 0 {
+			tsArgs := make([]any, 0, len(res.TempShareIDs)+2)
+			tsArgs = append(tsArgs, now, nullStr(actorUID))
+			for _, tid := range res.TempShareIDs {
+				tsArgs = append(tsArgs, tid)
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE temp_shares SET revoked=1, revoked_at=?, revoked_by=?, revoked_reason='node_revoked'
+				 WHERE revoked=0 AND id IN (`+nodePlaceholders(len(res.TempShareIDs))+`)`,
+				tsArgs...); err != nil {
+				return res, fmt.Errorf("store: 撤销节点临时分享(%s): %w", nodeID, err)
+			}
+			sessArgs := make([]any, 0, len(res.TempShareIDs)+1)
+			sessArgs = append(sessArgs, now)
+			for _, tid := range res.TempShareIDs {
+				sessArgs = append(sessArgs, tid)
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE temp_sessions SET revoked=1, revoked_at=?
+				 WHERE revoked=0 AND share_id IN (`+nodePlaceholders(len(res.TempShareIDs))+`)`,
+				sessArgs...); err != nil {
+				return res, fmt.Errorf("store: 撤销节点临时会话(%s): %w", nodeID, err)
+			}
 		}
 	}
 	return res, nil

@@ -49,7 +49,16 @@ type Config struct {
 	// 无 Origin 头,不受影响);支持单个元素 "*" 表示全放;桌面壳 WebView 的
 	// Origin 形如 http://wails.localhost 或 wails://wails,需显式列入。
 	AllowedOrigins []string `json:"allowed_origins"`
-	DataDir        string   `json:"data_dir"`   // 数据根目录:imtree.db、blobs/、pki/、thumbs/ 均在其下
+	// TrustedProxies 可信反向代理 IP/CIDR 白名单(默认空=不信任任何转发头)。
+	TrustedProxies []string `json:"trusted_proxies,omitempty"`
+	// PublicURL 主站外部基地址(用于生成 /s#ticket 分享链接,防 Host 头注入)。
+	PublicURL string `json:"public_url,omitempty"`
+	// ProxyPublicURL /proxy/ 隔离域外部基地址(如 https://proxy.example.com)。
+	// 非空时主站拒绝直接核销浏览器临时代理 cookie,并仅在该 Host 提供 /proxy/ 与 /s/proxy。
+	ProxyPublicURL string `json:"proxy_public_url,omitempty"`
+	// ProxyListenAddr 可选独立 HTTPS 代理监听地址(仅挂载 /proxy/、/s/proxy 及临时核销/停止端点)。
+	ProxyListenAddr string `json:"proxy_listen_addr,omitempty"`
+	DataDir         string `json:"data_dir"`   // 数据根目录:imtree.db、blobs/、pki/、thumbs/ 均在其下
 	SchemaDir      string   `json:"schema_dir"` // DDL 目录(db/schema.sql+schema_fts5.sql)
 	Disk           Disk     `json:"disk"`       // PARAMS Q14 水位
 	Files          Files    `json:"files"`      // PARAMS Q4/Q13/DESIGN §4

@@ -887,6 +887,9 @@ func (h *Handler) download(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	defer f.Close()
 	w.Header().Set("ETag", `"`+row.SHA256+`"`)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Disposition", "attachment")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	// 审计(Q9:下载=资源离开服务端,安全事件必录)。属主与「已挂接文件的会话
 	// 成员」都会落一行,actor=实际请求者(非属主时即是越权可观测面)。
 	h.auditOp(uid, ActionFileDownload, "file:"+id, true)

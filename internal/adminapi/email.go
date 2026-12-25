@@ -57,7 +57,7 @@ func (h *Handler) allowEmailCode(r *http.Request, targetEmail string) (bool, int
 	if h.limiter == nil {
 		return true, 0
 	}
-	if ok, afterMs := h.limiter.Allow(ratelimit.KindEmailCodeIP, "ecip:"+peerHost(r.RemoteAddr)); !ok {
+	if ok, afterMs := h.limiter.Allow(ratelimit.KindEmailCodeIP, "ecip:"+h.clientIP(r)); !ok {
 		return false, afterMs
 	}
 	return h.limiter.Allow(ratelimit.KindEmailCode, "ec:"+targetEmail)

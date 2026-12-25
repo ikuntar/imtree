@@ -74,3 +74,26 @@ func (s *Service) TouchDevice(ctx context.Context, userID, deviceID string) erro
 		return err
 	})
 }
+
+// BindDevicePubkey 更新设备绑定的 cnf 公钥指纹(空串表示清除绑定)。
+func (s *Service) BindDevicePubkey(ctx context.Context, userID, deviceID, cnfPubkey string) error {
+	return s.store.InTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE devices SET cnf_pubkey=? WHERE user_id=? AND id=?`,
+			cnfPubkey, userID, deviceID)
+		return err
+	})
+}
+
+// GetDevicePubkey 读取设备绑定的 cnf 公钥指纹;行不存在返回空串。
+func (s *Service) GetDevicePubkey(ctx context.Context, userID, deviceID string) (string, error) {
+	var pk string
+	err := s.store.QueryRow(ctx, `SELECT COALESCE(cnf_pubkey,'') FROM devices WHERE user_id=? AND id=?`,
+		userID, deviceID).Scan(&pk)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", newErr(ErrCodeInternal, "查设备公钥: %v", err)
+	}
+	return pk, nil
+}

@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -391,6 +392,25 @@ func (srv *Server) handleGrpAdd(sess *Session, f *frame.Frame) {
 	srv.notifyGroupChange(conv, uid, sess)
 }
 
+type convMemberTempRevoker interface {
+	RevokeTempSharesForConvMember(ctx context.Context, convID, userID, reason string, now int64) ([]string, error)
+}
+
+func (srv *Server) revokeConvMemberTempShares(convID, targetUser, reason string) {
+	if srv.store != nil {
+		if r, ok := srv.store.(convMemberTempRevoker); ok {
+			if ids, err := r.RevokeTempSharesForConvMember(context.Background(), convID, targetUser, reason, time.Now().Unix()); err == nil {
+				for _, sid := range ids {
+					srv.CloseByShare(sid)
+				}
+			}
+		}
+	}
+	if srv.temp != nil {
+		srv.temp.InvalidateIssuer(targetUser)
+	}
+}
+
 // handleGrpKick 群踢人(0x22):仅 conv 创建者/owner 可踢;p2p 会话拒;目标须为成员。
 func (srv *Server) handleGrpKick(sess *Session, f *frame.Frame) {
 	var p frame.GrpKickPayload
@@ -424,6 +444,7 @@ func (srv *Server) handleGrpKick(sess *Session, f *frame.Frame) {
 		srv.enqueueInternalErr(sess, f, err)
 		return
 	}
+	srv.revokeConvMemberTempShares(conv, *p.UserID, "conv_member_kicked")
 	sess.Enqueue(ackFrame(f.RID, nil))
 	srv.notifyGroupChange(conv, uid, sess)
 }
@@ -464,6 +485,7 @@ func (srv *Server) handleGrpLeave(sess *Session, f *frame.Frame) {
 		srv.enqueueInternalErr(sess, f, err)
 		return
 	}
+	srv.revokeConvMemberTempShares(conv, uid, "conv_member_left")
 	sess.Enqueue(ackFrame(f.RID, nil))
 	srv.notifyGroupChange(conv, uid, sess)
 }

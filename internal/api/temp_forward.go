@@ -23,9 +23,17 @@ type TempForwardStore interface {
 	TempForwardGrantStillValid(ctx context.Context, grantID, issuer, serviceID string, now int64) (bool, error)
 }
 
+const (
+	// maxTempCacheEntries 临时授权缓存条目上限(防无界增长)。
+	maxTempCacheEntries = 4096
+	// tempForwardRevalidateSecs 通过 forward grant 签发的临时分享缓存短 TTL 复验间隔(秒)。
+	tempForwardRevalidateSecs int64 = 10
+)
+
 type tempCacheEntry struct {
-	auth store.TempAuthEntry
-	key  string
+	auth     store.TempAuthEntry
+	key      string
+	cachedAt int64
 }
 
 // TempForwardAuthorizer 进程内授权缓存（读多写少；撤销事件同步失效）。
@@ -116,13 +124,22 @@ func (a *TempForwardAuthorizer) validateForward(ctx context.Context, e store.Tem
 }
 
 func (a *TempForwardAuthorizer) get(key, owner, serviceID string) (store.TempAuthEntry, bool) {
+	now := a.now().Unix()
 	a.mu.RLock()
 	ce, ok := a.m[key]
 	a.mu.RUnlock()
 	if !ok {
 		return store.TempAuthEntry{}, false
 	}
-	if ce.auth.SessionExpiresAt <= a.now().Unix() || ce.auth.ShareExpiresAt <= a.now().Unix() {
+	if ce.auth.SessionExpiresAt <= now || ce.auth.ShareExpiresAt <= now {
+		a.mu.Lock()
+		delete(a.m, key)
+		a.mu.Unlock()
+		return store.TempAuthEntry{}, false
+	}
+	// 通过 forward grant(含 conv: 群转发权)签发的临时分享按短 TTL 回源复验,
+	// 确保退群/撤销即使绕过缓存钩子也能在几秒内生效。
+	if ce.auth.ForwardGrantID != "" && now-ce.cachedAt > tempForwardRevalidateSecs {
 		a.mu.Lock()
 		delete(a.m, key)
 		a.mu.Unlock()
@@ -136,8 +153,41 @@ func (a *TempForwardAuthorizer) get(key, owner, serviceID string) (store.TempAut
 }
 
 func (a *TempForwardAuthorizer) put(key string, e store.TempAuthEntry) {
+	now := a.now().Unix()
 	a.mu.Lock()
-	a.m[key] = tempCacheEntry{auth: e, key: key}
+	if len(a.m) >= maxTempCacheEntries {
+		// 先清理过期项;若仍满则淘汰最老 cachedAt 的条目。
+		var oldestKey string
+		var oldestAt int64
+		for k, ce := range a.m {
+			if ce.auth.SessionExpiresAt <= now || ce.auth.ShareExpiresAt <= now {
+				delete(a.m, k)
+				continue
+			}
+			if oldestKey == "" || ce.cachedAt < oldestAt {
+				oldestKey, oldestAt = k, ce.cachedAt
+			}
+		}
+		if len(a.m) >= maxTempCacheEntries && oldestKey != "" {
+			delete(a.m, oldestKey)
+		}
+	}
+	a.m[key] = tempCacheEntry{auth: e, key: key, cachedAt: now}
+	a.mu.Unlock()
+}
+
+// InvalidateIssuer 删除某签发者用户(剥离 user: 前缀)的全部缓存条目。
+func (a *TempForwardAuthorizer) InvalidateIssuer(userID string) {
+	if a == nil || userID == "" {
+		return
+	}
+	bare := ownerBare(userID)
+	a.mu.Lock()
+	for k, e := range a.m {
+		if e.auth.IssuerUserID == bare {
+			delete(a.m, k)
+		}
+	}
 	a.mu.Unlock()
 }
 
@@ -232,33 +282,41 @@ func (r *streamRouter) closeByShare(shareID string) {
 	}
 	r.mu.Lock()
 	var (
-		released []string
-		internal []sinkNote
+		released      []string
+		releasedProxy []string
+		internal      []sinkNote
 	)
 	for id, b := range r.byStream {
 		if b.shareID != shareID {
 			continue
 		}
-		fr := closeFrameFor(id, ErrScopeDenied, "temp share revoked")
+		provSID := b.provStreamID
+		if provSID == "" {
+			provSID = id
+		}
 		switch {
 		case b.client == nil:
 			if b.sink != nil {
-				internal = append(internal, sinkNote{streamID: id, sink: b.sink})
+				internal = append(internal, sinkNote{streamID: provSID, sink: b.sink})
 			}
-		case b.client != nil:
-			if b.client != nil {
-				b.client.Enqueue(fr)
-			}
+		default:
+			b.client.Enqueue(closeFrameFor(b.streamID, ErrScopeDenied, "temp share revoked"))
 			if b.provider.Send != nil {
-				b.provider.Send(fr)
+				b.provider.Send(closeFrameFor(provSID, ErrScopeDenied, "temp share revoked"))
 			}
 			released = append(released, b.client.UserID())
+		}
+		if b.proxySlotOwner != "" {
+			releasedProxy = append(releasedProxy, b.proxySlotOwner)
 		}
 		r.unbindLocked(id)
 	}
 	r.mu.Unlock()
 	for _, n := range internal {
 		n.sink(closeFrameFor(n.streamID, ErrScopeDenied, "temp share revoked"))
+	}
+	for _, po := range releasedProxy {
+		r.releaseProxySlot(po)
 	}
 	for _, uid := range released {
 		r.releaseSlot(uid)

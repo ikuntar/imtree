@@ -134,12 +134,21 @@ func (srv *Server) ServeConn(conn Conn) *Session {
 		if !authed && time.Now().After(authDeadline) {
 			return sess
 		}
+		if authed && sess.IsExpired(time.Now()) {
+			sess.closeAfterFlush(errFromCode(ErrTokenExpired, "会话凭证已过期,请重新认证(§3.1)", 0))
+			return sess
+		}
 		// 每帧前设读 deadline(3×heartbeat_interval,slowloris/半开防护);未鉴权时
-		// 额外受 authDeadline(15s)封顶。连接不支持截止期能力(测试假连接)则跳过。
+		// 额外受 authDeadline(15s)封顶;已鉴权时额外受凭证到期时间封顶。
 		if dc, ok := conn.(deadlineConn); ok {
 			dl := time.Now().Add(readTimeout())
 			if !authed && authDeadline.Before(dl) {
 				dl = authDeadline
+			}
+			if authed {
+				if exp := sess.ExpiresAt(); !exp.IsZero() && exp.Before(dl) {
+					dl = exp
+				}
 			}
 			_ = dc.SetReadDeadline(dl)
 		}
@@ -153,6 +162,10 @@ func (srv *Server) ServeConn(conn Conn) *Session {
 			f, err = frame.ReadFrameLimit(conn, frame.PreAuthMaxFrameBytes)
 		}
 		if err != nil {
+			if authed && sess.IsExpired(time.Now()) {
+				sess.closeAfterFlush(errFromCode(ErrTokenExpired, "会话凭证已过期,请重新认证(§3.1)", 0))
+				return sess
+			}
 			if err != io.EOF {
 				// §7:坏帧/超限 → 回 ERR 后断连;帧头版本不符 → 只断连不回 ERR
 				// (2026-10-16 勘误,见 failFrame 注释)。
@@ -244,6 +257,10 @@ func (srv *Server) dispatch(sess *Session, f *frame.Frame) {
 			"§3.2:AUTH 成功前禁止发送其他帧", f.RID))
 		return
 	}
+	if sess.IsExpired(time.Now()) {
+		sess.closeAfterFlush(errFromCode(ErrTokenExpired, "会话凭证已过期,请重新认证(§3.1)", f.RID))
+		return
+	}
 	if sess.IsAgent() {
 		switch f.Type {
 		case frame.TypeMsg, frame.TypePull, frame.TypeNote:
@@ -261,6 +278,15 @@ func (srv *Server) dispatch(sess *Session, f *frame.Frame) {
 			return
 		}
 	}
+	if sess.IsNodeCertAuth() {
+		switch f.Type {
+		case frame.TypeSvcReg, frame.TypeLanAuthReq, frame.TypeData, frame.TypeClose,
+			frame.TypeAck, frame.TypeErr, frame.TypePing, frame.TypePong:
+		default:
+			sess.Enqueue(errFromCode(ErrScopeDenied, "节点会话仅允许节点与流控制帧", f.RID))
+			return
+		}
+	}
 	switch f.Type {
 	case frame.TypeMsg:
 		// 限速闸(接线①):分发前 Allow(KindMsg, sess.UserID());拒绝→
@@ -274,8 +300,22 @@ func (srv *Server) dispatch(sess *Session, f *frame.Frame) {
 		}
 		srv.handleMsg(sess, f)
 	case frame.TypePull:
+		if srv.limiter != nil {
+			if ok, afterMs := srv.limiter.Allow(ratelimit.KindCtrl, sess.UserID()); !ok {
+				sess.Enqueue(errFromCodeAfter(ErrRateLimitedCode,
+					"控制请求超配额,按 after_ms 退避重试(§7)", f.RID, afterMs))
+				return
+			}
+		}
 		srv.handlePull(sess, f)
 	case frame.TypeNote:
+		if srv.limiter != nil {
+			if ok, afterMs := srv.limiter.Allow(ratelimit.KindCtrl, sess.UserID()); !ok {
+				sess.Enqueue(errFromCodeAfter(ErrRateLimitedCode,
+					"控制请求超配额,按 after_ms 退避重试(§7)", f.RID, afterMs))
+				return
+			}
+		}
 		srv.handleNote(sess, f)
 	case frame.TypeGrpAdd:
 		srv.handleGrpAdd(sess, f)
@@ -286,14 +326,44 @@ func (srv *Server) dispatch(sess *Session, f *frame.Frame) {
 	case frame.TypePing:
 		srv.handlePing(sess, f)
 	case frame.TypeStreamOpen:
+		if srv.limiter != nil {
+			if ok, afterMs := srv.limiter.Allow(ratelimit.KindCtrl, sess.UserID()); !ok {
+				sess.Enqueue(errFromCodeAfter(ErrRateLimitedCode,
+					"开流请求超配额,按 after_ms 退避重试(§7)", f.RID, afterMs))
+				return
+			}
+		}
 		srv.handleStreamOpen(sess, f)
 	case frame.TypeClose:
 		srv.handleStreamClose(sess, f)
 	case frame.TypeSvcReg:
+		if srv.limiter != nil {
+			if ok, afterMs := srv.limiter.Allow(ratelimit.KindSvcReg, sess.UserID()); !ok {
+				sess.Enqueue(errFromCodeAfter(ErrRateLimitedCode,
+					"服务注册超配额,按 after_ms 退避重试(§7)", f.RID, afterMs))
+				return
+			}
+		}
 		srv.handleSvcReg(sess, f)
 	case frame.TypeSvcList:
+		if srv.limiter != nil {
+			if ok, afterMs := srv.limiter.Allow(ratelimit.KindCtrl, sess.UserID()); !ok {
+				sess.Enqueue(errFromCodeAfter(ErrRateLimitedCode,
+					"服务列表请求超配额,按 after_ms 退避重试(§7)", f.RID, afterMs))
+				return
+			}
+		}
 		srv.handleSvcList(sess, f)
 	case frame.TypeLanAuthReq:
+		if srv.limiter != nil {
+			if ok, _ := srv.limiter.Allow(ratelimit.KindCtrl, sess.UserID()); !ok {
+				okFalse := false
+				sess.Enqueue(frame.MustJSONFrame(frame.TypeLanAuthResp, f.RID, frame.LanAuthRespPayload{
+					OK: &okFalse, Code: ErrRateLimitedCode, Message: "请求过于频繁",
+				}))
+				return
+			}
+		}
 		srv.handleLanAuthReq(sess, f)
 	case frame.TypeLanAuthResp:
 		// S→node 帧:节点不会发给服务端;按未知帧容忍(计数、不断连、不回错)。
@@ -467,13 +537,18 @@ func (srv *Server) finishAuth(sess *Session, p *frame.AuthPayload, res *Authenti
 		// 已认证:actor=user:<uid>(schema 语义,Q9)。
 		srv.auditLogin(audit.UserActor(res.UserID), ActionLoginOk)
 	}
+	devID := *p.DeviceID
+	if res.DeviceID != "" {
+		devID = res.DeviceID
+	}
 	sess.setAgentScopes(res.IsAgent, res.Scopes)
-	sess.markAuthed(res.UserID, *p.DeviceID, res.DevicePubkey)
+	sess.setExpiresAt(res.ExpiresAt)
+	sess.markAuthed(res.UserID, devID, res.DevicePubkey)
 	if rlc, ok := sess.conn.(readLimitConn); ok {
 		rlc.SetReadLimit(int64(frame.MaxFrameBytes) + 64)
 	}
 	srv.registry.Add(sess)
-	if old := srv.registry.attachDevice(*p.DeviceID, sess); old != nil {
+	if old := srv.registry.attachDevice(devID, sess); old != nil {
 		// 顶号:旧连接收 ERR_SESSION_SUPERSEDED 后被服务端关闭(§3.4;
 		// closeAfter = 先入队帧再调度关闭,保证帧写在线上)。
 		old.closeAfter(errFromCode(ErrSessionSuperseded, "同 device_id 新会话接管(§3.4)", 0))

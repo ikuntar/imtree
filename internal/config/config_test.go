@@ -742,3 +742,49 @@ func TestConfigValidateMailLimits(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigSecurityFields(t *testing.T) {
+	clearMailEnv(t)
+	t.Setenv("IMTREE_DATA_DIR", t.TempDir())
+	t.Setenv("IMTREE_TRUSTED_PROXIES", "127.0.0.1, 10.0.0.0/8")
+	t.Setenv("IMTREE_PUBLIC_URL", "https://im.example.com/")
+	t.Setenv("IMTREE_PROXY_PUBLIC_URL", "https://proxy.example.com/")
+	t.Setenv("IMTREE_PROXY_LISTEN_ADDR", "127.0.0.1:8446")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load 应成功: %v", err)
+	}
+	if len(cfg.TrustedProxies) != 2 || cfg.TrustedProxies[0] != "127.0.0.1" || cfg.TrustedProxies[1] != "10.0.0.0/8" {
+		t.Fatalf("TrustedProxies = %#v", cfg.TrustedProxies)
+	}
+	if cfg.PublicURL != "https://im.example.com" {
+		t.Fatalf("PublicURL = %q, want trailing slash trimmed", cfg.PublicURL)
+	}
+	if cfg.ProxyPublicURL != "https://proxy.example.com" {
+		t.Fatalf("ProxyPublicURL = %q, want trailing slash trimmed", cfg.ProxyPublicURL)
+	}
+	if cfg.ProxyListenAddr != "127.0.0.1:8446" {
+		t.Fatalf("ProxyListenAddr = %q", cfg.ProxyListenAddr)
+	}
+
+	badCases := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"invalid trusted_proxies", func(c *Config) { c.TrustedProxies = []string{"bad-cidr/99"} }},
+		{"public_url ftp scheme", func(c *Config) { c.PublicURL = "ftp://example.com" }},
+		{"public_url userinfo", func(c *Config) { c.PublicURL = "https://user:pass@example.com" }},
+		{"proxy_public_url query", func(c *Config) { c.ProxyPublicURL = "https://proxy.example.com?a=1" }},
+		{"proxy_public_url fragment", func(c *Config) { c.ProxyPublicURL = "https://proxy.example.com#x" }},
+		{"proxy_listen_addr space", func(c *Config) { c.ProxyListenAddr = "127.0.0.1: 8446" }},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Default()
+			tc.mutate(c)
+			if err := c.Validate(); err == nil {
+				t.Fatalf("%s: expected Validate error", tc.name)
+			}
+		})
+	}
+}

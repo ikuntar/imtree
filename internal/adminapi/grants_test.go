@@ -269,4 +269,8 @@ func TestConvGrantSharingEndpoints(t *testing.T) {
 	if !found {
 		t.Fatalf("「我签发的」应含已撤 conv 行:%s", rec.Body.String())
 	}
+	// L-5: 用户级服务授权禁止 kind="acl" (永久授权)。
+	if code, out := post(`{"resource":"svc:node:echo","principal":"user:u-bob","kind":"acl"}`); code != http.StatusBadRequest {
+		t.Fatalf("user svc kind=acl 应 400,实际 %d %+v", code, out)
+	}
 }

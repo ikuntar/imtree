@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -396,4 +397,93 @@ func TestAuthenticateEmailCodeRejects(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestAuthAccessAndRefreshDeviceBinding H-2 + L-5 回归:
+// 1. access_token 与 refresh 携带不匹配 device_id 均返回 ERR_DEVICE_MISMATCH 且不消耗 refresh;
+// 2. L1 登录写入 DevicePubkey,后续 access_token 复用保持该公钥,口令登录清空该公钥。
+func TestAuthAccessAndRefreshDeviceBinding(t *testing.T) {
+	a, db := newRealAuthAdapter(t)
+	seedAuthUser(t, db, "u-dev", "devuser", "dev@example.com", "dev-secret", 0)
+	ctx := context.Background()
+
+	// Create and redeem L1 code with Ed25519 proof.
+	l1Code, _, err := a.Svc.CreateL1Code(ctx, "u-dev", 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := base64url(pub)
+	devA := "dev-A"
+	msg := "imtree-proof-v1|" + auth.HashCode(l1Code) + "|" + devA
+	sigB64 := base64url(ed25519.Sign(priv, []byte(msg)))
+	mL1 := "l1_token"
+	l1Res, err := a.Authenticate("l1_token", &frame.AuthPayload{
+		Method: &mL1, Token: l1Code, DeviceID: &devA,
+		Proof: &frame.AuthProof{Pubkey: pubB64, Sig: sigB64},
+	})
+	if err != nil {
+		t.Fatalf("L1 login failed: %v", err)
+	}
+	if l1Res.DevicePubkey == "" {
+		t.Fatal("L1 login should populate DevicePubkey")
+	}
+	if l1Res.DeviceID != devA {
+		t.Fatalf("DeviceID = %q, want %q", l1Res.DeviceID, devA)
+	}
+
+	// Wrong device_id with access_token -> ERR_DEVICE_MISMATCH.
+	mTok := "access_token"
+	devGhost := "dev-ghost"
+	if _, err := a.Authenticate("access_token", &frame.AuthPayload{
+		Method: &mTok, Token: l1Res.OK.AccessToken, DeviceID: &devGhost,
+	}); auth.CodeOf(err) != auth.ErrCodeDeviceMismatch {
+		t.Fatalf("access_token mismatch expected ERR_DEVICE_MISMATCH, got %v", err)
+	}
+
+	// Matching device_id with access_token -> succeeds and preserves DevicePubkey.
+	okRes, err := a.Authenticate("access_token", &frame.AuthPayload{
+		Method: &mTok, Token: l1Res.OK.AccessToken, DeviceID: &devA,
+	})
+	if err != nil {
+		t.Fatalf("access_token match failed: %v", err)
+	}
+	if okRes.DevicePubkey != l1Res.DevicePubkey || okRes.DeviceID != devA {
+		t.Fatalf("access_token should preserve DevicePubkey/DeviceID: got %+v vs %+v", okRes, l1Res)
+	}
+
+	// Wrong device_id with refresh_token -> ERR_DEVICE_MISMATCH and refresh NOT rotated.
+	if _, err := a.Authenticate("access_token", &frame.AuthPayload{
+		Method: &mTok, Token: l1Res.OK.RefreshToken, DeviceID: &devGhost,
+	}); auth.CodeOf(err) != auth.ErrCodeDeviceMismatch {
+		t.Fatalf("refresh_token mismatch expected ERR_DEVICE_MISMATCH, got %v", err)
+	}
+	rotRes, err := a.Authenticate("access_token", &frame.AuthPayload{
+		Method: &mTok, Token: l1Res.OK.RefreshToken, DeviceID: &devA,
+	})
+	if err != nil {
+		t.Fatalf("refresh_token should remain usable after mismatch rejection: %v", err)
+	}
+	if rotRes.DevicePubkey != l1Res.DevicePubkey {
+		t.Fatalf("rotated session should preserve DevicePubkey, got %q", rotRes.DevicePubkey)
+	}
+
+	// Password login on same device clears prior L1 DevicePubkey binding.
+	mPW := "password"
+	pwRes, err := a.Authenticate("password", &frame.AuthPayload{
+		Method: &mPW, Identifier: "devuser", Password: "dev-secret", DeviceID: &devA,
+	})
+	if err != nil {
+		t.Fatalf("password login failed: %v", err)
+	}
+	if pwRes.DevicePubkey != "" {
+		t.Fatalf("password login should clear DevicePubkey, got %q", pwRes.DevicePubkey)
+	}
+}
+
+func base64url(b []byte) string {
+	return base64.RawURLEncoding.EncodeToString(b)
 }

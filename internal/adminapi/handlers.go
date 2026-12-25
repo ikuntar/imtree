@@ -19,6 +19,7 @@ import (
 
 	"imtree/internal/audit"
 	"imtree/internal/auth"
+	"imtree/internal/httpx"
 	"imtree/internal/mail"
 	"imtree/internal/pki"
 	"imtree/internal/ratelimit"
@@ -119,7 +120,9 @@ type Handler struct {
 	tempShares    TempShareStore  // 持久面(nil=端点 503)
 	tempCloser    TempShareCloser // 活跃流关闭钩子(nil=只撤库)
 	tempAgent     TempAgentIssuer // App 临时 agent 凭证签发器
-	tempPublicURL TempPublicURLFunc
+	tempPublicURL  TempPublicURLFunc
+	tempProxyURL   string // /proxy/ 隔离域基地址(如 https://proxy.example.com)
+	trustedProxies *httpx.TrustedProxies
 	// 应用自助节点(2026-12-24;见 nodes.go / WithNodeEnroll)
 	nodes      NodeEnrollStore
 	nodeCA     *pki.CA

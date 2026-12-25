@@ -168,12 +168,15 @@ func TestRevokeEnrolledNodeCleanup(t *testing.T) {
 			VALUES('share:a1:docs','a1','docs','/srv/docs','dir','u1',1)`,
 		`INSERT INTO grants(id,principal,resource,perm,exp,jti,kind,revoked,issued_at)
 			VALUES('g1','user:u2','svc:svc1','svc:connect',0,'j1','acl',0,1),
-			       ('g2','user:u2','share:share:a1:docs','dav:mount',0,'j2','acl',0,1),
+			       ('g2','user:u2','share:a1:docs','dav:mount',0,'j2','acl',0,1),
 			       ('g3','user:u2','svc:other','svc:connect',0,'j3','acl',0,1)`,
 		`INSERT INTO temp_shares(id,issuer_user_id,service_owner_user_id,service_id,
 			ticket_hash,mode,expires_at,created_at)
 			VALUES('ts1','u1','u1','svc1','hash1','browser',100,1),
 			       ('ts2','u1','u1','other','hash2','browser',100,1)`,
+		`INSERT INTO temp_sessions(id,share_id,kind,token_hash,expires_at,revoked,created_at)
+			VALUES('sess1','ts1','browser','tok1',100,0,1),
+			       ('sess2','ts2','browser','tok2',100,0,1)`,
 	}
 	for _, s := range stmts {
 		if _, err := db.ExecRaw(ctx, s); err != nil {
@@ -193,7 +196,8 @@ func TestRevokeEnrolledNodeCleanup(t *testing.T) {
 		t.Fatalf("revoke a1: %v", err)
 	}
 	if res.AlreadyRevoked || len(res.ServiceIDs) != 1 || res.ServiceIDs[0] != "svc1" ||
-		len(res.ShareIDs) != 1 || res.ShareIDs[0] != "share:a1:docs" {
+		len(res.ShareIDs) != 1 || res.ShareIDs[0] != "share:a1:docs" ||
+		len(res.TempShareIDs) != 1 || res.TempShareIDs[0] != "ts1" {
 		t.Fatalf("吊销结果不符: %+v", res)
 	}
 	// 墓碑行仍在且登记吊销信息。
@@ -245,6 +249,18 @@ func TestRevokeEnrolledNodeCleanup(t *testing.T) {
 		}
 		if rev != c.revoked {
 			t.Fatalf("temp_shares %s revoked=%d,期望 %d", c.id, rev, c.revoked)
+		}
+	}
+	for _, c := range []struct {
+		id      string
+		revoked int
+	}{{"sess1", 1}, {"sess2", 0}} {
+		var rev int
+		if err := db.QueryRow(ctx, `SELECT revoked FROM temp_sessions WHERE id=?`, c.id).Scan(&rev); err != nil {
+			t.Fatal(err)
+		}
+		if rev != c.revoked {
+			t.Fatalf("temp_sessions %s revoked=%d,期望 %d", c.id, rev, c.revoked)
 		}
 	}
 	// 幂等:二次吊销返回 AlreadyRevoked。
