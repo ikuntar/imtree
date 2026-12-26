@@ -28,3 +28,29 @@ rec_*.sh
 /imtree-cli
 /imtree-node
 /imtree-certgen
+
+# 证书/私钥/签名材料
+*.pem
+*.p12
+*.pfx
+
+# 数据库/日志/备份/转储
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.db-journal
+*.bak
+*.tmp
+/backup/
+/backups/
+
+# 安装包/动态库
+*.apk
+*.aab
+*.exe
+*.so
+
+# 本地交接/草稿文档
+/BACKEND-HANDOFF-*.md
