@@ -660,18 +660,20 @@ func TestAdminMailQuotasAndFailureRollback(t *testing.T) {
 		t.Fatalf("inv1 #3 expected 429, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 3. 软降级 (sent=3 >= 5*60%=3): login 无论存在/不存在统一 503; register & change_password 仍 200
+	// 3. 软阈值只统计 login 自身用量:前三封是 change_password/register,不应把
+	// login 推过 80% 软阈值(新口径 A-02),存在/不存在邮箱统一 200(防枚举)。
 	for _, em := range []string{"admin@ok.test", "ghost@ok.test"} {
-		if rec = env.do(http.MethodPost, "/v1/auth/email-code", map[string]any{"email": em, "purpose": "login"}, ""); rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("soft degraded login (%s) expected 503, got %d %s", em, rec.Code, rec.Body.String())
+		if rec = env.do(http.MethodPost, "/v1/auth/email-code", map[string]any{"email": em, "purpose": "login"}, ""); rec.Code != http.StatusOK {
+			t.Fatalf("non-login usage must not soft-degrade login (%s), got %d %s", em, rec.Code, rec.Body.String())
 		}
 	}
 	if rec = env.do(http.MethodPost, "/v1/auth/email-code", map[string]any{"email": "d@ok.test", "purpose": "register", "invite_code": inv2}, ""); rec.Code != 200 {
 		t.Fatalf("soft degraded register expected 200, got %d %s", rec.Code, rec.Body.String())
 	}
+	// 4 封已发出 + 1 封新 pending = 5 == daily_limit,硬顶已到:change_password 也 503
 	env.setClock(env.now.Add(2 * time.Minute))
-	if rec = env.do(http.MethodPost, "/v1/account/email-code", map[string]any{"purpose": "change_password"}, adminTok); rec.Code != 200 {
-		t.Fatalf("soft degraded change_password expected 200, got %d %s", rec.Code, rec.Body.String())
+	if rec = env.do(http.MethodPost, "/v1/account/email-code", map[string]any{"purpose": "change_password"}, adminTok); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("hard limit change_password expected 503, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 4. 全局硬顶 (sent=5 == daily_limit): 所有发码统一 503

@@ -9,6 +9,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -70,6 +71,17 @@ type Server struct {
 	requireNodeMTLS bool
 	// pushNotifier 可选离线唤醒推送器(零成本 wake-only,永不含消息正文)。
 	pushNotifier PushNotifier
+	// 离线唤醒扇出队列(C-06):消息热路径只做非阻塞入队,成员查询/在线判定/
+	// 订阅过滤全部在单个后台 worker 内完成,不阻塞发送方连接。
+	pushOnce sync.Once
+	pushCh   chan pushNotifyTask
+}
+
+// pushNotifyTask 一次离线唤醒扇出任务(mentions 在入队前解析完,避免跨调用共享 head map)。
+type pushNotifyTask struct {
+	conv      string
+	sender    string
+	mentioned map[string]bool
 }
 
 // PushNotifier 离线唤醒推送抽象(*push.Dispatcher 天然满足)。

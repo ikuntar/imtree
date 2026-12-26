@@ -6,12 +6,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"imtree/internal/files"
 )
 
 func TestAdminOverviewAndUserQuota(t *testing.T) {
 	env := newEmailTestEnv(t, false)
 	env.h.storage = &StorageLimits{MaxFileBytes: 100 << 20, HardCapBytes: 4 << 30, DefaultQuota: 2 << 30}
 	env.h.onlineStatsFn = func() (int, int, int) { return 3, 1, 2 }
+	env.h.diskStateFn = func() any { return &files.DiskState{} }
 	env.h.startedAt = time.Now().Add(-120 * time.Second)
 
 	adminUID := "u-admin-ov"
@@ -53,6 +56,10 @@ func TestAdminOverviewAndUserQuota(t *testing.T) {
 	if ov.Counts.UsersTotal < 2 || ov.Counts.SchemaVersion < 21 {
 		t.Fatalf("unexpected counts: %+v", ov.Counts)
 	}
+	// F-01:DiskState 必须序列化出 level,而不是 {}
+	if !strings.Contains(w.Body.String(), `"disk":{"level":"ok"}`) {
+		t.Fatalf("overview disk should serialize level, got %s", w.Body.String())
+	}
 
 	// 2. Default user detail shows quota_is_custom=false, effective=2GiB
 	w = do("GET", "/v1/admin/users/"+aliceUID, "")
@@ -66,10 +73,21 @@ func TestAdminOverviewAndUserQuota(t *testing.T) {
 		t.Fatalf("set 0 quota failed: %d %s", w.Code, w.Body.String())
 	}
 
-	// 4. Negative quota -> 400
+	// 4. Negative quota -> 400; {} / 缺字段 / 超上限 -> 400 且不重置既有配额
 	w = do("PUT", "/v1/admin/users/"+aliceUID+"/quota", `{"quota_bytes":-1}`)
 	if w.Code != 400 {
 		t.Fatalf("expected 400 for negative quota: %d %s", w.Code, w.Body.String())
+	}
+	for _, body := range []string{`{}`, `{"quota_bytes":1e30}`, `{"quota_bytes":"123"}`, `{"quota_bytes":1.5}`} {
+		w = do("PUT", "/v1/admin/users/"+aliceUID+"/quota", body)
+		if w.Code != 400 {
+			t.Fatalf("expected 400 for %s, got %d %s", body, w.Code, w.Body.String())
+		}
+	}
+	// 前面 0 配额仍应保持自定义,没有被 {} 静默重置
+	w = do("GET", "/v1/admin/users/"+aliceUID, "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"quota_is_custom":true`) {
+		t.Fatalf("{} must not reset quota: %d %s", w.Code, w.Body.String())
 	}
 
 	// 5. Reset to default -> quota_is_custom=false, effective=2GiB

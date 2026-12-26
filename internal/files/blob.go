@@ -173,15 +173,29 @@ func (b *blobStore) openMain(fileID string) (*os.File, error) {
 }
 
 // cloneMain 复制主对象到新 fileID(优先同盘硬链接,不支持时回落 tmp+rename 拷贝)。
-func (b *blobStore) cloneMain(srcID, dstID string) error {
+// checkBeforeCopy 在回退到真实拷贝前调用(水位检查:硬链接不新增磁盘占用,
+// 写保护档也允许 copy);失败时清理刚建的空目录(避免 inode 泄漏)。
+func (b *blobStore) cloneMain(srcID, dstID string, checkBeforeCopy func() error) error {
 	src := b.mainPath(srcID)
 	dst := b.mainPath(dstID)
 	dir := filepath.Join(b.baseDir, dstID)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(dir) // 仅空目录才成功
+		}
+	}()
 	if err := os.Link(src, dst); err == nil {
+		ok = true
 		return nil
+	}
+	if checkBeforeCopy != nil {
+		if err := checkBeforeCopy(); err != nil {
+			return err
+		}
 	}
 	in, err := os.Open(src)
 	if err != nil {
@@ -201,7 +215,11 @@ func (b *blobStore) cloneMain(srcID, dstID string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, dst)
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 // uploadState complete 失败时缓存的每片实测哈希(bad_chunks 定位用);

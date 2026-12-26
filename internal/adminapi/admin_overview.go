@@ -3,13 +3,19 @@ package adminapi
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"imtree/internal/audit"
 	"imtree/internal/backup"
 	"imtree/internal/store"
 )
+
+// maxAdminQuotaBytes 管理员设置用户配额的上限(1 PiB,防误填天文数字)。
+const maxAdminQuotaBytes = int64(1) << 50
 
 // OverviewStore 管理台概览/配额扩展存储接口(*store.DB 天然满足)。
 type OverviewStore interface {
@@ -58,10 +64,25 @@ func (h *Handler) adminOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := h.now()
-	counts, err := os.SystemOverviewCounts(r.Context(), now.Unix())
-	if err != nil {
-		writeErr(w, newErr(ErrInternal, "读取系统概览失败: %v", err))
-		return
+	// F-02:统计聚合走 5s 短 TTL 缓存,管理台轮询不再每次触发全表 COUNT/SUM;
+	// 统计失败由 store 显式返回(不再静默当 0)。
+	var counts store.OverviewCounts
+	h.ovMu.Lock()
+	cached := h.ovValid && now.Sub(h.ovAt) < 5*time.Second
+	if cached {
+		counts = h.ovCounts
+	}
+	h.ovMu.Unlock()
+	if !cached {
+		var err error
+		counts, err = os.SystemOverviewCounts(r.Context(), now.Unix())
+		if err != nil {
+			writeErr(w, newErr(ErrInternal, "读取系统概览失败: %v", err))
+			return
+		}
+		h.ovMu.Lock()
+		h.ovCounts, h.ovAt, h.ovValid = counts, now, true
+		h.ovMu.Unlock()
 	}
 	var usersOnline, agentsOnline, nodesOnline int
 	if h.onlineStatsFn != nil {
@@ -140,18 +161,41 @@ func (h *Handler) setAdminUserQuota(w http.ResponseWriter, r *http.Request, admi
 		writeErr(w, newErr(ErrInternal, "配额存储面未装配"))
 		return
 	}
+	// F-03:用 json.RawMessage 区分「字段缺失/{}」与「显式 null」:缺失→400,
+	// 只有显式 null 才恢复默认配额;负值/超限 400。
 	var req struct {
-		QuotaBytes *int64 `json:"quota_bytes"`
+		QuotaBytes json.RawMessage `json:"quota_bytes"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, newErr(CodeBadRequest, "无效 JSON: %v", err))
 		return
 	}
-	if req.QuotaBytes != nil && *req.QuotaBytes < 0 {
-		writeErr(w, newErr(CodeBadRequest, "quota_bytes 必须为 null 或非负整数"))
+	raw := strings.TrimSpace(string(req.QuotaBytes))
+	if raw == "" {
+		writeErr(w, newErr(CodeBadRequest, "缺少 quota_bytes 字段(须为 null 或非负整数)"))
 		return
 	}
-	found, err := os.SetUserQuota(r.Context(), targetUID, req.QuotaBytes)
+	var quotaPtr *int64
+	if raw != "null" {
+		var v int64
+		if err := json.Unmarshal(req.QuotaBytes, &v); err != nil {
+			writeErr(w, newErr(CodeBadRequest, "quota_bytes 必须为 null 或非负整数"))
+			return
+		}
+		if v < 0 {
+			writeErr(w, newErr(CodeBadRequest, "quota_bytes 必须为 null 或非负整数"))
+			return
+		}
+		if v > maxAdminQuotaBytes {
+			writeErr(w, newErr(CodeBadRequest, "quota_bytes 超过上限(%d)", maxAdminQuotaBytes))
+			return
+		}
+		quotaPtr = &v
+	}
+	// 记录变更前旧值(审计可追溯被替换/清除的配额)。
+	var oldRaw sql.NullString
+	_ = h.users.QueryRow(r.Context(), `SELECT quota_bytes FROM users WHERE id=?`, targetUID).Scan(&oldRaw)
+	found, err := os.SetUserQuota(r.Context(), targetUID, quotaPtr)
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "设置用户配额失败: %v", err))
 		return
@@ -160,15 +204,18 @@ func (h *Handler) setAdminUserQuota(w http.ResponseWriter, r *http.Request, admi
 		writeErr(w, newErr(ErrNotFound, "用户 %q 不存在", targetUID))
 		return
 	}
-	custom := req.QuotaBytes != nil
+	custom := quotaPtr != nil
 	var rawQuota int64
 	if custom {
-		rawQuota = *req.QuotaBytes
+		rawQuota = *quotaPtr
 	}
 	defQuota, effQuota := h.effectiveQuota(custom, rawQuota)
 	detail := map[string]any{"quota_is_custom": custom, "effective_quota_bytes": effQuota}
 	if custom {
 		detail["quota_bytes"] = rawQuota
+	}
+	if oldRaw.Valid && strings.TrimSpace(oldRaw.String) != "" {
+		detail["old_quota_bytes"] = oldRaw.String
 	}
 	h.auditOpDetail(adminUID, audit.ActionUserQuota, "user:"+targetUID, detail, true)
 	writeJSON(w, http.StatusOK, map[string]any{

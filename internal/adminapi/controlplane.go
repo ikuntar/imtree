@@ -112,11 +112,11 @@ type convJSON struct {
 	MembersRead  map[string]int64  `json:"members_read"`  // G-6:对端已读水位
 	MembersRoles map[string]string `json:"members_roles"` // 成员角色:user_id → owner|admin|member
 	MaxSeq       int64             `json:"max_seq"`
-	LastReadSeq int64            `json:"last_read_seq"`
-	UpdatedTs   int64            `json:"updated_ts"`
-	Rev         int64            `json:"rev"`     // 会话变更计数(第三批 #2)
-	MyRole      string           `json:"my_role"` // 我在该会话的角色(第三批 #5)
-	Frozen      bool             `json:"frozen"`  // 管理员冻结(只读)
+	LastReadSeq  int64             `json:"last_read_seq"`
+	UpdatedTs    int64             `json:"updated_ts"`
+	Rev          int64             `json:"rev"`     // 会话变更计数(第三批 #2)
+	MyRole       string            `json:"my_role"` // 我在该会话的角色(第三批 #5)
+	Frozen       bool              `json:"frozen"`  // 管理员冻结(只读)
 }
 
 // listConvs GET /v1/convs:只列我是成员的会话。limit 默认 100 夹 1..500,
@@ -600,9 +600,22 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request, uid, deviceID s
 // handleL1Self POST /v1/auth/l1:自助签发 L1 临时口令。
 // 非 admin 只能给自己签(指定他人 → 403 ERR_SCOPE_DENIED);admin 可指定他人。
 // TTL 夹取与响应形态与 createL1 完全一致(§3.2)。
-func (h *Handler) handleL1Self(w http.ResponseWriter, r *http.Request, uid, _ string) {
+func (h *Handler) handleL1Self(w http.ResponseWriter, r *http.Request, uid, deviceID string) {
 	if !checkPOST(w, r) {
 		return
+	}
+	// H-1:临时会话(扫码 2h 等带 session_max_exp 的设备)不得自助签发 L1 码,
+	// 否则可用 L1 换取不带 session_max_exp 的 30 天滑动普通会话。
+	if sc, ok := h.cred.(SessionCapChecker); ok {
+		capped, cerr := sc.DeviceSessionCapped(r.Context(), uid, deviceID)
+		if cerr != nil {
+			writeErr(w, newErr(ErrInternal, "查受限会话: %v", cerr))
+			return
+		}
+		if capped {
+			writeErr(w, newErr(ErrScopeDenied, "临时会话不可签发 L1 码"))
+			return
+		}
 	}
 	var req struct {
 		UserID  string `json:"user_id"`

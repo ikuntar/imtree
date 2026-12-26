@@ -69,6 +69,9 @@ func (s *Service) RevokeAllForUser(ctx context.Context, userID string) (devices 
 		if n, _ := res.RowsAffected(); n > 0 {
 			devices = int(n)
 		}
+		if e := revokeL1CodesTx(ctx, tx, userID); e != nil {
+			return e
+		}
 		return nil
 	})
 	if err != nil {
@@ -108,6 +111,9 @@ func (s *Service) SetPassword(ctx context.Context, userID, password string) erro
 			`UPDATE email_codes SET consumed_at=? WHERE user_id=? AND consumed_at IS NULL`,
 			s.Now().Unix(), userID); e != nil {
 			return newErr(ErrCodeInternal, "作废未用邮箱验证码: %v", e)
+		}
+		if e := revokeL1CodesTx(ctx, tx, userID); e != nil {
+			return e
 		}
 		return nil
 	})

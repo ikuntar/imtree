@@ -120,6 +120,8 @@ type Handler struct {
 const (
 	ActionFileUpload   = "file_upload"
 	ActionFileDownload = "file_download"
+	ActionFileCopy     = "file_copy"
+	ActionFilePin      = "file_pin"
 )
 
 // SetLimiter 注入分项限速器(nil=不启用)。档位:
@@ -1104,7 +1106,11 @@ func (h *Handler) pin(w http.ResponseWriter, r *http.Request, id string) {
 		writeErr(w, errFileDeleted(row.Name, row.Size))
 		return
 	}
-	h.auditOp(uid, audit.ActionAdminOp, "file:"+id+":pin", false)
+	if status == "uploading" {
+		writeErr(w, newErr(ErrFileNotReady, "文件未就绪,无法设置常驻(complete 后再试)"))
+		return
+	}
+	h.auditOp(uid, ActionFilePin, "file:"+id, false)
 	writeJSON(w, http.StatusOK, map[string]any{"file_id": id, "pinned": want})
 }
 
@@ -1132,16 +1138,24 @@ func (h *Handler) copyFile(w http.ResponseWriter, r *http.Request, srcID string)
 		writeErr(w, newErr(ErrFileNotReady, "文件未就绪,无法复制"))
 		return
 	}
-	if e := h.storageCheck(srcRow.Size); e != nil {
-		writeErr(w, e)
-		return
-	}
 	newID, err := newFileID()
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "生成 file_id: "+err.Error()))
 		return
 	}
-	if err := h.blobs.cloneMain(srcID, newID); err != nil {
+	// 水位检查只在硬链接失败、回退真实拷贝前执行(硬链接零磁盘增长,写保护档
+	// 也应允许零上传转发);硬链成功路径不调用 checkBeforeCopy。
+	if err := h.blobs.cloneMain(srcID, newID, func() error {
+		if ae := h.storageCheck(srcRow.Size); ae != nil {
+			return ae
+		}
+		return nil
+	}); err != nil {
+		var ae *APIError
+		if errors.As(err, &ae) {
+			writeErr(w, ae)
+			return
+		}
 		writeErr(w, newErr(ErrInternal, "复制主对象: "+err.Error()))
 		return
 	}
@@ -1178,7 +1192,12 @@ func (h *Handler) copyFile(w http.ResponseWriter, r *http.Request, srcID string)
 		writeErr(w, newErr(ErrInternal, "复制文件落库: "+err.Error()))
 		return
 	}
-	h.auditOp(uid, ActionFileUpload, "file:"+newID+":copy", true)
+	// M-13:源缩略图尚未就绪/生成失败时,副本需自行入队生成,否则副本永远
+	// 没有缩略图产物与终态标记(listThumbStatus 恒 generating)。
+	if thumbableMIME(mime) && !h.thumbsReady(newID) {
+		h.enqueueThumb(newID, h.blobs.mainPath(newID))
+	}
+	h.auditOp(uid, ActionFileCopy, "file:"+newID, true)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"file_id": newID,
 		"name":    name,

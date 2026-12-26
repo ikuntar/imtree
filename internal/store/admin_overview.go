@@ -21,28 +21,28 @@ type OverviewCounts struct {
 	SchemaVersion    int   `json:"schema_version"`
 }
 
-// SystemOverviewCounts 一次聚合查询系统级统计。
+// SystemOverviewCounts 一次聚合查询系统级统计(单条 SQL:一次往返、同一快照;
+// 任一子查询出错一律返回 error,不再静默显示 0)。
 func (d *DB) SystemOverviewCounts(ctx context.Context, now int64) (OverviewCounts, error) {
 	var c OverviewCounts
-	if err := d.QueryRow(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN disabled=1 THEN 1 ELSE 0 END),0) FROM users`).
-		Scan(&c.UsersTotal, &c.UsersDisabled); err != nil {
-		return c, fmt.Errorf("store: overview users: %w", err)
+	err := d.QueryRow(ctx, `SELECT
+		(SELECT COUNT(*) FROM users),
+		(SELECT COALESCE(SUM(CASE WHEN disabled=1 THEN 1 ELSE 0 END),0) FROM users),
+		(SELECT COUNT(*) FROM conversations WHERE dissolved_at IS NULL OR dissolved_at=0),
+		(SELECT COUNT(*) FROM messages WHERE kind<>'revoke'),
+		(SELECT COUNT(*) FROM files WHERE status IN ('ready','linked')),
+		(SELECT COALESCE(SUM(CASE WHEN pinned=1 THEN 1 ELSE 0 END),0) FROM files WHERE status IN ('ready','linked')),
+		(SELECT COALESCE(SUM(size),0) FROM files WHERE status IN ('ready','linked')),
+		(SELECT COUNT(*) FROM push_subscriptions WHERE disabled=0),
+		(SELECT COUNT(*) FROM temp_shares WHERE revoked=0 AND expires_at>? AND used_count<max_uses),
+		(SELECT COUNT(*) FROM audit_log WHERE ts>=?),
+		(SELECT COALESCE(MAX(version),0) FROM schema_migrations)`,
+		now, now-86400).
+		Scan(&c.UsersTotal, &c.UsersDisabled, &c.ConvsTotal, &c.MessagesTotal,
+			&c.FilesReady, &c.FilesPinned, &c.BlobBytes, &c.PushSubsActive,
+			&c.TempSharesActive, &c.AuditLast24h, &c.SchemaVersion)
+	if err != nil {
+		return c, fmt.Errorf("store: overview counts: %w", err)
 	}
-	if err := d.QueryRow(ctx, `SELECT COUNT(*) FROM conversations WHERE dissolved_at IS NULL OR dissolved_at=0`).
-		Scan(&c.ConvsTotal); err != nil {
-		return c, fmt.Errorf("store: overview convs: %w", err)
-	}
-	if err := d.QueryRow(ctx, `SELECT COUNT(*) FROM messages WHERE kind<>'revoke'`).
-		Scan(&c.MessagesTotal); err != nil {
-		return c, fmt.Errorf("store: overview messages: %w", err)
-	}
-	if err := d.QueryRow(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN pinned=1 THEN 1 ELSE 0 END),0), COALESCE(SUM(size),0) FROM files WHERE status IN ('ready','linked')`).
-		Scan(&c.FilesReady, &c.FilesPinned, &c.BlobBytes); err != nil {
-		return c, fmt.Errorf("store: overview files: %w", err)
-	}
-	_ = d.QueryRow(ctx, `SELECT COUNT(*) FROM push_subscriptions WHERE disabled=0`).Scan(&c.PushSubsActive)
-	_ = d.QueryRow(ctx, `SELECT COUNT(*) FROM temp_shares WHERE revoked=0 AND expires_at>? AND used_count<max_uses`, now).Scan(&c.TempSharesActive)
-	_ = d.QueryRow(ctx, `SELECT COUNT(*) FROM audit_log WHERE ts>=?`, now-86400).Scan(&c.AuditLast24h)
-	_ = d.QueryRow(ctx, `SELECT COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&c.SchemaVersion)
 	return c, nil
 }

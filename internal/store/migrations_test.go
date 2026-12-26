@@ -462,3 +462,103 @@ func TestMigrateNodeEnroll(t *testing.T) {
 		t.Fatalf("缺失 nodes 表不应报错: %v", err)
 	}
 }
+
+// TestMigrateCloudPinAndResetPurpose v19:files.pinned 补列+索引、email_codes /
+// mail_send_log purpose CHECK 重建(数据/索引保留)、Verify 自愈与幂等(D-4)。
+func TestMigrateCloudPinAndResetPurpose(t *testing.T) {
+	w, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "legacy-v19.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	mustExecAll(t, w, []string{
+		`CREATE TABLE files(id TEXT PRIMARY KEY, owner_id TEXT, status TEXT, completed_at INTEGER, ref_count INTEGER, size INTEGER)`,
+		`INSERT INTO files(id,owner_id,status,completed_at,ref_count,size) VALUES('f1','u1','ready',100,0,7)`,
+		`CREATE TABLE email_codes (
+  id           TEXT PRIMARY KEY,
+  email        TEXT NOT NULL,
+  user_id      TEXT,
+  purpose      TEXT NOT NULL
+               CHECK (purpose IN ('login','register','change_password','change_email_old','change_email_new','bind_email')),
+  code_hash    TEXT NOT NULL,
+  salt         TEXT NOT NULL,
+  attempts     INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts >= 1),
+  expires_at   INTEGER NOT NULL,
+  consumed_at  INTEGER,
+  created_at   INTEGER NOT NULL
+)`,
+		`CREATE INDEX ix_email_codes_user ON email_codes(user_id) WHERE user_id IS NOT NULL`,
+		`INSERT INTO email_codes(id,email,user_id,purpose,code_hash,salt,expires_at,created_at)
+		 VALUES('ec1','u@example.com','u1','login','h','s',999,1)`,
+		`CREATE TABLE mail_send_log (
+  id          TEXT PRIMARY KEY,
+  day_utc     TEXT NOT NULL,
+  email       TEXT NOT NULL,
+  purpose     TEXT NOT NULL
+              CHECK (purpose IN ('login','register','change_password','change_email_old','change_email_new','bind_email','admin_test')),
+  invite_hash TEXT,
+  status      TEXT NOT NULL DEFAULT 'pending'
+              CHECK (status IN ('pending','sent','failed')),
+  created_at  INTEGER NOT NULL
+)`,
+		`CREATE INDEX ix_mail_send_created ON mail_send_log(created_at)`,
+		`INSERT INTO mail_send_log(id,day_utc,email,purpose,status,created_at)
+		 VALUES('ms1','2026-12-26','u@example.com','login','sent',1)`,
+	})
+	if has, err := tableHasColumn(w, "files", "pinned"); err != nil || has {
+		t.Fatalf("旧 files 表不应有 pinned: has=%v err=%v", has, err)
+	}
+	if applied, err := phase1MigrationApplied(w); err != nil || applied {
+		t.Fatalf("迁移前 Verify 应为 false: applied=%v err=%v", applied, err)
+	}
+	if _, err := w.Exec(`INSERT INTO email_codes(id,email,user_id,purpose,code_hash,salt,expires_at,created_at)
+		VALUES('ec-old','u@example.com','u1','reset_password','h','s',999,1)`); err == nil {
+		t.Fatal("旧 CHECK 不应接受 reset_password")
+	}
+
+	if err := migrateCloudPinAndResetPurpose(w); err != nil {
+		t.Fatalf("migrateCloudPinAndResetPurpose: %v", err)
+	}
+	if has, err := tableHasColumn(w, "files", "pinned"); err != nil || !has {
+		t.Fatalf("迁移后 files.pinned 应存在: has=%v err=%v", has, err)
+	}
+	var pinned, size int64
+	if err := w.QueryRow(`SELECT pinned, size FROM files WHERE id='f1'`).Scan(&pinned, &size); err != nil || pinned != 0 || size != 7 {
+		t.Fatalf("旧 files 行应保留且 pinned=0: pinned=%d size=%d err=%v", pinned, size, err)
+	}
+	if !indexExists(t, w, "idx_files_gc_ready_pin") {
+		t.Fatal("迁后应存在 idx_files_gc_ready_pin")
+	}
+	if applied, err := phase1MigrationApplied(w); err != nil || !applied {
+		t.Fatalf("迁移后 Verify 应为 true: applied=%v err=%v", applied, err)
+	}
+	// 旧行保留
+	var n int
+	if err := w.QueryRow(`SELECT COUNT(*) FROM email_codes WHERE id='ec1' AND purpose='login'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("email_codes 旧行应保留: n=%d err=%v", n, err)
+	}
+	if err := w.QueryRow(`SELECT COUNT(*) FROM mail_send_log WHERE id='ms1' AND purpose='login'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("mail_send_log 旧行应保留: n=%d err=%v", n, err)
+	}
+	if !indexExists(t, w, "ix_email_codes_user") || !indexExists(t, w, "ix_mail_send_created") {
+		t.Fatal("重建表后旧索引应保留")
+	}
+	// 新 purpose 可插入;非法 purpose 仍被 CHECK 拒绝
+	if _, err := w.Exec(`INSERT INTO email_codes(id,email,user_id,purpose,code_hash,salt,expires_at,created_at)
+		VALUES('ec2','u@example.com','u1','reset_password','h','s',999,1)`); err != nil {
+		t.Fatalf("新 CHECK 应接受 reset_password: %v", err)
+	}
+	if _, err := w.Exec(`INSERT INTO mail_send_log(id,day_utc,email,purpose,status,created_at)
+		VALUES('ms2','2026-12-26','u@example.com','reset_password','sent',1)`); err != nil {
+		t.Fatalf("mail_send_log 新 CHECK 应接受 reset_password: %v", err)
+	}
+	if _, err := w.Exec(`INSERT INTO email_codes(id,email,user_id,purpose,code_hash,salt,expires_at,created_at)
+		VALUES('ec3','u@example.com','u1','bogus','h','s',999,1)`); err == nil {
+		t.Fatal("非法 purpose 应仍被 CHECK 拒绝")
+	}
+	// 二次迁移幂等
+	if err := migrateCloudPinAndResetPurpose(w); err != nil {
+		t.Fatalf("二次 migrateCloudPinAndResetPurpose 应幂等: %v", err)
+	}
+}

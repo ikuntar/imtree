@@ -1,6 +1,6 @@
 // phase1_migrate.go:Phase 1 增量迁移(v19):
 //   - files.pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0,1))
-//     + 覆盖索引 idx_files_gc_ready_pin(云盘常驻豁免 48h GC);
+//   - 覆盖索引 idx_files_gc_ready_pin(云盘常驻豁免 48h GC);
 //   - email_codes / mail_send_log 的 purpose CHECK 扩展 'reset_password'(忘记密码自助重置)。
 //
 // 全部幂等:新库已由 schema.sql 带齐,存量库在此补列/重建表。
@@ -78,11 +78,11 @@ func migrateCloudPinAndResetPurpose(w *sql.DB) error {
 func ensurePurposeResetPassword(w *sql.DB, table, newDDL string) error {
 	var ddl string
 	err := w.QueryRow(`SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&ddl)
-	if errors.Is(err, sql.ErrNoRows) || ddl == "" {
-		return nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("store: 读 %s 建表语句: %w", table, err)
+	}
+	if ddl == "" {
+		return nil // 表不存在(纯库外工具/旧库缺表):跳过
 	}
 	if strings.Contains(ddl, "'reset_password'") {
 		return nil
@@ -110,11 +110,11 @@ func phase1MigrationApplied(w *sql.DB) (bool, error) {
 	for _, table := range []string{"email_codes", "mail_send_log"} {
 		var ddl string
 		err := w.QueryRow(`SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&ddl)
-		if errors.Is(err, sql.ErrNoRows) || ddl == "" {
-			continue
-		}
-		if err != nil {
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return false, err
+		}
+		if ddl == "" {
+			continue // 表不存在:视为已满足
 		}
 		if !strings.Contains(ddl, "'reset_password'") {
 			return false, nil

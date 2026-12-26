@@ -84,7 +84,7 @@ func (d *DB) InitiateFileWithQuotaPinned(ctx context.Context, id, ownerID, name,
 			return fmt.Errorf("store: 查询已用配额: %w", err)
 		}
 		if quota >= 0 {
-			if used >= quota || size > quota-used {
+			if used > quota || size > quota-used {
 				return ErrQuotaExceeded
 			}
 		}
@@ -383,7 +383,8 @@ func (d *DB) SetFilePinned(ctx context.Context, id, ownerID string, pinned bool)
 			return nil
 		}
 		isOwner = true
-		if status == "deleted" {
+		// pinned 只对 ready/linked 行有意义(uploading 未就绪、deleted 墓碑)。
+		if status != "ready" && status != "linked" {
 			return nil
 		}
 		_, e = tx.Exec(`UPDATE files SET pinned=? WHERE id=?`, pinVal, id)
@@ -436,7 +437,7 @@ func (d *DB) CopyFileReadyWithQuota(ctx context.Context, srcID, newID, ownerID, 
 			ownerID).Scan(&used); e != nil {
 			return fmt.Errorf("store: 查询已用配额: %w", e)
 		}
-		if quota >= 0 && (used >= quota || size > quota-used) {
+		if quota >= 0 && (used > quota || size > quota-used) {
 			return ErrQuotaExceeded
 		}
 		_, e = tx.Exec(

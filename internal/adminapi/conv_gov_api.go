@@ -182,6 +182,8 @@ func (h *Handler) setConvMemberRole(w http.ResponseWriter, r *http.Request, acto
 		writeErr(w, newErr(CodeBadRequest, "role 必须为 admin|member"))
 	case "self":
 		writeErr(w, newErr(CodeBadRequest, "不能修改群主自身角色(请使用转让群主)"))
+	case "target_is_owner":
+		writeErr(w, newErr(CodeBadRequest, "不能修改群主角色(请使用转让群主)"))
 	case "target_missing":
 		writeErr(w, newErr(ErrNotFound, "目标用户不是该群成员"))
 	default:
@@ -232,6 +234,8 @@ func (h *Handler) transferConv(w http.ResponseWriter, r *http.Request, actor, co
 		writeErr(w, newErr(CodeBadRequest, "你已经是群主"))
 	case "target_missing":
 		writeErr(w, newErr(ErrNotFound, "目标用户不是该群成员"))
+	case "target_disabled":
+		writeErr(w, newErr(CodeBadRequest, "目标账号已停用,不能转让群主"))
 	default:
 		writeErr(w, newErr(ErrInternal, "未知状态: %s", status))
 	}

@@ -31,8 +31,10 @@ func (h *Handler) QRLoginLandingPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy",
-		"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'")
+		"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
 	_, _ = w.Write([]byte(qrLandingHTML))
 }
 
@@ -163,10 +165,11 @@ const qrLandingHTML = `<!doctype html>
 <div class="muted">二维码只包含一次性请求 ID，不包含账号或登录凭证。</div>
 <script>
 (function () {
-  var id = decodeURIComponent(location.hash.slice(1) || '');
+  var id = '';
+  try { id = decodeURIComponent(location.hash.slice(1) || ''); } catch (e) { id = ''; }
   var btn = document.getElementById('openApp');
   var msg = document.getElementById('msg');
-  if (!id) { msg.textContent = '二维码链接缺少请求 ID。'; return; }
+  if (!/^[0-9a-f]{32}$/.test(id)) { msg.textContent = '二维码链接无效或缺少请求 ID。'; return; }
   btn.hidden = false;
   btn.onclick = function () {
     location.href = 'imtree://qr?server=' + encodeURIComponent(location.origin) + '&id=' + encodeURIComponent(id);

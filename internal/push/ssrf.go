@@ -15,10 +15,10 @@ import (
 
 // SSRFOptions 控制允许的例外(默认全部最严)。
 type SSRFOptions struct {
-	Timeout            time.Duration
-	AllowedHosts       []string
-	AllowPrivateHosts  bool // 仅内网部署或单元测试显式开启
-	AllowInsecureHTTP  bool // 仅单元测试显式开启
+	Timeout           time.Duration
+	AllowedHosts      []string
+	AllowPrivateHosts bool // 仅内网部署或单元测试显式开启
+	AllowInsecureHTTP bool // 仅单元测试显式开启
 }
 
 // ValidateEndpoint 校验订阅 endpoint 的 URL 语法与协议。
@@ -40,6 +40,9 @@ func ValidateEndpoint(raw string, opts SSRFOptions) (*url.URL, error) {
 		return nil, fmt.Errorf("endpoint 协议 %q 不受支持", u.Scheme)
 	}
 	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return nil, errors.New("endpoint 必须包含非空主机名")
+	}
 	if !opts.AllowPrivateHosts && !hostAllowed(host, opts.AllowedHosts) {
 		if ip := net.ParseIP(host); ip != nil && isBlockedIP(ip) {
 			return nil, errors.New("endpoint 指向内网或保留地址，已拒绝")
@@ -60,7 +63,15 @@ func hostAllowed(host string, allow []string) bool {
 	return false
 }
 
-var blockedCIDRs []*net.IPNet
+var (
+	blockedCIDRs []*net.IPNet
+	// IPv6 转换/隧道前缀(C-05):NAT64 末 32 位、6to4 第 2-5 字节内嵌 IPv4,
+	// 提取后复用 IPv4 黑名单;Teredo 与本地 NAT64 整段拒绝。
+	nat64WellKnown = &net.IPNet{IP: net.ParseIP("64:ff9b::"), Mask: net.CIDRMask(96, 128)}
+	nat64Local     = &net.IPNet{IP: net.ParseIP("64:ff9b:1::"), Mask: net.CIDRMask(48, 128)}
+	sixToFour      = &net.IPNet{IP: net.ParseIP("2002::"), Mask: net.CIDRMask(16, 128)}
+	teredoTunnel   = &net.IPNet{IP: net.ParseIP("2001::"), Mask: net.CIDRMask(32, 128)}
+)
 
 func init() {
 	for _, cidr := range []string{
@@ -70,7 +81,9 @@ func init() {
 		"127.0.0.0/8",
 		"169.254.0.0/16",
 		"172.16.0.0/12",
+		"192.0.0.0/24",
 		"192.168.0.0/16",
+		"198.18.0.0/15",
 		"224.0.0.0/4",
 		"240.0.0.0/4",
 		"::/128",
@@ -94,6 +107,20 @@ func isBlockedIP(ip net.IP) bool {
 	for _, n := range blockedCIDRs {
 		if n.Contains(ip) {
 			return true
+		}
+	}
+	if v4 := ip.To4(); v4 == nil && len(ip) == net.IPv6len {
+		if teredo := teredoTunnel.Contains(ip); teredo {
+			return true
+		}
+		if nat64Local.Contains(ip) {
+			return true
+		}
+		if nat64WellKnown.Contains(ip) {
+			return isBlockedIP(net.IP(ip[12:16]))
+		}
+		if sixToFour.Contains(ip) {
+			return isBlockedIP(net.IP(ip[2:6]))
 		}
 	}
 	return false

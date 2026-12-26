@@ -289,6 +289,21 @@ func (a *StoreAdapter) MemberRole(convID, userID string) (string, error) {
 	return a.DB.MemberRole(context.Background(), convID, stripPrincipal(userID))
 }
 
+// AddMembersAs 单事务授权判定+加人(status 见 store.AddMembersAs)。
+func (a *StoreAdapter) AddMembersAs(convID, actorID string, userIDs []string, now int64) (string, int, error) {
+	return a.DB.AddMembersAs(context.Background(), convID, stripPrincipal(actorID), stripAll(userIDs), now)
+}
+
+// RemoveMemberAs 单事务授权判定+踢人(status 见 store.RemoveMemberAs)。
+func (a *StoreAdapter) RemoveMemberAs(convID, actorID, targetID string) (string, error) {
+	return a.DB.RemoveMemberAs(context.Background(), convID, stripPrincipal(actorID), stripPrincipal(targetID))
+}
+
+// LeaveConvAs 单事务角色判定+退群(status 见 store.LeaveConvAs)。
+func (a *StoreAdapter) LeaveConvAs(convID, userID string) (string, error) {
+	return a.DB.LeaveConvAs(context.Background(), convID, stripPrincipal(userID))
+}
+
 // MemberCount 会话当前成员数。
 func (a *StoreAdapter) MemberCount(convID string) (int, error) {
 	return a.DB.MemberCount(context.Background(), convID)
@@ -322,6 +337,11 @@ func (a *StoreAdapter) LeaveConv(convID, userID string) error {
 // Members 会话成员裸 user_id 数组(PULL_RESP.members;不加主凭证前缀)。
 func (a *StoreAdapter) Members(convID string) ([]string, error) {
 	return a.DB.MemberIDs(context.Background(), convID)
+}
+
+// PushSubscribedMembers 会话成员中有活跃推送订阅的用户集合(api 可选面断言)。
+func (a *StoreAdapter) PushSubscribedMembers(convID string) (map[string]bool, error) {
+	return a.DB.PushSubscribedMembers(context.Background(), convID)
 }
 
 // AttachMessage MSG 附件挂接+落库(store.AttachFilesToMessage 多附件原子核心):

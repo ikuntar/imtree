@@ -9,22 +9,30 @@ services:
       IMTREE_LISTEN_ADDR: 0.0.0.0:8443
       IMTREE_FRAME_ADDR: 0.0.0.0:8444
       IMTREE_NODE_ADDR: 0.0.0.0:8445
-      IMTREE_WEB_DIR: /srv/imtree-web
+      IMTREE_WEB_DIR: ${IMTREE_WEB_DIR:-/srv/imtree-web}
       IMTREE_PUBLIC_URL: ${IMTREE_PUBLIC_URL:-https://imtree.example.com}
-      IMTREE_TRUSTED_PROXIES: ${IMTREE_TRUSTED_PROXIES:-172.16.0.0/12,10.0.0.0/8,127.0.0.1/32}
+      # 仅信任 compose 内部网络(Caddy -> imtreed),不要填全部私网:同宿主其它
+      # 容器会因此获得伪造 X-Forwarded-For/Proto 的能力。
+      IMTREE_TRUSTED_PROXIES: ${IMTREE_TRUSTED_PROXIES:-172.30.0.0/24}
       IMTREE_PUSH_ENABLED: ${IMTREE_PUSH_ENABLED:-false}
       IMTREE_PUSH_SUBJECT: ${IMTREE_PUSH_SUBJECT:-mailto:admin@example.com}
     volumes:
       - imtree-data:/data
+    networks:
+      - imtree
     ports:
-      - "8444:8444" # 原生帧口（SPKI pin）
-      - "8445:8445" # 节点 mTLS 隧道口
+      # 原生帧口/节点 mTLS 口默认对公网发布(原生客户端与节点需要);只做 Web
+      # 接入或加固部署时用 IMTREE_FRAME_PUBLISH=127.0.0.1:8444 收窄到回环。
+      - "${IMTREE_FRAME_PUBLISH:-8444}:8444"
+      - "${IMTREE_NODE_PUBLISH:-8445}:8445"
 
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
     depends_on:
       - imtreed
+    networks:
+      - imtree
     ports:
       - "80:80"
       - "443:443"
@@ -32,6 +40,12 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
+
+networks:
+  imtree:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
 
 volumes:
   imtree-data:

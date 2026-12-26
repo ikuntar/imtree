@@ -115,6 +115,21 @@ func TestQRLoginAndGroupRolesFlow(t *testing.T) {
 	if redeemed.UserID != "u-owner" || redeemed.DeviceID != started.DeviceID || redeemed.RefreshToken == "" {
 		t.Fatalf("unexpected redeem payload: %+v", redeemed)
 	}
+	// H-1:受限临时会话不得自助签发 L1 码(否则可换无上限会话)
+	rec = env.do(http.MethodPost, "/v1/auth/l1", map[string]any{}, redeemed.AccessToken)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "ERR_SCOPE_DENIED") {
+		t.Fatalf("capped QR session must not issue L1: %d %s", rec.Code, rec.Body.String())
+	}
+	// H-1:受限临时会话也不得批准新的扫码登录(否则可续出 24h 受限会话)
+	rec2 := env.do(http.MethodPost, "/v1/qr/login/start", map[string]any{"device_name": "Second"}, "")
+	var started2 struct {
+		RequestID string `json:"request_id"`
+	}
+	_ = json.Unmarshal(rec2.Body.Bytes(), &started2)
+	rec = env.do(http.MethodPost, "/v1/qr/login/"+started2.RequestID+"/approve", map[string]any{}, redeemed.AccessToken)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "ERR_SCOPE_DENIED") {
+		t.Fatalf("capped QR session must not approve new QR login: %d %s", rec.Code, rec.Body.String())
+	}
 
 	// 二次 redeem 必须失败 (一次性)
 	rec = env.do(http.MethodPost, "/v1/qr/login/"+started.RequestID+"/redeem", map[string]any{"poll_secret": started.PollSecret}, "")

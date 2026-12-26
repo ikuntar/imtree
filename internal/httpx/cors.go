@@ -18,7 +18,7 @@ import (
 // 用于 /files 下载与续传判定)。
 const (
 	corsAllowMethods  = "GET, POST, PUT, DELETE, OPTIONS"
-	corsAllowHeaders  = "Authorization, Content-Type, If-Match, Range"
+	corsAllowHeaders  = "Authorization, Content-Type, If-Match, Range, X-QR-Poll-Secret"
 	corsExposeHeaders = "Retry-After, ETag, Content-Range, Content-Length"
 	corsMaxAge        = "600"
 )

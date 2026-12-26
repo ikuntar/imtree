@@ -64,62 +64,266 @@ var ErrUnknownMember = errors.New("store: 待加入成员不存在或 id 非法"
 // → ErrGroupFull 回滚。会话不存在 → ErrNotFound。newCount 为实际新增数。
 func (d *DB) AddMembers(ctx context.Context, convID string, userIDs []string, now int64) (newCount int, err error) {
 	err = d.InTx(ctx, func(tx *sql.Tx) error {
-		var seq int64
-		if e := tx.QueryRow(`SELECT seq FROM conversations WHERE id=?`, convID).Scan(&seq); e != nil {
-			if errors.Is(e, sql.ErrNoRows) {
-				return ErrNotFound
-			}
-			return fmt.Errorf("store: 加人探测会话: %w", e)
+		n, e := addMembersTx(tx, convID, userIDs, now)
+		if e != nil {
+			return e
 		}
-		var cur int
-		if e := tx.QueryRow(`SELECT COUNT(*) FROM conversation_members WHERE conv_id=?`, convID).Scan(&cur); e != nil {
-			return fmt.Errorf("store: 加人计数: %w", e)
-		}
-		for _, uid := range userIDs {
-			if uid == "" {
-				continue
-			}
-			// W4:先校验 id 形态与存在性,别让 FK 报错变成 ERR_INTERNAL。
-			if len(uid) > 64 || strings.ContainsAny(uid, " \t\r\n") {
-				return ErrUnknownMember
-			}
-			var exists int
-			if e := tx.QueryRow(`SELECT 1 FROM users WHERE id=?`, uid).Scan(&exists); e != nil {
-				if errors.Is(e, sql.ErrNoRows) {
-					return ErrUnknownMember
-				}
-				return fmt.Errorf("store: 加人探测用户: %w", e)
-			}
-			var one int
-			e := tx.QueryRow(`SELECT 1 FROM conversation_members WHERE conv_id=? AND user_id=?`,
-				convID, uid).Scan(&one)
-			switch {
-			case e == nil:
-				continue // 已在群中:幂等跳过,不重复计
-			case !errors.Is(e, sql.ErrNoRows):
-				return fmt.Errorf("store: 加人探测成员: %w", e)
-			}
-			if cur+newCount+1 > MaxGroupMembers {
-				return ErrGroupFull
-			}
-			if _, e := tx.Exec(
-				`INSERT INTO conversation_members (conv_id, user_id, role, last_read_seq, joined_at)
-				 VALUES (?, ?, 'member', 0, ?)`, convID, uid, now); e != nil {
-				return fmt.Errorf("store: 加人插入: %w", e)
-			}
-			newCount++
-		}
-		if newCount > 0 {
-			if _, e := tx.Exec(`UPDATE conversations SET rev=rev+1 WHERE id=?`, convID); e != nil {
-				return fmt.Errorf("store: 加人后 bump rev: %w", e)
-			}
-		}
+		newCount = n
 		return nil
 	})
 	if err != nil {
 		return 0, err
 	}
 	return newCount, nil
+}
+
+// addMembersTx 加人核心(调用方负责事务):校验会话/成员存在性/上限并插入。
+func addMembersTx(tx *sql.Tx, convID string, userIDs []string, now int64) (newCount int, err error) {
+	var seq int64
+	if e := tx.QueryRow(`SELECT seq FROM conversations WHERE id=?`, convID).Scan(&seq); e != nil {
+		if errors.Is(e, sql.ErrNoRows) {
+			return 0, ErrNotFound
+		}
+		return 0, fmt.Errorf("store: 加人探测会话: %w", e)
+	}
+	var cur int
+	if e := tx.QueryRow(`SELECT COUNT(*) FROM conversation_members WHERE conv_id=?`, convID).Scan(&cur); e != nil {
+		return 0, fmt.Errorf("store: 加人计数: %w", e)
+	}
+	for _, uid := range userIDs {
+		if uid == "" {
+			continue
+		}
+		// W4:先校验 id 形态与存在性,别让 FK 报错变成 ERR_INTERNAL。
+		if len(uid) > 64 || strings.ContainsAny(uid, " 	\r\n") {
+			return 0, ErrUnknownMember
+		}
+		var exists int
+		if e := tx.QueryRow(`SELECT 1 FROM users WHERE id=?`, uid).Scan(&exists); e != nil {
+			if errors.Is(e, sql.ErrNoRows) {
+				return 0, ErrUnknownMember
+			}
+			return 0, fmt.Errorf("store: 加人探测用户: %w", e)
+		}
+		var one int
+		e := tx.QueryRow(`SELECT 1 FROM conversation_members WHERE conv_id=? AND user_id=?`,
+			convID, uid).Scan(&one)
+		switch {
+		case e == nil:
+			continue // 已在群中:幂等跳过,不重复计
+		case !errors.Is(e, sql.ErrNoRows):
+			return 0, fmt.Errorf("store: 加人探测成员: %w", e)
+		}
+		if cur+newCount+1 > MaxGroupMembers {
+			return 0, ErrGroupFull
+		}
+		if _, e := tx.Exec(
+			`INSERT INTO conversation_members (conv_id, user_id, role, last_read_seq, joined_at)
+			 VALUES (?, ?, 'member', 0, ?)`, convID, uid, now); e != nil {
+			return 0, fmt.Errorf("store: 加人插入: %w", e)
+		}
+		newCount++
+	}
+	if newCount > 0 {
+		if _, e := tx.Exec(`UPDATE conversations SET rev=rev+1 WHERE id=?`, convID); e != nil {
+			return 0, fmt.Errorf("store: 加人后 bump rev: %w", e)
+		}
+	}
+	return newCount, nil
+}
+
+// AddMembersAs 单事务完成「授权判定 + 加人」(修复帧面 GRP_ADD TOCTOU):
+// 事务内读会话状态与 actor 角色(owner|admin),避免先读角色再入写队列被
+// 并发 transfer/role 改变权限。
+// status: ok | not_found | not_grp | frozen | not_member | denied | unknown_member | group_full。
+func (d *DB) AddMembersAs(ctx context.Context, convID, actorID string, userIDs []string, now int64) (status string, added int, err error) {
+	status = "ok"
+	err = d.InTx(ctx, func(tx *sql.Tx) error {
+		var (
+			typ         string
+			frozen      int
+			dissolvedAt sql.NullInt64
+		)
+		e := tx.QueryRow(`SELECT type, frozen, dissolved_at FROM conversations WHERE id=?`, convID).
+			Scan(&typ, &frozen, &dissolvedAt)
+		if errors.Is(e, sql.ErrNoRows) || (e == nil && dissolvedAt.Valid) {
+			status = "not_found"
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if typ != "grp" {
+			status = "not_grp"
+			return nil
+		}
+		if frozen == 1 {
+			status = "frozen"
+			return nil
+		}
+		var actorRole string
+		e = tx.QueryRow(`SELECT role FROM conversation_members WHERE conv_id=? AND user_id=?`, convID, actorID).
+			Scan(&actorRole)
+		if errors.Is(e, sql.ErrNoRows) {
+			status = "not_member"
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if actorRole != "owner" && actorRole != "admin" {
+			status = "denied"
+			return nil
+		}
+		n, e := addMembersTx(tx, convID, userIDs, now)
+		if e != nil {
+			switch {
+			case errors.Is(e, ErrGroupFull):
+				status = "group_full"
+				return nil
+			case errors.Is(e, ErrUnknownMember):
+				status = "unknown_member"
+				return nil
+			case errors.Is(e, ErrNotFound):
+				status = "not_found"
+				return nil
+			default:
+				return e
+			}
+		}
+		added = n
+		return nil
+	})
+	return status, added, err
+}
+
+// RemoveMemberAs 单事务完成「授权判定 + 踢人」(修复 GRP_KICK TOCTOU 与
+// fail-open):owner 可移除 admin/member;admin 仅可移除 member;不能踢自己。
+// status: ok | not_found | not_grp | frozen | not_member | self | denied | target_missing。
+func (d *DB) RemoveMemberAs(ctx context.Context, convID, actorID, targetID string) (string, error) {
+	status := "ok"
+	err := d.InTx(ctx, func(tx *sql.Tx) error {
+		var (
+			typ         string
+			frozen      int
+			dissolvedAt sql.NullInt64
+		)
+		e := tx.QueryRow(`SELECT type, frozen, dissolved_at FROM conversations WHERE id=?`, convID).
+			Scan(&typ, &frozen, &dissolvedAt)
+		if errors.Is(e, sql.ErrNoRows) || (e == nil && dissolvedAt.Valid) {
+			status = "not_found"
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if typ != "grp" {
+			status = "not_grp"
+			return nil
+		}
+		if frozen == 1 {
+			status = "frozen"
+			return nil
+		}
+		var actorRole string
+		e = tx.QueryRow(`SELECT role FROM conversation_members WHERE conv_id=? AND user_id=?`, convID, actorID).
+			Scan(&actorRole)
+		if errors.Is(e, sql.ErrNoRows) {
+			status = "not_member"
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if actorRole != "owner" && actorRole != "admin" {
+			status = "denied"
+			return nil
+		}
+		if actorID == targetID {
+			status = "self"
+			return nil
+		}
+		var targetRole string
+		e = tx.QueryRow(`SELECT role FROM conversation_members WHERE conv_id=? AND user_id=?`, convID, targetID).
+			Scan(&targetRole)
+		if errors.Is(e, sql.ErrNoRows) {
+			status = "target_missing"
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if actorRole != "owner" && targetRole != "member" {
+			status = "denied" // 群管理员仅可移除普通成员
+			return nil
+		}
+		res, e := tx.Exec(`DELETE FROM conversation_members WHERE conv_id=? AND user_id=?`, convID, targetID)
+		if e != nil {
+			return e
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			status = "target_missing"
+			return nil
+		}
+		if _, e := tx.Exec(`UPDATE conversations SET rev=rev+1 WHERE id=?`, convID); e != nil {
+			return e
+		}
+		return nil
+	})
+	return status, err
+}
+
+// LeaveConvAs 单事务完成「角色判定 + 退群」:群主不可退群(防无主群,含并发
+// 转让后的 TOCTOU)。
+// status: ok | not_found | not_grp | not_member | owner。
+func (d *DB) LeaveConvAs(ctx context.Context, convID, userID string) (string, error) {
+	status := "ok"
+	err := d.InTx(ctx, func(tx *sql.Tx) error {
+		var (
+			typ         string
+			dissolvedAt sql.NullInt64
+		)
+		e := tx.QueryRow(`SELECT type, dissolved_at FROM conversations WHERE id=?`, convID).
+			Scan(&typ, &dissolvedAt)
+		if errors.Is(e, sql.ErrNoRows) || (e == nil && dissolvedAt.Valid) {
+			status = "not_found"
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if typ != "grp" {
+			status = "not_grp"
+			return nil
+		}
+		var role string
+		e = tx.QueryRow(`SELECT role FROM conversation_members WHERE conv_id=? AND user_id=?`, convID, userID).
+			Scan(&role)
+		if errors.Is(e, sql.ErrNoRows) {
+			status = "not_member"
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if role == "owner" {
+			status = "owner"
+			return nil
+		}
+		res, e := tx.Exec(`DELETE FROM conversation_members WHERE conv_id=? AND user_id=?`, convID, userID)
+		if e != nil {
+			return e
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			status = "not_member"
+			return nil
+		}
+		if _, e := tx.Exec(`UPDATE conversations SET rev=rev+1 WHERE id=?`, convID); e != nil {
+			return e
+		}
+		return nil
+	})
+	return status, err
 }
 
 // RemoveMember 踢人(条件 DELETE + RowsAffected;非成员 → ErrNotFound)。
@@ -204,7 +408,14 @@ func (d *DB) SetMemberRole(ctx context.Context, convID, actorID, targetID, newRo
 			return e
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			status = "target_missing"
+			// 区分「目标是群主」与「目标不是成员」:前者不能改,后者 404。
+			var tr string
+			if e := tx.QueryRow(`SELECT role FROM conversation_members WHERE conv_id=? AND user_id=?`,
+				convID, targetID).Scan(&tr); e == nil && tr == "owner" {
+				status = "target_is_owner"
+			} else {
+				status = "target_missing"
+			}
 			return nil
 		}
 		if _, e := tx.Exec(`UPDATE conversations SET rev=rev+1 WHERE id=?`, convID); e != nil {
@@ -216,7 +427,7 @@ func (d *DB) SetMemberRole(ctx context.Context, convID, actorID, targetID, newRo
 }
 
 // TransferOwnership 群主转让群主给另一位群成员,单事务原群主降为 member、目标升为 owner 并 bump rev。
-// 返回 status: "ok" | "not_found" | "frozen" | "not_grp" | "not_owner" | "self" | "target_missing"。
+// 返回 status: "ok" | "not_found" | "frozen" | "not_grp" | "not_owner" | "self" | "target_missing" | "target_disabled"。
 func (d *DB) TransferOwnership(ctx context.Context, convID, currentOwnerID, targetID string) (string, error) {
 	if currentOwnerID == targetID {
 		return "self", nil
@@ -268,6 +479,19 @@ func (d *DB) TransferOwnership(ctx context.Context, convID, currentOwnerID, targ
 		}
 		if e != nil {
 			return e
+		}
+		// 不把群转给停用账号(无法登录管理 → 群治理锁死,只能人工恢复)。
+		var disabled int
+		if e := tx.QueryRow(`SELECT disabled FROM users WHERE id=?`, targetID).Scan(&disabled); e != nil {
+			if errors.Is(e, sql.ErrNoRows) {
+				status = "target_missing"
+				return nil
+			}
+			return e
+		}
+		if disabled != 0 {
+			status = "target_disabled"
+			return nil
 		}
 		if _, e := tx.Exec(`UPDATE conversation_members SET role='member' WHERE conv_id=? AND user_id=?`,
 			convID, currentOwnerID); e != nil {

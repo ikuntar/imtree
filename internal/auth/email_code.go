@@ -466,6 +466,9 @@ func (s *Service) ResetPasswordByEmailCode(ctx context.Context, email, code, new
 			now, userID); e != nil {
 			return newErr(ErrCodeInternal, "作废未用邮箱验证码: %v", e)
 		}
+		if e := revokeL1CodesTx(ctx, tx, userID); e != nil {
+			return e
+		}
 		return nil
 	})
 	if err != nil {

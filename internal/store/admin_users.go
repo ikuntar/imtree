@@ -51,9 +51,9 @@ type AdminDeviceRow struct {
 // AdminUserDetail 用户详情。
 type AdminUserDetail struct {
 	AdminUserRow
-	DisabledAt int64
-	Devices    []AdminDeviceRow
-	ConvCount  int
+	DisabledAt    int64
+	Devices       []AdminDeviceRow
+	ConvCount     int
 	UsedBytes     int64
 	QuotaBytes    int64 // 0=未单独配置或显式 0(结合 QuotaIsCustom 判断)
 	QuotaIsCustom bool
@@ -497,6 +497,9 @@ func (d *DB) DisableUserAtomic(ctx context.Context, id string, now int64) (found
 			devices = int(n)
 		}
 		if _, e := tx.ExecContext(ctx, `UPDATE email_codes SET consumed_at=? WHERE user_id=? AND consumed_at IS NULL`, now, id); e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, `UPDATE l1_codes SET status='revoked' WHERE user_id=? AND status IN ('pending','bound')`, id); e != nil {
 			return e
 		}
 		return nil

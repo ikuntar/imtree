@@ -134,15 +134,19 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 	})
 	srv.deliver(conv, msg, sess)
 	if srv.pushNotifier != nil {
-		srv.notifyOfflineMembers(conv, sender, p.Head)
+		srv.enqueueOfflineNotify(conv, sender, p.Head)
 	}
 }
 
-func (srv *Server) notifyOfflineMembers(conv, sender string, head map[string]any) {
-	members, err := srv.store.Members(conv)
-	if err != nil {
-		return
-	}
+// pushSubscribedStore 可选存储面(*adapters.StoreAdapter 实现):返回会话成员中
+// 有活跃推送订阅的用户集合;未实现时(测试桩)不过滤。
+type pushSubscribedStore interface {
+	PushSubscribedMembers(convID string) (map[string]bool, error)
+}
+
+// enqueueOfflineNotify 把离线唤醒扇出投进有界队列(满则丢弃唤醒 ping,永不
+// 阻塞消息发送热路径,C-06)。
+func (srv *Server) enqueueOfflineNotify(conv, sender string, head map[string]any) {
 	mentioned := map[string]bool{}
 	if head != nil {
 		if arr, ok := head["mentions"].([]any); ok {
@@ -156,15 +160,48 @@ func (srv *Server) notifyOfflineMembers(conv, sender string, head map[string]any
 			}
 		}
 	}
+	srv.pushOnce.Do(func() {
+		srv.pushCh = make(chan pushNotifyTask, 256)
+		go srv.pushWorker()
+	})
+	select {
+	case srv.pushCh <- pushNotifyTask{conv: conv, sender: sender, mentioned: mentioned}:
+	default:
+	}
+}
+
+func (srv *Server) pushWorker() {
+	for task := range srv.pushCh {
+		srv.notifyOfflineMembers(task.conv, task.sender, task.mentioned)
+	}
+}
+
+func (srv *Server) notifyOfflineMembers(conv, sender string, mentioned map[string]bool) {
+	members, err := srv.store.Members(conv)
+	if err != nil {
+		return
+	}
+	var subscribed map[string]bool
+	if ps, ok := srv.store.(pushSubscribedStore); ok {
+		subscribed, err = ps.PushSubscribedMembers(conv)
+		if err != nil {
+			return
+		}
+	}
 	senderBare := strings.TrimPrefix(sender, "user:")
 	for _, m := range members {
 		bare := strings.TrimPrefix(m, "user:")
 		if bare == "" || bare == senderBare {
 			continue
 		}
+		if subscribed != nil && !subscribed[bare] {
+			continue
+		}
 		if srv.registry.HasUserOnline(bare) {
 			continue
 		}
+		// unread 固定 1 表示「有至少一条新消息」(wake-only 提示;精确未读数由
+		// 客户端经 PULL_RESP.last_read_seq 自行计算)。
 		srv.pushNotifier.NotifyWake(bare, conv, 1, mentioned[bare])
 	}
 }
@@ -382,7 +419,15 @@ func (srv *Server) handlePing(sess *Session, f *frame.Frame) {
 
 // ------------------------------------------ 群组成员管理(0x21/0x22/0x23)
 
-// handleGrpAdd 群加人(0x21):仅 conv 创建者/owner 可加;p2p 会话拒;群上限 50。
+// groupMemberAuthStore 可选存储面(*adapters.StoreAdapter 实现):授权判定与成员
+// 写入同一事务,消除帧面 GRP_ADD/GRP_KICK/GRP_LEAVE 的 TOCTOU(M-14)。
+type groupMemberAuthStore interface {
+	AddMembersAs(convID, actorID string, userIDs []string, now int64) (status string, added int, err error)
+	RemoveMemberAs(convID, actorID, targetID string) (status string, err error)
+	LeaveConvAs(convID, userID string) (status string, err error)
+}
+
+// handleGrpAdd 群加人(0x21):群主或群管理员可加;p2p 会话拒;群上限 50。
 // 成功后回通用 ACK,并向会话其他在线成员投递 NOTE(type=kp)触发成员刷新。
 func (srv *Server) handleGrpAdd(sess *Session, f *frame.Frame) {
 	var p frame.GrpAddPayload
@@ -406,6 +451,36 @@ func (srv *Server) handleGrpAdd(sess *Session, f *frame.Frame) {
 		return
 	}
 	conv, uid := *p.ConvID, sess.UserID()
+	if gs, ok := srv.store.(groupMemberAuthStore); ok {
+		status, _, err := gs.AddMembersAs(conv, uid, p.Members, time.Now().Unix())
+		if err != nil {
+			srv.enqueueInternalErr(sess, f, err)
+			return
+		}
+		switch status {
+		case "ok":
+			sess.Enqueue(ackFrame(f.RID, nil))
+			srv.notifyGroupChange(conv, uid, sess)
+		case "not_found":
+			sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
+		case "not_grp":
+			sess.Enqueue(errFromCode(ErrScopeDenied, "p2p 会话不支持群成员管理(§7)", f.RID))
+		case "frozen":
+			sess.Enqueue(errFromCode(ErrConvFrozen, "会话已被管理员冻结,暂不能变更成员(§7)", f.RID))
+		case "not_member":
+			sess.Enqueue(errFromCode(ErrNotMember, "非会话成员(§7)", f.RID))
+		case "denied":
+			sess.Enqueue(errFromCode(ErrScopeDenied, "仅群主或群管理员可加人/踢人(§7)", f.RID))
+		case "unknown_member":
+			sess.Enqueue(errFromCode(ErrBadRequestCode, "待加入成员不存在或 id 非法(§7)", f.RID))
+		case "group_full":
+			sess.Enqueue(errFromCode(ErrQuotaExceeded, "群成员数已达上限 50(§7)", f.RID))
+		default:
+			srv.enqueueInternalErr(sess, f, fmt.Errorf("GRP_ADD 未知状态 %q", status))
+		}
+		return
+	}
+	// 兼容测试桩(旧 Store 接口):先读角色再写(生产走上面的单事务路径)。
 	if !srv.grpPrecheck(sess, f, conv, uid, true) {
 		return
 	}
@@ -446,7 +521,8 @@ func (srv *Server) revokeConvMemberTempShares(convID, targetUser, reason string)
 	}
 }
 
-// handleGrpKick 群踢人(0x22):仅 conv 创建者/owner 可踢;p2p 会话拒;目标须为成员。
+// handleGrpKick 群踢人(0x22):owner 可踢 admin/member;admin 仅可踢 member;
+// p2p 会话拒;目标须为成员;不能踢自己。
 func (srv *Server) handleGrpKick(sess *Session, f *frame.Frame) {
 	var p frame.GrpKickPayload
 	if err := f.DecodeJSON(&p); err != nil {
@@ -462,19 +538,60 @@ func (srv *Server) handleGrpKick(sess *Session, f *frame.Frame) {
 		return
 	}
 	conv, uid := *p.ConvID, sess.UserID()
+	if gs, ok := srv.store.(groupMemberAuthStore); ok {
+		status, err := gs.RemoveMemberAs(conv, uid, *p.UserID)
+		if err != nil {
+			srv.enqueueInternalErr(sess, f, err)
+			return
+		}
+		switch status {
+		case "ok":
+			srv.revokeConvMemberTempShares(conv, *p.UserID, "conv_member_kicked")
+			sess.Enqueue(ackFrame(f.RID, nil))
+			srv.notifyGroupChange(conv, uid, sess)
+		case "not_found":
+			sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
+		case "not_grp":
+			sess.Enqueue(errFromCode(ErrScopeDenied, "p2p 会话不支持群成员管理(§7)", f.RID))
+		case "frozen":
+			sess.Enqueue(errFromCode(ErrConvFrozen, "会话已被管理员冻结,暂不能变更成员(§7)", f.RID))
+		case "not_member":
+			sess.Enqueue(errFromCode(ErrNotMember, "非会话成员(§7)", f.RID))
+		case "self":
+			sess.Enqueue(errFromCode(ErrScopeDenied, "不能踢出自己:请退群或转让群主后退群", f.RID))
+		case "denied":
+			sess.Enqueue(errFromCode(ErrScopeDenied, "群管理员仅可移除普通成员", f.RID))
+		case "target_missing":
+			sess.Enqueue(errFromCode(ErrNotMember, "目标用户非会话成员(§7)", f.RID))
+		default:
+			srv.enqueueInternalErr(sess, f, fmt.Errorf("GRP_KICK 未知状态 %q", status))
+		}
+		return
+	}
+	// 兼容测试桩(旧 Store 接口):授权判定在写事务外,仅测试使用。
 	if !srv.grpPrecheck(sess, f, conv, uid, true) {
 		return
 	}
-	// 群主自踢会让群变「无主」(与 handleGrpLeave 的 W6 同一约束):明确回
-	// ERR_SCOPE_DENIED 并指出出路(解散群或转让群主)。
 	if principal.Same(*p.UserID, uid) {
 		sess.Enqueue(errFromCode(ErrScopeDenied, "不能踢出自己:请退群或转让群主后退群", f.RID))
 		return
 	}
-	// 权限层级校验:owner 可踢 admin/member;admin 仅可踢 member。
-	actorRole, _ := srv.store.MemberRole(conv, uid)
-	targetRole, _ := srv.store.MemberRole(conv, *p.UserID)
-	if actorRole == "admin" && targetRole != "member" {
+	actorRole, aerr := srv.store.MemberRole(conv, uid)
+	if aerr != nil {
+		srv.enqueueInternalErr(sess, f, aerr)
+		return
+	}
+	targetRole, terr := srv.store.MemberRole(conv, *p.UserID)
+	if terr != nil {
+		srv.enqueueInternalErr(sess, f, terr)
+		return
+	}
+	if targetRole == "" {
+		sess.Enqueue(errFromCode(ErrNotMember, "目标用户非会话成员(§7)", f.RID))
+		return
+	}
+	// fail-closed:任何非 owner 角色都只可移除 member。
+	if actorRole != "owner" && targetRole != "member" {
 		sess.Enqueue(errFromCode(ErrScopeDenied, "群管理员仅可移除普通成员", f.RID))
 		return
 	}
@@ -507,12 +624,40 @@ func (srv *Server) handleGrpLeave(sess *Session, f *frame.Frame) {
 		return
 	}
 	conv, uid := *p.ConvID, sess.UserID()
+	if gs, ok := srv.store.(groupMemberAuthStore); ok {
+		status, err := gs.LeaveConvAs(conv, uid)
+		if err != nil {
+			srv.enqueueInternalErr(sess, f, err)
+			return
+		}
+		switch status {
+		case "ok":
+			srv.revokeConvMemberTempShares(conv, uid, "conv_member_left")
+			sess.Enqueue(ackFrame(f.RID, nil))
+			srv.notifyGroupChange(conv, uid, sess)
+		case "not_found":
+			sess.Enqueue(errFromCode(ErrConvNotFound, "会话不存在(§7)", f.RID))
+		case "not_grp":
+			sess.Enqueue(errFromCode(ErrScopeDenied, "p2p 会话不支持群成员管理(§7)", f.RID))
+		case "not_member":
+			sess.Enqueue(errFromCode(ErrNotMember, "非会话成员(§7)", f.RID))
+		case "owner":
+			sess.Enqueue(errFromCode(ErrScopeDenied,
+				"群主不能直接退群:请解散该群(或先转让群主)", f.RID))
+		default:
+			srv.enqueueInternalErr(sess, f, fmt.Errorf("GRP_LEAVE 未知状态 %q", status))
+		}
+		return
+	}
+	// 兼容测试桩(旧 Store 接口):授权判定在写事务外,仅测试使用。
 	if !srv.grpPrecheck(sess, f, conv, uid, false) {
 		return
 	}
-	// W6:群主退群会让群变成"无主"(没有 owner 就没人能加人/解散/改名,只能被
-	// 平台冻结)—— 直接拒,给明确出路:解散群,或(未来)转让群主。
-	if role, err := srv.store.MemberRole(conv, uid); err == nil && role == "owner" {
+	// W6:群主退群会让群变成"无主"—— 直接拒,给明确出路:解散群或先转让群主。
+	if role, err := srv.store.MemberRole(conv, uid); err != nil {
+		srv.enqueueInternalErr(sess, f, err)
+		return
+	} else if role == "owner" {
 		sess.Enqueue(errFromCode(ErrScopeDenied,
 			"群主不能直接退群:请解散该群(或先转让群主)", f.RID))
 		return

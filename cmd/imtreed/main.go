@@ -367,14 +367,16 @@ func run() error {
 	startedAt := time.Now()
 	authSvc.SetUserKicker(apiSrv.Registry())
 	authSvc.SetPushCleaner(db)
-	var pushDisp *push.Dispatcher
+	// 接口类型 nil = 未启用(不要用 *push.Dispatcher nil 传接口,typed-nil 会让
+	// h.pushDisp != nil 恒真,C-11)。
+	var pushDisp adminapi.PushDispatcher
 	if cfg.Push.Enabled {
 		vapidPath := filepath.Join(cfg.DataDir, "pki", "vapid.key")
 		vk, verr := push.LoadOrGenerateVAPID(vapidPath, cfg.Push.Subject)
 		if verr != nil {
 			return fmt.Errorf("初始化 VAPID 密钥: %w", verr)
 		}
-		pushDisp = push.NewDispatcher(db, vk, push.Config{
+		d := push.NewDispatcher(db, vk, push.Config{
 			Coalesce: time.Duration(max(1, cfg.Push.CoalesceSeconds)) * time.Second,
 			MaxFails: max(1, cfg.Push.MaxFails),
 			SSRF: push.SSRFOptions{
@@ -383,8 +385,9 @@ func run() error {
 				AllowPrivateHosts: cfg.Push.AllowPrivateWebhookHosts,
 			},
 		})
-		defer pushDisp.Close()
-		apiSrv.SetPushNotifier(pushDisp)
+		defer d.Close()
+		apiSrv.SetPushNotifier(d)
+		pushDisp = d
 		logger.Info("离线唤醒推送已启用", "vapid_key", vapidPath)
 	}
 	// M-5:附件上限读配置(config.Messages.AttachmentsMax,缺省 8),不在 api 层硬编码。
@@ -712,7 +715,7 @@ func run() error {
 		httpProxy.SetIsolatedOrigin(false)
 		mux.Handle("/proxy/", httpProxy.Handler()) // 同源模式:强制 sandbox CSP
 	}
-	wsSrv := transport.NewWSServer(apiSrv)            // WS 帧通道(/ws,PROTOCOL §2.1)
+	wsSrv := transport.NewWSServer(apiSrv) // WS 帧通道(/ws,PROTOCOL §2.1)
 	wsSrv.SetLimiter(lim)
 	wsSrv.SetConnLimits(cfg.MaxConns, cfg.PerIPConns) // 并发连接上限(config 拍板)
 	wsSrv.SetOrigins(cfg.AllowedOrigins)              // 浏览器 Origin 白名单(空=严格同源)
@@ -763,9 +766,12 @@ func run() error {
 	}
 	adminH := adminapi.NewHandler(authSvc, db, adminOpts...)
 	mux.Handle("/v1/", adminH)
-	mux.HandleFunc("GET /s", adminH.LandingPage)      // 临时分享落地页(服务器地址 /s#ticket)
+	mux.HandleFunc("GET /s", adminH.LandingPage)         // 临时分享落地页(服务器地址 /s#ticket)
 	mux.HandleFunc("GET /qr", adminH.QRLoginLandingPage) // 扫码登录落地页(/qr#request_id)
 	if cfg.WebDir != "" {
+		if st, serr := os.Stat(cfg.WebDir); serr != nil || !st.IsDir() {
+			return fmt.Errorf("config: web_dir %q 不存在或不是目录: %v", cfg.WebDir, serr)
+		}
 		mux.Handle("/", newWebStaticHandler(cfg.WebDir)) // 仅主 mux 托管 SPA,绝不挂 proxyMux
 		logger.Info("托管静态前端产物", "web_dir", cfg.WebDir)
 	}

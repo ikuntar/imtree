@@ -31,11 +31,21 @@ type PushStore interface {
 	ActivePushSubscriptionCount(ctx context.Context) (int, error)
 }
 
+// pushLimitStore 可选面:把订阅数上限与 upsert 放进同一事务(测试 stub 可
+// 不实现,回落 handler 侧预检)。
+type pushLimitStore interface {
+	UpsertPushSubscriptionWithLimit(ctx context.Context, s store.PushSubscription, limit int) (id string, limitHit bool, err error)
+}
+
 // WithPush 注入推送调度器与配置(disp 可为 nil 表示未启用)。
 func WithPush(disp PushDispatcher, cfg config.Push) Option {
 	return func(h *Handler) {
-		h.pushDisp = disp
-		h.pushEnabled = cfg.Enabled
+		h.pushEnabled = cfg.Enabled && disp != nil
+		if h.pushEnabled {
+			h.pushDisp = disp
+		} else {
+			h.pushDisp = nil
+		}
 		h.pushSSRF = push.SSRFOptions{
 			Timeout:           time.Duration(max(1, cfg.TimeoutSeconds)) * time.Second,
 			AllowedHosts:      cfg.AllowedHosts,
@@ -127,6 +137,10 @@ func (h *Handler) pushListSubscriptions(w http.ResponseWriter, r *http.Request, 
 }
 
 func (h *Handler) pushUpsertSubscription(w http.ResponseWriter, r *http.Request, uid, deviceID string) {
+	if !h.pushEnabled || h.pushDisp == nil {
+		writeErr(w, newErr(CodeBadRequest, "服务端未启用离线推送"))
+		return
+	}
 	ps, ok := h.pushStore()
 	if !ok {
 		writeErr(w, newErr(ErrInternal, "推送存储面未装配"))
@@ -161,33 +175,13 @@ func (h *Handler) pushUpsertSubscription(w http.ResponseWriter, r *http.Request,
 		writeErr(w, newErr(CodeBadRequest, "订阅参数超长"))
 		return
 	}
-	cnt, err := ps.CountUserPushSubscriptions(r.Context(), uid)
-	if err != nil {
-		writeErr(w, newErr(ErrInternal, "统计推送订阅失败: %v", err))
-		return
-	}
-	if cnt >= maxPushSubscriptionsPerUser {
-		// 若是更新同一 endpoint 仍允许放行
-		existing, _ := ps.ListUserPushSubscriptions(r.Context(), uid)
-		found := false
-		for _, s := range existing {
-			if s.DeviceID == deviceID && s.Endpoint == endpoint {
-				found = true
-				break
-			}
-		}
-		if !found {
-			writeErr(w, newErr(CodeBadRequest, "推送订阅数已达上限(%d)，请先删除旧订阅", maxPushSubscriptionsPerUser))
-			return
-		}
-	}
 	id, err := newID()
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "生成订阅 ID: %v", err))
 		return
 	}
 	now := h.now().Unix()
-	savedID, err := ps.UpsertPushSubscription(r.Context(), store.PushSubscription{
+	sub := store.PushSubscription{
 		ID:          id,
 		UserID:      uid,
 		DeviceID:    deviceID,
@@ -198,10 +192,46 @@ func (h *Handler) pushUpsertSubscription(w http.ResponseWriter, r *http.Request,
 		SecretToken: strings.TrimSpace(req.SecretToken),
 		CreatedAt:   now,
 		UpdatedAt:   now,
-	})
-	if err != nil {
-		writeErr(w, newErr(ErrInternal, "保存推送订阅失败: %v", err))
-		return
+	}
+	var savedID string
+	if ls, ok := ps.(pushLimitStore); ok {
+		// C-04:上限检查与写入同一事务,并发请求无法突破 20 条上限。
+		var limitHit bool
+		savedID, limitHit, err = ls.UpsertPushSubscriptionWithLimit(r.Context(), sub, maxPushSubscriptionsPerUser)
+		if err != nil {
+			writeErr(w, newErr(ErrInternal, "保存推送订阅失败: %v", err))
+			return
+		}
+		if limitHit {
+			writeErr(w, newErr(CodeBadRequest, "推送订阅数已达上限(%d)，请先删除旧订阅", maxPushSubscriptionsPerUser))
+			return
+		}
+	} else {
+		cnt, cerr := ps.CountUserPushSubscriptions(r.Context(), uid)
+		if cerr != nil {
+			writeErr(w, newErr(ErrInternal, "统计推送订阅失败: %v", cerr))
+			return
+		}
+		if cnt >= maxPushSubscriptionsPerUser {
+			// 若是更新同一 endpoint 仍允许放行
+			existing, _ := ps.ListUserPushSubscriptions(r.Context(), uid)
+			found := false
+			for _, s := range existing {
+				if s.DeviceID == deviceID && s.Endpoint == endpoint {
+					found = true
+					break
+				}
+			}
+			if !found {
+				writeErr(w, newErr(CodeBadRequest, "推送订阅数已达上限(%d)，请先删除旧订阅", maxPushSubscriptionsPerUser))
+				return
+			}
+		}
+		savedID, err = ps.UpsertPushSubscription(r.Context(), sub)
+		if err != nil {
+			writeErr(w, newErr(ErrInternal, "保存推送订阅失败: %v", err))
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":        savedID,
@@ -240,7 +270,7 @@ func (h *Handler) pushTest(w http.ResponseWriter, r *http.Request, uid, deviceID
 		return
 	}
 	if h.limiter != nil {
-		if ok, afterMs := h.limiter.Allow(ratelimit.KindInvite, "push-test:"+uid); !ok {
+		if ok, afterMs := h.limiter.Allow(ratelimit.KindPushTest, "push-test:"+uid); !ok {
 			writeErr(w, newErr(ErrRateLimited, "测试推送过于频繁,请稍后重试(%dms)", afterMs))
 			return
 		}
@@ -257,7 +287,10 @@ func (h *Handler) pushTest(w http.ResponseWriter, r *http.Request, uid, deviceID
 	var req struct {
 		ID string `json:"id"`
 	}
-	_ = decode(r, &req)
+	if e := decodeOptional(r, &req); e != nil {
+		writeErr(w, e)
+		return
+	}
 	rows, err := ps.ListUserPushSubscriptions(r.Context(), uid)
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "查询推送订阅失败: %v", err))

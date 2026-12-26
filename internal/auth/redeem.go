@@ -177,6 +177,16 @@ func (s *Service) RedeemL1(ctx context.Context, code string) (string, error) {
 	return userID, nil
 }
 
+// revokeL1CodesTx 作废该用户全部未消费的 L1 码(改密/口令重置/停用路径必须
+// 调用):预签的 L1 码(最长 2h)在口令重置后仍可换取新会话,会绕过「全端吊销」。
+func revokeL1CodesTx(ctx context.Context, tx *sql.Tx, userID string) error {
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE l1_codes SET status='revoked' WHERE user_id=? AND status IN ('pending','bound')`, userID); err != nil {
+		return newErr(ErrCodeInternal, "作废未用 L1 码: %v", err)
+	}
+	return nil
+}
+
 // RevokeL1 管理员作废一个未消耗码(pending/bound → revoked)。
 func (s *Service) RevokeL1(ctx context.Context, id string) error {
 	return s.store.InTx(ctx, func(tx *sql.Tx) error {

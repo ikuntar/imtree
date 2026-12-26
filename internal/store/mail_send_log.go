@@ -66,8 +66,16 @@ func (d *DB) ReserveMailSend(ctx context.Context, req ReserveMailReq) (reason st
 					return nil
 				}
 				if req.Purpose == "login" && req.DailySoftRatioPct > 0 {
+					// 软降级只统计 login 用途自身用量:reset_password 等虽占全局
+					// 日硬顶,但不应该把登录验证码提前推过 80% 软阈值(A-02)。
+					var loginCount int64
+					if e := tx.QueryRowContext(ctx,
+						`SELECT COUNT(*) FROM mail_send_log WHERE day_utc=? AND purpose='login' AND (status='sent' OR (status='pending' AND created_at>?))`,
+						req.DayUTC, staleBefore).Scan(&loginCount); e != nil {
+						return e
+					}
 					softThreshold := int64(SoftThreshold(req.DailyLimit, req.DailySoftRatioPct))
-					if globalCount >= softThreshold {
+					if loginCount >= softThreshold {
 						reason = QuotaDailySoft
 						return nil
 					}
@@ -156,6 +164,22 @@ func (d *DB) MailDailyCounts(ctx context.Context, dayUTC string, now int64) (sen
 		staleBefore, dayUTC).Scan(&sentToday, &failedToday)
 	if err != nil {
 		return 0, 0, fmt.Errorf("store: 统计当日邮件发送: %w", err)
+	}
+	return sentToday, failedToday, nil
+}
+
+// MailDailyCountsByPurpose 按 purpose 统计当日已占用量与失败量(login 软降级
+// 阈值只看 login 自身用量,避免 reset_password 等用途把它提前推过阈值)。
+func (d *DB) MailDailyCountsByPurpose(ctx context.Context, dayUTC string, now int64, purpose string) (sentToday, failedToday int64, err error) {
+	staleBefore := now - mailPendingStaleSecs
+	err = d.QueryRow(ctx,
+		`SELECT
+		   COALESCE(SUM(CASE WHEN status='sent' OR (status='pending' AND created_at>?) THEN 1 ELSE 0 END), 0),
+		   COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END), 0)
+		 FROM mail_send_log WHERE day_utc=? AND purpose=?`,
+		staleBefore, dayUTC, purpose).Scan(&sentToday, &failedToday)
+	if err != nil {
+		return 0, 0, fmt.Errorf("store: 统计当日邮件发送(%s): %w", purpose, err)
 	}
 	return sentToday, failedToday, nil
 }

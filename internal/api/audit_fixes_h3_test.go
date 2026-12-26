@@ -106,6 +106,9 @@ type convGoneStore struct{ *stubStore }
 
 func (convGoneStore) LeaveConv(_, _ string) error { return errConvMissing }
 
+// LeaveConvAs 覆盖新单事务路径(嵌入的 stubStore 会走"ok")。
+func (convGoneStore) LeaveConvAs(_, _ string) (string, error) { return "not_found", nil }
+
 // M-3③:GRP_LEAVE 落库时目标不存在 → ERR_CONV_NOT_FOUND + 通用文案。
 func TestGrpLeaveMissingConvNotFound(t *testing.T) {
 	base := grpStore()

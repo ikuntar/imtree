@@ -31,6 +31,11 @@ const (
 	// 帧控制面与节点注册限速档(防控制面泛洪与审计写放大)。
 	KindCtrl   = "ctrl"    // user/node 维度:120/分钟(STREAM_OPEN/PULL/NOTE/SVC_LIST/LAN_AUTH_REQ)
 	KindSvcReg = "svc_reg" // node 维度:30/分钟(SVC_REG)
+	// 扫码临时登录公开端点分档(按来源 IP;匿名可达,防读放大/写放大)。
+	KindQRStart  = "qr_start"  // 10/分钟
+	KindQRRedeem = "qr_redeem" // 30/分钟
+	KindQRStatus = "qr_status" // 180/分钟(客户端约 1s 轮询)
+	KindPushTest = "push_test" // 10/分钟/用户(/v1/push/test 专用档)
 )
 
 // ErrUnknownKind 供上层做严格校验(保留;本包 Allow 对未知 kind 默认放行)。
@@ -84,5 +89,9 @@ func DefaultRules() map[string]Rule {
 		KindEmailCodeIP: {Cap: 15, Per: 15, Period: time.Hour},
 		KindCtrl:        {Cap: 120, Per: 120, Period: time.Minute},
 		KindSvcReg:      {Cap: 30, Per: 30, Period: time.Minute},
+		KindQRStart:     {Cap: 10, Per: 10, Period: time.Minute},
+		KindQRRedeem:    {Cap: 30, Per: 30, Period: time.Minute},
+		KindQRStatus:    {Cap: 180, Per: 180, Period: time.Minute},
+		KindPushTest:    {Cap: 10, Per: 10, Period: time.Minute},
 	}
 }

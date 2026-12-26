@@ -399,6 +399,12 @@ func TestForgotPasswordResetSelf(t *testing.T) {
 	}
 	resetCode := env.mailer.lastCode(t, "bob@example.com")
 
+	// H-2:重置前预签一个未消费 L1 码,口令重置后必须一并作废(不可复活会话)
+	preL1, _, l1err := env.svc.CreateL1Code(context.Background(), "u-bob", 10*time.Minute)
+	if l1err != nil {
+		t.Fatalf("CreateL1Code: %v", l1err)
+	}
+
 	// 错码拒
 	rec := env.do(http.MethodPost, "/v1/auth/password-reset", map[string]any{
 		"email": "bob@example.com", "code": "000000", "new_password": "new-password-9",
@@ -418,6 +424,10 @@ func TestForgotPasswordResetSelf(t *testing.T) {
 	// 原设备 token 已全部吊销
 	if _, err := env.svc.VerifyAccess(context.Background(), tok1); err == nil {
 		t.Fatal("old access token should be revoked after self password reset")
+	}
+	// H-2:重置前预签的 L1 码在重置后不可再核销
+	if _, err := env.svc.RedeemL1(context.Background(), preL1); err == nil {
+		t.Fatal("pre-signed L1 code must be revoked after self password reset")
 	}
 
 	// 关闭 login_code_enabled 时仍允许发 reset_password 码

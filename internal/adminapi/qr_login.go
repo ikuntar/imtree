@@ -69,21 +69,31 @@ func (h *Handler) qrPublicBase(r *http.Request) string {
 			return base
 		}
 	}
+	// 反代 TLS 终结时 r.TLS==nil 但 XFP=https(仅受信代理可信),必须优先
+	// TrustedScheme,否则会把二维码/深链降级成明文 http(M-2)。
 	scheme := "https"
-	if h.trustedProxies != nil && h.trustedProxies.TrustedScheme(r) == "http" {
-		scheme = "http"
+	if h.trustedProxies != nil {
+		scheme = h.trustedProxies.TrustedScheme(r)
 	} else if r.TLS == nil {
 		scheme = "http"
 	}
-	return scheme + "://" + r.Host
+	host := strings.TrimSpace(r.Host)
+	if host == "" || strings.ContainsAny(host, " 	\r\n\x00/@\\") {
+		host = "localhost" // 与 tempBaseURL 同口径:非法 Host 不原样回显(M-3)
+	}
+	return scheme + "://" + host
 }
 
-func (h *Handler) allowQRStart(r *http.Request) bool {
+func (h *Handler) allowQRKind(r *http.Request, kind, keyPrefix string) bool {
 	if h.limiter == nil {
 		return true
 	}
-	ok, _ := h.limiter.Allow(ratelimit.KindInvite, "qr:"+h.clientIP(r))
+	ok, _ := h.limiter.Allow(kind, keyPrefix+":"+h.clientIP(r))
 	return ok
+}
+
+func (h *Handler) allowQRStart(r *http.Request) bool {
+	return h.allowQRKind(r, ratelimit.KindQRStart, "qr")
 }
 
 // qrLoginStart POST /v1/qr/login/start(免登录)
@@ -101,11 +111,13 @@ func (h *Handler) qrLoginStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		DeviceID   string `json:"device_id"`
 		DeviceName string `json:"device_name"`
 		UA         string `json:"ua"`
 	}
-	_ = decode(r, &req)
+	if e := decodeOptional(r, &req); e != nil {
+		writeErr(w, e)
+		return
+	}
 	reqID, err := qrRandHex(16)
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "生成请求 ID: %v", err))
@@ -116,15 +128,14 @@ func (h *Handler) qrLoginStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, newErr(ErrInternal, "生成轮询密钥: %v", err))
 		return
 	}
-	devID := strings.TrimSpace(req.DeviceID)
-	if devID == "" || !validID(devID) {
-		sfx, err := qrRandHex(6)
-		if err != nil {
-			writeErr(w, newErr(ErrInternal, "生成设备 ID: %v", err))
-			return
-		}
-		devID = "qr-" + sfx
+	// M-5:扫码会话的 device_id 一律服务端生成(qr-<12hex>),忽略客户端值,
+	// 避免指定既有 device_id 触发 redeem 顶号/清 token_hash。
+	sfx, err := qrRandHex(6)
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "生成设备 ID: %v", err))
+		return
 	}
+	devID := "qr-" + sfx
 	devName := strings.TrimSpace(req.DeviceName)
 	if len(devName) > 80 {
 		devName = devName[:80]
@@ -168,6 +179,10 @@ func (h *Handler) qrLoginStatus(w http.ResponseWriter, r *http.Request, id strin
 	if !checkGET(w, r) {
 		return
 	}
+	if !h.allowQRKind(r, ratelimit.KindQRStatus, "qr-status") {
+		writeErr(w, newErr(ErrRateLimited, "请求过于频繁,请稍后再试"))
+		return
+	}
 	qs, ok := h.users.(qrLoginStore)
 	if !ok {
 		writeErr(w, newErr(ErrInternal, "扫码登录存储面未装配"))
@@ -203,7 +218,7 @@ func (h *Handler) qrLoginRedeem(w http.ResponseWriter, r *http.Request, id strin
 	if !checkPOST(w, r) {
 		return
 	}
-	if !h.allowQRStart(r) {
+	if !h.allowQRKind(r, ratelimit.KindQRRedeem, "qr-redeem") {
 		writeErr(w, newErr(ErrRateLimited, "请求过于频繁,请稍后再试"))
 		return
 	}
@@ -221,15 +236,37 @@ func (h *Handler) qrLoginRedeem(w http.ResponseWriter, r *http.Request, id strin
 		PollSecret string `json:"poll_secret"`
 	}
 	if e := decode(r, &req); e != nil {
-		writeErr(w, e)
-		return
+		// 兼容旧口径:允许仅用 X-QR-Poll-Secret 头传密钥(空体/无 body)。
+		if strings.TrimSpace(r.Header.Get("X-QR-Poll-Secret")) == "" {
+			writeErr(w, e)
+			return
+		}
 	}
-	if strings.TrimSpace(req.PollSecret) == "" {
+	secret := strings.TrimSpace(req.PollSecret)
+	if secret == "" {
+		secret = strings.TrimSpace(r.Header.Get("X-QR-Poll-Secret"))
+	}
+	if secret == "" {
 		writeErr(w, errQRInvalid())
 		return
 	}
 	now := h.now().Unix()
-	row, consumed, err := qs.ConsumeQRLogin(r.Context(), id, qrSecretHash(strings.TrimSpace(req.PollSecret)), now)
+	// L-6:先做只读预检(存在/已批准/未过期/密钥匹配/审批者仍活跃),避免
+	// 账号停用等可预期失败把有效请求先烧掉;最终仍以 ConsumeQRLogin 的事务
+	// 条件更新为准(防重放/并发双花)。
+	if pre, found, gerr := qs.GetQRLogin(r.Context(), id); gerr != nil {
+		writeErr(w, newErr(ErrInternal, "读扫码请求: %v", gerr))
+		return
+	} else if !found || pre.Status != "approved" || pre.ExpiresAt <= now ||
+		subtle.ConstantTimeCompare([]byte(pre.PollSecretHash), []byte(qrSecretHash(secret))) != 1 {
+		h.auditOp(audit.IPActor(h.clientIP(r)), audit.ActionQRLoginDenied, "qr:"+id, true)
+		writeErr(w, errQRInvalid())
+		return
+	} else if err := issuer.EnsureActive(r.Context(), pre.ApprovedBy); err != nil {
+		writeErr(w, mapAuthErr(err))
+		return
+	}
+	row, consumed, err := qs.ConsumeQRLogin(r.Context(), id, qrSecretHash(secret), now)
 	if err != nil {
 		writeErr(w, newErr(ErrInternal, "核销扫码请求: %v", err))
 		return
@@ -267,6 +304,10 @@ func (h *Handler) qrLoginRedeem(w http.ResponseWriter, r *http.Request, id strin
 		writeErr(w, mapAuthErr(err))
 		return
 	}
+	maxExpOut := pair.SessionMaxExp
+	if maxExpOut <= 0 {
+		maxExpOut = now + row.SessionTTLSecs
+	}
 	h.auditOpDetail(row.ApprovedBy, audit.ActionQRLoginRedeem, "qr:"+id,
 		map[string]any{"device_id": row.DeviceID, "ttl_secs": row.SessionTTLSecs}, true)
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -275,7 +316,7 @@ func (h *Handler) qrLoginRedeem(w http.ResponseWriter, r *http.Request, id strin
 		"access_token":    pair.AccessToken,
 		"refresh_token":   pair.RefreshToken,
 		"expires_at":      time.Unix(pair.ExpiresAt, 0).UTC().Format(time.RFC3339),
-		"session_max_exp": now + row.SessionTTLSecs,
+		"session_max_exp": maxExpOut,
 	})
 }
 
@@ -317,6 +358,20 @@ func (h *Handler) qrLoginApprove(w http.ResponseWriter, r *http.Request, uid, de
 	if !checkPOST(w, r) {
 		return
 	}
+	// H-1:临时会话不得批准新的扫码登录(否则可自助续出最长 24h 的新会话,
+	// 绕过临时会话硬上限)。
+	if sc, ok := h.cred.(SessionCapChecker); ok {
+		capped, cerr := sc.DeviceSessionCapped(r.Context(), uid, deviceID)
+		if cerr != nil {
+			writeErr(w, newErr(ErrInternal, "查受限会话: %v", cerr))
+			return
+		}
+		if capped {
+			h.auditOp(uid, audit.ActionQRLoginDenied, "qr:"+id, true)
+			writeErr(w, newErr(ErrScopeDenied, "临时会话不可批准扫码登录"))
+			return
+		}
+	}
 	qs, ok := h.users.(qrLoginStore)
 	if !ok {
 		writeErr(w, newErr(ErrInternal, "扫码登录存储面未装配"))
@@ -325,7 +380,10 @@ func (h *Handler) qrLoginApprove(w http.ResponseWriter, r *http.Request, uid, de
 	var req struct {
 		SessionTTLSecs int64 `json:"session_ttl_secs"`
 	}
-	_ = decode(r, &req)
+	if e := decodeOptional(r, &req); e != nil {
+		writeErr(w, e)
+		return
+	}
 	ttl := req.SessionTTLSecs
 	if ttl <= 0 {
 		ttl = qrLoginDefaultSessTTL

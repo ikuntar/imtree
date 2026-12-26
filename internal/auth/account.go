@@ -123,6 +123,9 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentDeviceID, o
 			s.Now().Unix(), userID); err != nil {
 			return newErr(ErrCodeInternal, "作废未用邮箱验证码: %v", err)
 		}
+		if err := revokeL1CodesTx(ctx, tx, userID); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err == nil {

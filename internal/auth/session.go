@@ -20,9 +20,10 @@ const (
 
 // TokenPair L2 双凭证(§3.1)。
 type TokenPair struct {
-	AccessToken  string
-	RefreshToken string
-	ExpiresAt    int64 // access 过期(unix 秒)
+	AccessToken   string
+	RefreshToken  string
+	ExpiresAt     int64 // access 过期(unix 秒)
+	SessionMaxExp int64 // 临时会话硬上限(unix 秒;0=无独立上限)
 }
 
 // issueOneTx 单事务内签发一张 JWT 并登记 issued_tokens(禁嵌套 InTx:
@@ -89,7 +90,7 @@ func (s *Service) IssuePairWithSessionTTL(ctx context.Context, userID, deviceID 
 		if err != nil {
 			return err
 		}
-		pair = &TokenPair{AccessToken: access, RefreshToken: refresh, ExpiresAt: aexp}
+		pair = &TokenPair{AccessToken: access, RefreshToken: refresh, ExpiresAt: aexp, SessionMaxExp: sessionMaxExp}
 		return nil
 	})
 	if err != nil {
@@ -157,15 +158,27 @@ func (s *Service) RotateForDevice(ctx context.Context, refreshToken, expectedDev
 			return newErr(ErrCodeTokenRevoked, "凭证已吊销")
 		}
 		nowUnix := s.Now().Unix()
-		// 临时会话硬上限(如扫码登录 2h):仅吊销当前临时设备,绝不连带登出用户的其他设备
+		// 临时会话硬上限(如扫码登录 2h):只吊销已到期的受限凭证,绝不误伤同
+		// device_id 上的普通会话;仅当该设备没有剩余可用会话时才撤销设备。
 		if sessionMaxExp.Valid && sessionMaxExp.Int64 > 0 && nowUnix >= sessionMaxExp.Int64 {
 			if _, err := tx.ExecContext(ctx, `UPDATE issued_tokens SET status='revoked'
-				WHERE user_id=? AND device_id=? AND status IN ('active','rotated')`, uid, claims.DeviceID); err != nil {
+				WHERE user_id=? AND device_id=? AND status IN ('active','rotated')
+				  AND session_max_exp IS NOT NULL AND session_max_exp <= ?`,
+				uid, claims.DeviceID, sessionMaxExp.Int64); err != nil {
 				return newErr(ErrCodeInternal, "吊销到期临时会话: %v", err)
 			}
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE devices SET token_hash='', revoked=1 WHERE user_id=? AND id=?`, uid, claims.DeviceID); err != nil {
-				return newErr(ErrCodeInternal, "清到期临时设备凭证: %v", err)
+			var remaining int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM issued_tokens
+				WHERE user_id=? AND device_id=? AND status='active'
+				  AND (session_max_exp IS NULL OR session_max_exp > ?)`,
+				uid, claims.DeviceID, nowUnix).Scan(&remaining); err != nil {
+				return newErr(ErrCodeInternal, "查剩余设备会话: %v", err)
+			}
+			if remaining == 0 {
+				if _, err := tx.ExecContext(ctx,
+					`UPDATE devices SET token_hash='', revoked=1 WHERE user_id=? AND id=?`, uid, claims.DeviceID); err != nil {
+					return newErr(ErrCodeInternal, "清到期临时设备凭证: %v", err)
+				}
 			}
 			authErr = newErr(ErrCodeTokenExpired, "临时会话已到期,请重新登录")
 			return nil
@@ -201,7 +214,7 @@ func (s *Service) RotateForDevice(ctx context.Context, refreshToken, expectedDev
 		if err != nil {
 			return err
 		}
-		pair = &TokenPair{AccessToken: access, RefreshToken: refresh, ExpiresAt: aexp}
+		pair = &TokenPair{AccessToken: access, RefreshToken: refresh, ExpiresAt: aexp, SessionMaxExp: carryMaxExp}
 		return nil
 	})
 	if err != nil {
@@ -260,6 +273,26 @@ func (s *Service) Logout(ctx context.Context, userID, deviceID string) error {
 		s.cleanPushDevice(ctx, userID, deviceID)
 	}
 	return err
+}
+
+// DeviceSessionCapped 报告 (userID, deviceID) 当前是否处于带 session_max_exp
+// 的受限会话(如扫码临时登录)。受限会话不得再自助签发 L1 码或批准新的扫码
+// 登录,否则可借此换出无上限的普通会话,绕过临时会话硬上限(H-1)。
+func (s *Service) DeviceSessionCapped(ctx context.Context, userID, deviceID string) (bool, error) {
+	if deviceID == "" {
+		return false, nil
+	}
+	var one int
+	err := s.store.QueryRow(ctx, `SELECT 1 FROM issued_tokens
+		WHERE user_id=? AND device_id=? AND status='active' AND session_max_exp IS NOT NULL
+		LIMIT 1`, userID, deviceID).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, newErr(ErrCodeInternal, "查受限会话: %v", err)
+	}
+	return true, nil
 }
 
 // VerifyAccess access 校验(供 api/HTTP 数据面):验签+exp+jti 状态(§3.1)。

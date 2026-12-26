@@ -83,6 +83,18 @@ type MailSendLogStore interface {
 	MailDailyCounts(ctx context.Context, dayUTC string, now int64) (sentToday, failedToday int64, err error)
 }
 
+// mailPurposeCounter 可选面:按 purpose 统计当日邮件用量(login 软降级阈值只
+// 看 login 自身,不被 reset_password 挤占;测试 stub 未实现时回落总计数)。
+type mailPurposeCounter interface {
+	MailDailyCountsByPurpose(ctx context.Context, dayUTC string, now int64, purpose string) (sentToday, failedToday int64, err error)
+}
+
+// SessionCapChecker 受限会话判定面(*auth.Service 实现:扫码临时会话的
+// session_max_exp 非空)。受限会话不得再签 L1 或批准扫码登录(防上限绕过,H-1)。
+type SessionCapChecker interface {
+	DeviceSessionCapped(ctx context.Context, userID, deviceID string) (bool, error)
+}
+
 // emailRegisterRegistrar 邮箱验证码 + 邀请码原子注册面(*auth.Service 实现)。
 // 供 redeemInvite 带邮箱分支类型断言;缺失时该分支 500(不回退无验证码建号)。
 type emailRegisterRegistrar interface {
@@ -118,9 +130,9 @@ type Handler struct {
 	ukicker          UserKicker              // 按用户踢线面(nil=不即时断连)
 	uekicker         UserExceptKicker        // 按用户踢线(保留指定设备)
 	// 临时服务转发（独立于 grants；见 temp_options.go）
-	tempShares    TempShareStore  // 持久面(nil=端点 503)
-	tempCloser    TempShareCloser // 活跃流关闭钩子(nil=只撤库)
-	tempAgent     TempAgentIssuer // App 临时 agent 凭证签发器
+	tempShares     TempShareStore  // 持久面(nil=端点 503)
+	tempCloser     TempShareCloser // 活跃流关闭钩子(nil=只撤库)
+	tempAgent      TempAgentIssuer // App 临时 agent 凭证签发器
 	tempPublicURL  TempPublicURLFunc
 	tempProxyURL   string // /proxy/ 隔离域基地址(如 https://proxy.example.com)
 	trustedProxies *httpx.TrustedProxies
@@ -138,6 +150,11 @@ type Handler struct {
 	diskStateFn   func() any
 	backupDir     string
 	startedAt     time.Time
+	// overview 统计短 TTL 缓存(5s):避免管理台轮询反复全表 COUNT/SUM。
+	ovMu     sync.Mutex
+	ovAt     time.Time
+	ovCounts store.OverviewCounts
+	ovValid  bool
 }
 
 // NewHandler 装配;cred 为 *auth.Service(或其方法子集实现),users 为 *store.DB;

@@ -128,7 +128,7 @@ func Default() *Config {
 	}
 	c.Push = Push{
 		Enabled:         false,
-		Subject:         "mailto:admin@imtree.local",
+		Subject:         "mailto:admin@example.com",
 		CoalesceSeconds: 5,
 		MaxFails:        10,
 		TimeoutSeconds:  8,
@@ -494,10 +494,37 @@ func (c *Config) Validate() error {
 	}
 	if c.Push.Subject != "" {
 		s := strings.TrimSpace(c.Push.Subject)
-		if !strings.HasPrefix(s, "mailto:") && !strings.HasPrefix(s, "https://") {
-			return fmt.Errorf("config: push.subject 须以 mailto: 或 https:// 开头")
+		u, uerr := url.Parse(s)
+		if uerr != nil {
+			return fmt.Errorf("config: push.subject 非法: %w", uerr)
+		}
+		switch {
+		case strings.HasPrefix(s, "mailto:"):
+			addr := strings.TrimPrefix(s, "mailto:")
+			if addr == "" || !strings.Contains(addr, "@") || strings.HasPrefix(addr, "@") || strings.HasSuffix(addr, "@") {
+				return fmt.Errorf("config: push.subject mailto 须含合法邮箱地址: %q", s)
+			}
+		case u.Scheme == "https" && u.Host != "":
+		default:
+			return fmt.Errorf("config: push.subject 须为 mailto:<addr> 或 https://<host>")
 		}
 		c.Push.Subject = s
+	}
+	// allowed_origins:校验并归一化为 scheme://host[:port](合法 Origin 无路径/
+	// 查询/尾斜;大小写统一,避免逐字比较永不命中,F-08)。
+	for i, raw := range c.AllowedOrigins {
+		s := strings.TrimSpace(raw)
+		if s == "*" {
+			c.AllowedOrigins[i] = "*"
+			continue
+		}
+		s = strings.TrimRight(s, "/")
+		u, uerr := url.Parse(s)
+		if uerr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+			u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			return fmt.Errorf("config: allowed_origins[%d]=%q 非法(须为 http(s)://host[:port],不含路径/查询)", i, raw)
+		}
+		c.AllowedOrigins[i] = strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 	}
 	if err := validateEmbeddedNode(&c.Node); err != nil {
 		return err

@@ -68,7 +68,7 @@ type codeTemplate struct {
 	action  string
 }
 
-// codeTemplates 覆盖 6 种验证码用途;change_email_old 与 change_email_new
+// codeTemplates 覆盖 7 种验证码用途;change_email_old 与 change_email_new
 // 的标题/正文必须明确区分「当前邮箱」与「新邮箱地址」,避免用户误操作。
 var codeTemplates = map[string]codeTemplate{
 	"login":            {"【imtree】登录验证码", "您正在登录 imtree 账号"},

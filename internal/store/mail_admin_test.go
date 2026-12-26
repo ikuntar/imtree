@@ -217,7 +217,8 @@ func TestReserveMailSendHardAndSoftLimits(t *testing.T) {
 		t.Fatalf("被拦截请求不应插入行,实际 %d 行", n)
 	}
 
-	// 软阈值只拦 login(到达硬顶前),register/change_password 仍放行。
+	// 软阈值只统计 login 用途自身用量:8 条 register 只占全局硬顶,
+	// 不应把 login 推过 80% 软阈值(A-02)。
 	db2 := openMailAdminTestDB(t)
 	for i := range 8 {
 		seedMailSendRow(t, db2, fmt.Sprintf("seed-%d", i), "2026-12-22",
@@ -233,20 +234,36 @@ func TestReserveMailSendHardAndSoftLimits(t *testing.T) {
 		DailySoftRatioPct: 80,
 	}
 	reason, err = db2.ReserveMailSend(ctx, softBase)
-	if err != nil || reason != QuotaDailySoft {
-		t.Fatalf("login 达软阈值应 %q,实际 reason=%q err=%v", QuotaDailySoft, reason, err)
+	if err != nil || reason != QuotaOK {
+		t.Fatalf("非 login 用量不应触发 login 软阈值,实际 reason=%q err=%v", reason, err)
 	}
-	if n := countMailSendRows(t, db2, ` WHERE id=?`, "soft-login"); n != 0 {
+	// 8 条 login 行才触发 login 软阈值;register/change_password 仍放行。
+	db3 := openMailAdminTestDB(t)
+	for i := range 8 {
+		seedMailSendRow(t, db3, fmt.Sprintf("seed-login-%d", i), "2026-12-22",
+			"seed@example.com", "login", "", "sent", 1000)
+	}
+	reason, err = db3.ReserveMailSend(ctx, softBase)
+	if err != nil || reason != QuotaDailySoft {
+		t.Fatalf("login 自身达软阈值应 %q,实际 reason=%q err=%v", QuotaDailySoft, reason, err)
+	}
+	if n := countMailSendRows(t, db3, ` WHERE id=?`, "soft-login"); n != 0 {
 		t.Fatalf("软阈值拦截不应插入行,实际 %d 行", n)
 	}
 	for _, purpose := range []string{"register", "change_password"} {
 		req := softBase
 		req.ID = "soft-" + purpose
 		req.Purpose = purpose
-		reason, err = db2.ReserveMailSend(ctx, req)
+		reason, err = db3.ReserveMailSend(ctx, req)
 		if err != nil || reason != QuotaOK {
 			t.Fatalf("软阈值不应拦 %s,实际 reason=%q err=%v", purpose, reason, err)
 		}
+	}
+	secondLogin := softBase
+	secondLogin.ID = "soft-login-2"
+	reason, err = db2.ReserveMailSend(ctx, secondLogin)
+	if err != nil || reason != QuotaOK {
+		t.Fatalf("db2 第二条 login 仍应放行,实际 reason=%q err=%v", reason, err)
 	}
 	// 8 sent + 2 fresh pending = 10 达硬顶,login 被 daily_hard。
 	hardAfter := softBase

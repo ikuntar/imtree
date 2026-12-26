@@ -27,13 +27,31 @@ type PushSubscription struct {
 // UpsertPushSubscription 新增或更新订阅(按 user_id+device_id+endpoint 唯一)。
 // 返回实际落库的 ID(冲突更新时沿用已有 ID)。
 func (d *DB) UpsertPushSubscription(ctx context.Context, s PushSubscription) (string, error) {
+	id, _, err := d.UpsertPushSubscriptionWithLimit(ctx, s, 0)
+	return id, err
+}
+
+// UpsertPushSubscriptionWithLimit 同 UpsertPushSubscription,但把「单用户订阅数
+// 上限」与写入放进同一事务(limit<=0 表示不限制):已有订阅更新不受上限影响,
+// 新增在 count>=limit 时返回 limitHit=true 且不落库(C-04 并发绕过修复)。
+func (d *DB) UpsertPushSubscriptionWithLimit(ctx context.Context, s PushSubscription, limit int) (id string, limitHit bool, err error) {
 	var outID string
-	err := d.InTx(ctx, func(tx *sql.Tx) error {
+	err = d.InTx(ctx, func(tx *sql.Tx) error {
 		var existingID string
 		err := tx.QueryRowContext(ctx,
 			`SELECT id FROM push_subscriptions WHERE user_id=? AND device_id=? AND endpoint=?`,
 			s.UserID, s.DeviceID, s.Endpoint).Scan(&existingID)
 		if err == sql.ErrNoRows {
+			if limit > 0 {
+				var cnt int
+				if e := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM push_subscriptions WHERE user_id=?`, s.UserID).Scan(&cnt); e != nil {
+					return e
+				}
+				if cnt >= limit {
+					limitHit = true
+					return nil
+				}
+			}
 			outID = s.ID
 			_, e := tx.ExecContext(ctx,
 				`INSERT INTO push_subscriptions(
@@ -56,9 +74,12 @@ func (d *DB) UpsertPushSubscription(ctx context.Context, s PushSubscription) (st
 		return e
 	})
 	if err != nil {
-		return "", fmt.Errorf("store: upsert push subscription: %w", err)
+		return "", false, fmt.Errorf("store: upsert push subscription: %w", err)
 	}
-	return outID, nil
+	if limitHit {
+		return "", true, nil
+	}
+	return outID, false, nil
 }
 
 // CountUserPushSubscriptions 统计用户订阅数(含禁用,用于上限校验)。
@@ -200,4 +221,26 @@ func (d *DB) ActivePushSubscriptionCount(ctx context.Context) (int, error) {
 	var n int
 	err := d.QueryRow(ctx, `SELECT COUNT(*) FROM push_subscriptions WHERE disabled=0`).Scan(&n)
 	return n, err
+}
+
+// PushSubscribedMembers 返回会话成员中有活跃推送订阅的用户集合(消息唤醒
+// 扇出前过滤:无订阅者不建合并定时器、不产生空投递,C-06)。
+func (d *DB) PushSubscribedMembers(ctx context.Context, convID string) (map[string]bool, error) {
+	rows, err := d.Query(ctx,
+		`SELECT DISTINCT p.user_id FROM push_subscriptions p
+		 JOIN conversation_members m ON m.user_id = p.user_id
+		 WHERE m.conv_id=? AND p.disabled=0`, convID)
+	if err != nil {
+		return nil, fmt.Errorf("store: 查推送订阅成员: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var uid string
+		if err := rows.Scan(&uid); err != nil {
+			return nil, fmt.Errorf("store: 扫推送订阅成员: %w", err)
+		}
+		out[uid] = true
+	}
+	return out, rows.Err()
 }

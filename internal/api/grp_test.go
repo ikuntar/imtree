@@ -356,3 +356,175 @@ func TestMsgAttachNotOwner(t *testing.T) {
 		t.Fatalf("非属主挂接不得落库,实际 seq=%d", st.seq["c1"])
 	}
 }
+
+// ---- M-14 新授权路径桩实现(镜像 store.AddMembersAs/RemoveMemberAs/LeaveConvAs)----
+
+func (s *stubStore) AddMembersAs(convID, actorID string, userIDs []string, now int64) (string, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	typ, ok := s.types[convID]
+	if !ok {
+		return "not_found", 0, nil
+	}
+	if typ != "grp" {
+		return "not_grp", 0, nil
+	}
+	if st, ok := s.convState[convID]; ok && st[0] {
+		return "frozen", 0, nil
+	}
+	role := s.roles[convID+"/"+actorID]
+	if role == "" {
+		return "not_member", 0, nil
+	}
+	if role != "owner" && role != "admin" {
+		return "denied", 0, nil
+	}
+	cur := len(s.members[convID])
+	var add []string
+	for _, u := range userIDs {
+		if stubContains(s.members[convID], u) || stubContains(add, u) {
+			continue
+		}
+		if cur+len(add)+1 > frame.MaxGroupMembers {
+			return "group_full", 0, nil
+		}
+		add = append(add, u)
+	}
+	s.members[convID] = append(s.members[convID], add...)
+	for _, u := range add {
+		s.roles[convID+"/"+u] = "member"
+	}
+	return "ok", len(add), nil
+}
+
+func (s *stubStore) RemoveMemberAs(convID, actorID, targetID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	typ, ok := s.types[convID]
+	if !ok {
+		return "not_found", nil
+	}
+	if typ != "grp" {
+		return "not_grp", nil
+	}
+	if st, ok := s.convState[convID]; ok && st[0] {
+		return "frozen", nil
+	}
+	actorRole := s.roles[convID+"/"+actorID]
+	if actorRole == "" {
+		return "not_member", nil
+	}
+	if actorRole != "owner" && actorRole != "admin" {
+		return "denied", nil
+	}
+	if actorID == targetID {
+		return "self", nil
+	}
+	targetRole := s.roles[convID+"/"+targetID]
+	if targetRole == "" {
+		return "target_missing", nil
+	}
+	if actorRole != "owner" && targetRole != "member" {
+		return "denied", nil
+	}
+	ms := s.members[convID]
+	for i, u := range ms {
+		if u == targetID {
+			s.members[convID] = append(ms[:i:i], ms[i+1:]...)
+			delete(s.roles, convID+"/"+targetID)
+			return "ok", nil
+		}
+	}
+	return "target_missing", nil
+}
+
+func (s *stubStore) LeaveConvAs(convID, userID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	typ, ok := s.types[convID]
+	if !ok {
+		return "not_found", nil
+	}
+	if typ != "grp" {
+		return "not_grp", nil
+	}
+	role := s.roles[convID+"/"+userID]
+	if role == "" {
+		return "not_member", nil
+	}
+	if role == "owner" {
+		return "owner", nil
+	}
+	ms := s.members[convID]
+	for i, u := range ms {
+		if u == userID {
+			s.members[convID] = append(ms[:i:i], ms[i+1:]...)
+			delete(s.roles, convID+"/"+userID)
+			return "ok", nil
+		}
+	}
+	return "not_member", nil
+}
+
+// ---- M-14 权限矩阵回归:admin 可加人/踢 member;不可踢 owner/admin;owner 可踢 admin ----
+
+func TestGrpAdminMatrix(t *testing.T) {
+	st := grpStore()
+	// 角色:u1=owner,u2=admin,u4=member,u9=另一 admin(u9 走 roleAuth 兜底 id)
+	st.roles["c1/u2"] = "admin"
+	st.roles["c1/u4"] = "member"
+	st.roles["c1/u9"] = "admin"
+	st.members["c1"] = []string{"u1", "u2", "u4", "u9"}
+	srv := NewServer(st, roleAuth{})
+	admin := login(t, srv, 1, "u2-adm") // u2 admin
+
+	// admin 可加人
+	admin.send(t, grpAddFrame(10, "c1", "u5"))
+	if f := admin.next(t); f.Type != frame.TypeAck {
+		t.Fatalf("admin 加人应 ACK,实际 0x%02X", f.Type)
+	}
+	// admin 可踢 member
+	admin.send(t, grpKickFrame(11, "c1", "u4"))
+	if f := admin.next(t); f.Type != frame.TypeAck {
+		t.Fatalf("admin 踢 member 应 ACK,实际 0x%02X", f.Type)
+	}
+	// admin 踢 owner 被拒
+	admin.send(t, grpKickFrame(12, "c1", "u1"))
+	if code, _ := admin.nextErr(t); code != ErrScopeDenied {
+		t.Fatalf("admin 踢 owner 应拒 %s,实际 %s", ErrScopeDenied, code)
+	}
+	// admin 踢另一 admin 被拒
+	admin.send(t, grpKickFrame(13, "c1", "u9"))
+	if code, _ := admin.nextErr(t); code != ErrScopeDenied {
+		t.Fatalf("admin 踢 admin 应拒 %s,实际 %s", ErrScopeDenied, code)
+	}
+	// owner 可踢 admin
+	owner := login(t, srv, 2, "u1-own") // u1 owner(在 admin 动作之后登录,避免收 NOTE)
+	owner.send(t, grpKickFrame(14, "c1", "u2"))
+	if f := owner.next(t); f.Type != frame.TypeAck {
+		t.Fatalf("owner 踢 admin 应 ACK,实际 0x%02X", f.Type)
+	}
+	// admin 踢非成员 → ERR_NOT_MEMBER(先判 targetRole=="")
+	admin2 := login(t, srv, 3, "u9-adm")
+	admin2.send(t, grpKickFrame(15, "c1", "ghost"))
+	if code, _ := admin2.nextErr(t); code != ErrNotMember {
+		t.Fatalf("踢非成员应 %s,实际 %s", ErrNotMember, code)
+	}
+}
+
+// 群主不能退群(LeaveConvAs owner 分支);admin 踢自己 → self 错误。
+func TestGrpLeaveOwnerAndSelfKick(t *testing.T) {
+	st := grpStore()
+	st.roles["c1/u2"] = "admin"
+	srv := NewServer(st, roleAuth{})
+	owner := login(t, srv, 1, "u1-own")
+	owner.send(t, grpLeaveFrame(10, "c1"))
+	if code, _ := owner.nextErr(t); code != ErrScopeDenied {
+		t.Fatalf("owner 退群应拒 %s,实际 %s", ErrScopeDenied, code)
+	}
+	admin := login(t, srv, 2, "u2-adm")
+	admin.send(t, grpKickFrame(11, "c1", "u2"))
+	if code, _ := admin.nextErr(t); code != ErrScopeDenied {
+		t.Fatalf("admin 踢自己应拒 %s,实际 %s", ErrScopeDenied, code)
+	}
+}

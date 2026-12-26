@@ -6,6 +6,7 @@ package files
 
 import (
 	"context"
+	"encoding/json"
 	"sync/atomic"
 	"time"
 
@@ -47,6 +48,14 @@ func (l DiskLevel) String() string {
 // DiskState 水位监控共享状态(原子读写:监控 goroutine 置位/清除,写路径只读)。
 type DiskState struct {
 	level atomic.Int32 // DiskLevel
+}
+
+// MarshalJSON 让管理台概览能序列化水位档(F-01:未导出字段默认输出 {})。
+func (d *DiskState) MarshalJSON() ([]byte, error) {
+	if d == nil {
+		return []byte(`{"level":"unknown"}`), nil
+	}
+	return json.Marshal(map[string]any{"level": d.Level().String()})
 }
 
 func newDiskState() *DiskState { return &DiskState{} }

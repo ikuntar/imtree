@@ -44,6 +44,19 @@ func decode(r *http.Request, v any) *APIError {
 	return nil
 }
 
+// decodeOptional 同 decode,但允许空请求体(全部字段走缺省);畸形 JSON 仍 400。
+func decodeOptional(r *http.Request, v any) *APIError {
+	dec := json.NewDecoder(io.LimitReader(r.Body, bodyLimit))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return newErr(CodeBadRequest, "请求体 JSON 非法: %v", err)
+	}
+	return nil
+}
+
 // userExists 校验 users 表内确实存在该 id(C3-10:拒绝为不存在的用户签码/拉人,
 // 防产生悬空引用)。users 表仅有 role(admin|member)无禁用列,故只做存在性判定。
 // 返回 (存在?, 库面故障 err)。

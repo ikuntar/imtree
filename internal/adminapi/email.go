@@ -366,11 +366,21 @@ func (h *Handler) authEmailCode(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, newErr(ErrMailUnavailable, "今日邮件发送已达上限，请明日再试或使用密码登录"))
 				return
 			}
-			if pol.DailyLimit > 0 && pol.DailySoftRatioPct > 0 &&
-				sentToday >= int64(store.SoftThreshold(pol.DailyLimit, pol.DailySoftRatioPct)) {
-				h.recordQuotaBlocked(store.QuotaDailySoft)
-				writeErr(w, newErr(ErrMailUnavailable, "今日邮件额度紧张，已暂停验证码登录，请使用密码登录"))
-				return
+			if pol.DailyLimit > 0 && pol.DailySoftRatioPct > 0 {
+				softSent := sentToday
+				if pc, ok := h.mailLog.(mailPurposeCounter); ok {
+					ls, _, lerr := pc.MailDailyCountsByPurpose(r.Context(), h.mailDayUTC(), h.now().Unix(), auth.EmailPurposeLogin)
+					if lerr != nil {
+						writeErr(w, newErr(ErrInternal, "查今日登录邮件用量: %v", lerr))
+						return
+					}
+					softSent = ls
+				}
+				if softSent >= int64(store.SoftThreshold(pol.DailyLimit, pol.DailySoftRatioPct)) {
+					h.recordQuotaBlocked(store.QuotaDailySoft)
+					writeErr(w, newErr(ErrMailUnavailable, "今日邮件额度紧张，已暂停验证码登录，请使用密码登录"))
+					return
+				}
 			}
 		}
 		var uid string

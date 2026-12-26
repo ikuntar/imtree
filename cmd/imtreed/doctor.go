@@ -58,7 +58,7 @@ func runDoctorTo(args []string, out io.Writer) int {
 	if _, err := os.Stat(dbPath); err != nil {
 		add("database", "WARN", fmt.Sprintf("数据库文件尚不存在: %s", dbPath))
 	} else {
-		db, err := sql.Open("sqlite3", "file:"+dbPath+"?mode=ro")
+		db, err := sql.Open("sqlite3", "file:"+dbPath+"?mode=ro&_busy_timeout=5000")
 		if err != nil {
 			add("database", "FAIL", fmt.Sprintf("打开数据库失败: %v", err))
 		} else {
