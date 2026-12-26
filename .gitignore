@@ -7,6 +7,13 @@ data/
 *.key
 # 本地草稿/冒烟工作区(不进仓库)
 workspace/
+# 本地构建输出(保留 bin/ 目录规则外,不把二进制提交进仓库)
+bin/
+# 环境变量/签名材料
+.env
+.env.*
+*.jks
+*.keystore
 __pycache__/
 *.pyc
 # 编辑器临时文件
