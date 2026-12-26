@@ -454,3 +454,12 @@ journalctl -u imtreed -f
 ## 一句话架构
 
 云节点(消息 + 云盘 + 网关)为树根,局域网资源节点(只做资源共享代理/转发,出站隧道接入)为枝;同局域网直传不经云端,跨局域网经云端流式转发;共享目录挂载式(不自动同步),云盘文件存服务器。
+
+## 许可证
+
+本项目采用 **MIT + No Capture License (MITNC-1.1)**，SPDX 标识：`LicenseRef-MITNC-1.1`，版权归 `ikuntar` 所有，详见 [`LICENSE`](LICENSE)。
+
+- 这是 **source-available** 许可，不是 OSI 认可的开源许可；
+- `NC` 指 **No Capture**，不是 NonCommercial：非 Excluded Party 可自由使用、修改、分发和商用；被排除的 AI 实验室及其代表使用本作品不获授权；
+- 再分发或发布衍生版本时，请保留 `LICENSE` 全文、版权声明与 SPDX 标识；
+- 许可证来源：<https://github.com/the-shop/mitnc>（v1.1）。
