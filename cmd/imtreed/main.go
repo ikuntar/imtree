@@ -44,6 +44,7 @@ import (
 	"imtree/internal/mail"
 	"imtree/internal/ops"
 	"imtree/internal/pki"
+	"imtree/internal/push"
 	"imtree/internal/ratelimit"
 	"imtree/internal/services"
 	"imtree/internal/store"
@@ -92,6 +93,9 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "doctor" {
+		os.Exit(runDoctor(os.Args[2:]))
 	}
 	if err := run(); err != nil {
 		slog.Error("imtreed 退出", "err", err)
@@ -360,7 +364,29 @@ func run() error {
 	authAdapter.AllowEmailLogin = mailMgr.LoginCodeEnabled
 	apiSrv := api.NewServer(adapters.NewStoreAdapter(db), authAdapter)
 	// H-6 TV-07:refresh 重用触发全会话吊销时同步踢掉在线帧会话
+	startedAt := time.Now()
 	authSvc.SetUserKicker(apiSrv.Registry())
+	authSvc.SetPushCleaner(db)
+	var pushDisp *push.Dispatcher
+	if cfg.Push.Enabled {
+		vapidPath := filepath.Join(cfg.DataDir, "pki", "vapid.key")
+		vk, verr := push.LoadOrGenerateVAPID(vapidPath, cfg.Push.Subject)
+		if verr != nil {
+			return fmt.Errorf("初始化 VAPID 密钥: %w", verr)
+		}
+		pushDisp = push.NewDispatcher(db, vk, push.Config{
+			Coalesce: time.Duration(max(1, cfg.Push.CoalesceSeconds)) * time.Second,
+			MaxFails: max(1, cfg.Push.MaxFails),
+			SSRF: push.SSRFOptions{
+				Timeout:           time.Duration(max(1, cfg.Push.TimeoutSeconds)) * time.Second,
+				AllowedHosts:      cfg.Push.AllowedHosts,
+				AllowPrivateHosts: cfg.Push.AllowPrivateWebhookHosts,
+			},
+		})
+		defer pushDisp.Close()
+		apiSrv.SetPushNotifier(pushDisp)
+		logger.Info("离线唤醒推送已启用", "vapid_key", vapidPath)
+	}
 	// M-5:附件上限读配置(config.Messages.AttachmentsMax,缺省 8),不在 api 层硬编码。
 	apiSrv.SetAttachmentsMax(cfg.Messages.AttachmentsMax)
 	apiSrv.SetRetractWindow(int64(cfg.Tokens.RetractWindow.Duration / time.Second)) // G-14:作者撤回窗口
@@ -689,7 +715,8 @@ func run() error {
 	wsSrv := transport.NewWSServer(apiSrv)            // WS 帧通道(/ws,PROTOCOL §2.1)
 	wsSrv.SetLimiter(lim)
 	wsSrv.SetConnLimits(cfg.MaxConns, cfg.PerIPConns) // 并发连接上限(config 拍板)
-	wsSrv.SetOrigins(cfg.AllowedOrigins)              // 浏览器 Origin 白名单(空=拒带 Origin 的升级)
+	wsSrv.SetOrigins(cfg.AllowedOrigins)              // 浏览器 Origin 白名单(空=严格同源)
+	wsSrv.SetPublicURL(cfg.PublicURL)
 	wsSrv.SetTrustedProxies(trustedProxies)
 	mux.Handle("/ws", wsSrv.Handler())
 	// 管理/口令 REST(L1/建号/邀请/账号自助/grants,§8/§3.5)。
@@ -724,6 +751,8 @@ func run() error {
 		adminapi.WithTempShareStore(db),
 		adminapi.WithTempAgentIssuer(authSvc),
 		adminapi.WithTempShareCloser(apiSrv),
+		adminapi.WithPush(pushDisp, cfg.Push),
+		adminapi.WithOverviewProviders(apiSrv.Registry().OnlineStats, func() any { return filesH.DiskState() }, backupDir, startedAt),
 	}
 	if cfg.PublicURL != "" {
 		pubURL := cfg.PublicURL
@@ -734,7 +763,12 @@ func run() error {
 	}
 	adminH := adminapi.NewHandler(authSvc, db, adminOpts...)
 	mux.Handle("/v1/", adminH)
-	mux.HandleFunc("GET /s", adminH.LandingPage) // 临时分享落地页(服务器地址 /s#ticket)
+	mux.HandleFunc("GET /s", adminH.LandingPage)      // 临时分享落地页(服务器地址 /s#ticket)
+	mux.HandleFunc("GET /qr", adminH.QRLoginLandingPage) // 扫码登录落地页(/qr#request_id)
+	if cfg.WebDir != "" {
+		mux.Handle("/", newWebStaticHandler(cfg.WebDir)) // 仅主 mux 托管 SPA,绝不挂 proxyMux
+		logger.Info("托管静态前端产物", "web_dir", cfg.WebDir)
+	}
 	var proxyMux *http.ServeMux
 	if proxyHost != "" || cfg.ProxyListenAddr != "" {
 		proxyMux = http.NewServeMux()

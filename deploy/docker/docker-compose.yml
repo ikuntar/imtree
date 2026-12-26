@@ -1,0 +1,39 @@
+services:
+  imtreed:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    restart: unless-stopped
+    environment:
+      IMTREE_DATA_DIR: /data
+      IMTREE_LISTEN_ADDR: 0.0.0.0:8443
+      IMTREE_FRAME_ADDR: 0.0.0.0:8444
+      IMTREE_NODE_ADDR: 0.0.0.0:8445
+      IMTREE_WEB_DIR: /srv/imtree-web
+      IMTREE_PUBLIC_URL: ${IMTREE_PUBLIC_URL:-https://imtree.example.com}
+      IMTREE_TRUSTED_PROXIES: ${IMTREE_TRUSTED_PROXIES:-172.16.0.0/12,10.0.0.0/8,127.0.0.1/32}
+      IMTREE_PUSH_ENABLED: ${IMTREE_PUSH_ENABLED:-false}
+      IMTREE_PUSH_SUBJECT: ${IMTREE_PUSH_SUBJECT:-mailto:admin@example.com}
+    volumes:
+      - imtree-data:/data
+    ports:
+      - "8444:8444" # 原生帧口（SPKI pin）
+      - "8445:8445" # 节点 mTLS 隧道口
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - imtreed
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  imtree-data:
+  caddy-data:
+  caddy-config:

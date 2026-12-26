@@ -382,3 +382,83 @@ func TestEmailPasswordAndEmailChangeFlows(t *testing.T) {
 		t.Fatalf("change email by email codes failed: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestForgotPasswordResetSelf(t *testing.T) {
+	env := newEmailTestEnv(t, true)
+	tok1 := env.seedUserAndToken(t, "u-bob", "bob", "bob@example.com", "old-password-1", "member", "dev-1")
+
+	// 防枚举：存在和不存在邮箱均返回 200，且仅真实活跃账号发信
+	r1 := env.do(http.MethodPost, "/v1/auth/email-code", map[string]any{"email": "bob@example.com", "purpose": "reset_password"}, "")
+	r2 := env.do(http.MethodPost, "/v1/auth/email-code", map[string]any{"email": "nobody@example.com", "purpose": "reset_password"}, "")
+	env.h.WaitMail()
+	if r1.Code != http.StatusOK || r2.Code != http.StatusOK {
+		t.Fatalf("expected 200/200, got %d/%d", r1.Code, r2.Code)
+	}
+	if got := env.mailer.all(); len(got) != 1 || got[0].To != "bob@example.com" {
+		t.Fatalf("expected 1 reset mail to bob, got %+v", got)
+	}
+	resetCode := env.mailer.lastCode(t, "bob@example.com")
+
+	// 错码拒
+	rec := env.do(http.MethodPost, "/v1/auth/password-reset", map[string]any{
+		"email": "bob@example.com", "code": "000000", "new_password": "new-password-9",
+	}, "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong reset code expected 401, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 正确验证码重置成功
+	rec = env.do(http.MethodPost, "/v1/auth/password-reset", map[string]any{
+		"email": "bob@example.com", "code": resetCode, "new_password": "new-password-9",
+	}, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reset password expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 原设备 token 已全部吊销
+	if _, err := env.svc.VerifyAccess(context.Background(), tok1); err == nil {
+		t.Fatal("old access token should be revoked after self password reset")
+	}
+
+	// 关闭 login_code_enabled 时仍允许发 reset_password 码
+	env.now = env.now.Add(2 * time.Minute)
+	env.h.Now = func() time.Time { return env.now }
+	env.svc.Now = func() time.Time { return env.now }
+	loginOff := false
+	mgr, err := mail.NewManager(config.Mail{
+		Provider:          "log",
+		DailyLimit:        10,
+		DailySoftRatioPct: 50,
+		LoginCodeEnabled:  &loginOff,
+	}, env.db, nil)
+	if err != nil {
+		t.Fatalf("mail.NewManager: %v", err)
+	}
+	env.h.mailMgr = mgr
+	// 预置 6 条 sent 记录 (60% >= 50% 软阈值, < 100% 硬顶)
+	day := env.now.UTC().Format("2006-01-02")
+	for i := 0; i < 6; i++ {
+		if _, err := env.db.ExecRaw(context.Background(),
+			`INSERT INTO mail_send_log(id,day_utc,email,purpose,status,created_at) VALUES(?,?,?,'login','sent',?)`,
+			fmt.Sprintf("ml-%d", i), day, "x@example.com", env.now.Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// login 码应被禁用拦截
+	if r := env.do(http.MethodPost, "/v1/auth/email-code", map[string]any{"email": "bob@example.com", "purpose": "login"}, ""); r.Code != http.StatusServiceUnavailable {
+		t.Fatalf("login code should be blocked when disabled, got %d", r.Code)
+	}
+	// reset_password 仍应放行 (不受 login_code_enabled / 软阈值影响)
+	if r := env.do(http.MethodPost, "/v1/auth/email-code", map[string]any{"email": "bob@example.com", "purpose": "reset_password"}, ""); r.Code != http.StatusOK {
+		t.Fatalf("reset_password should bypass soft throttle & login switch, got %d %s", r.Code, r.Body.String())
+	}
+	env.h.WaitMail()
+	var resetLogCount int
+	if err := env.db.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM mail_send_log WHERE email='bob@example.com' AND purpose='reset_password' AND status='sent'`).Scan(&resetLogCount); err != nil {
+		t.Fatal(err)
+	}
+	if resetLogCount != 1 {
+		t.Fatalf("expected 1 reset_password mail_send_log row sent, got %d", resetLogCount)
+	}
+}

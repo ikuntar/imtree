@@ -71,7 +71,7 @@ func statusOf(code string) int {
 		return http.StatusConflict
 	case ErrRateLimited:
 		return http.StatusTooManyRequests
-	case CodeBadRequest:
+	case CodeBadRequest, ErrQRInvalid:
 		return http.StatusBadRequest
 	case ErrMethodNotAllowed:
 		return http.StatusMethodNotAllowed

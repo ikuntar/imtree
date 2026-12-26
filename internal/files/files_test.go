@@ -489,3 +489,54 @@ func TestGCReapsExpiredUploading(t *testing.T) {
 		t.Fatalf("回收后下载应 410+ERR_FILE_DELETED,实际 %d %s", code, body)
 	}
 }
+
+func TestCloudPinAndCopyEndpoints(t *testing.T) {
+	h, db := newHandler(t, nil)
+	now := clockOf(t, h)
+	data := []byte("cloud pinned doc")
+	id := mustInitiate(t, h, "u1", map[string]any{
+		"name": "doc.txt", "size": len(data), "sha256": shaHex(data), "pinned": true,
+	})
+	if code, body := do(t, h, http.MethodPut, "/files/"+id+"/chunks/0", "u1", bytes.NewReader(data)); code != http.StatusOK {
+		t.Fatalf("分片: %d %s", code, body)
+	}
+	if code, body := doJSON(t, h, http.MethodPost, "/files/"+id+"/complete", "u1", nil); code != http.StatusOK {
+		t.Fatalf("complete: %d %s", code, body)
+	}
+	code, body := doJSON(t, h, http.MethodGet, "/files", "u1", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"pinned":true`) {
+		t.Fatalf("GET /files 应带 pinned:true, 实际 %d %s", code, body)
+	}
+	*now = now.Add(49 * time.Hour)
+	gc := NewGCer(h, 0)
+	gc.logf = func(string, ...any) {}
+	if n := gc.Once(context.Background()); n != 0 {
+		t.Fatalf("pinned 文件不应被 GC 回收, 实际回收 %d", n)
+	}
+	code, body = doJSON(t, h, http.MethodPost, "/files/"+id+"/copy", "u1", nil)
+	if code != http.StatusCreated {
+		t.Fatalf("POST /files/{id}/copy 应 201, 实际 %d %s", code, body)
+	}
+	copied := decodeJSON(t, body)
+	copyID, _ := copied["file_id"].(string)
+	if copyID == "" || copyID == id || copied["status"] != "ready" {
+		t.Fatalf("copy 返回异常: %v", copied)
+	}
+	code, dl := do(t, h, http.MethodGet, "/files/"+copyID, "u1", nil)
+	if code != http.StatusOK || !bytes.Equal(dl, data) {
+		t.Fatalf("副本下载异常: %d %q", code, dl)
+	}
+	if code, body := doJSON(t, h, http.MethodPost, "/files/"+id+"/pin", "u1", map[string]any{"pinned": false}); code != http.StatusOK {
+		t.Fatalf("unpin 应 200, 实际 %d %s", code, body)
+	}
+	if n := gc.Once(context.Background()); n != 1 {
+		t.Fatalf("unpin 后应回收 1 个, 实际 %d", n)
+	}
+	var st string
+	if err := db.QueryRow(context.Background(), `SELECT status FROM files WHERE id=?`, id).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st != "deleted" {
+		t.Fatalf("原文件应被 GC 为 deleted, 实际 %q", st)
+	}
+}

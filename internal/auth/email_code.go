@@ -26,12 +26,14 @@ const (
 	EmailPurposeChangeEmailOld = "change_email_old"
 	EmailPurposeChangeEmailNew = "change_email_new"
 	EmailPurposeBindEmail      = "bind_email"
+	EmailPurposeResetPassword  = "reset_password"
 )
 
 func validEmailPurpose(purpose string) bool {
 	switch purpose {
 	case EmailPurposeLogin, EmailPurposeRegister, EmailPurposeChangePassword,
-		EmailPurposeChangeEmailOld, EmailPurposeChangeEmailNew, EmailPurposeBindEmail:
+		EmailPurposeChangeEmailOld, EmailPurposeChangeEmailNew, EmailPurposeBindEmail,
+		EmailPurposeResetPassword:
 		return true
 	}
 	return false
@@ -399,7 +401,83 @@ func (s *Service) ChangePasswordByEmailCode(ctx context.Context, userID, current
 	if err != nil {
 		return err
 	}
+	if verifyErr == nil {
+		s.cleanPushUserExcept(ctx, userID, currentDeviceID)
+	}
 	return verifyErr
+}
+
+// ResetPasswordByEmailCode 未登录忘记密码自助重置:验证邮箱验证码后改密,
+// 并全端吊销该用户的全部设备与凭证。不存在/停用账号统一返回 ErrEmailCodeInvalid 防枚举。
+func (s *Service) ResetPasswordByEmailCode(ctx context.Context, email, code, newPassword string) (string, error) {
+	if err := ValidatePassword(newPassword); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(code) == "" {
+		return "", newErr(ErrCodeBadRequest, "缺少邮箱验证码")
+	}
+	normEmail, err := NormalizeEmail(email)
+	if err != nil {
+		return "", err
+	}
+	encoded, err := HashPassword(newPassword)
+	if err != nil {
+		return "", newErr(ErrCodeInternal, "口令哈希: %v", err)
+	}
+	var (
+		userID    string
+		verifyErr error
+	)
+	err = s.store.InTx(ctx, func(tx *sql.Tx) error {
+		now := s.Now().Unix()
+		var disabled int
+		e := tx.QueryRowContext(ctx,
+			`SELECT id, disabled FROM users WHERE email=?`, normEmail).
+			Scan(&userID, &disabled)
+		if errors.Is(e, sql.ErrNoRows) || (e == nil && disabled != 0) {
+			verifyErr = ErrEmailCodeInvalid
+			return nil
+		}
+		if e != nil {
+			return newErr(ErrCodeInternal, "查用户: %v", e)
+		}
+		ok, e := verifyAndConsumeEmailCodeTx(ctx, tx, normEmail, userID, EmailPurposeResetPassword, code, now)
+		if e != nil {
+			return e
+		}
+		if !ok {
+			verifyErr = ErrEmailCodeInvalid
+			return nil
+		}
+		if _, e := tx.ExecContext(ctx,
+			`UPDATE users SET pass_hash=? WHERE id=?`, encoded, userID); e != nil {
+			return newErr(ErrCodeInternal, "更新口令: %v", e)
+		}
+		if _, e := tx.ExecContext(ctx, `UPDATE issued_tokens SET status='revoked'
+			WHERE user_id=? AND status IN ('active','rotated')`, userID); e != nil {
+			return newErr(ErrCodeInternal, "吊销全部会话: %v", e)
+		}
+		if _, e := tx.ExecContext(ctx,
+			`UPDATE devices SET token_hash='', revoked=1 WHERE user_id=?`, userID); e != nil {
+			return newErr(ErrCodeInternal, "清全部设备凭证: %v", e)
+		}
+		if _, e := tx.ExecContext(ctx,
+			`UPDATE email_codes SET consumed_at=? WHERE user_id=? AND consumed_at IS NULL`,
+			now, userID); e != nil {
+			return newErr(ErrCodeInternal, "作废未用邮箱验证码: %v", e)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if verifyErr == nil {
+		s.cleanPushUser(ctx, userID)
+	}
+	if verifyErr != nil {
+		return "", verifyErr
+	}
+	return userID, nil
 }
 
 // ChangeEmailByPassword 密码 + 新邮箱验证码绑定/修改邮箱。首次绑定不踢其他设备;
@@ -481,6 +559,9 @@ func (s *Service) ChangeEmailByPassword(ctx context.Context, userID, currentDevi
 	}
 	if verifyErr != nil {
 		return "", verifyErr
+	}
+	if curEmail != "" {
+		s.cleanPushUserExcept(ctx, userID, currentDeviceID)
 	}
 	return curEmail, nil
 }
@@ -577,5 +658,6 @@ func (s *Service) ChangeEmailByEmailCode(ctx context.Context, userID, currentDev
 	if verifyErr != nil {
 		return "", verifyErr
 	}
+	s.cleanPushUserExcept(ctx, userID, currentDeviceID)
 	return curEmail, nil
 }

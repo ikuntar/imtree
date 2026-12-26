@@ -9,6 +9,7 @@
 package adminapi
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -135,4 +136,103 @@ func (h *Handler) dissolveConv(w http.ResponseWriter, r *http.Request, uid, conv
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"conv_id": convID, "dissolved": true,
 		"already": already, "revoked_grants": revoked})
+}
+
+type convRoleStore interface {
+	SetMemberRole(ctx context.Context, convID, actorID, targetID, newRole string) (string, error)
+	TransferOwnership(ctx context.Context, convID, currentOwnerID, targetID string) (string, error)
+}
+
+// setConvMemberRole POST /v1/convs/{id}/members/{uid}/role —— 群主设置/取消群管理员。
+func (h *Handler) setConvMemberRole(w http.ResponseWriter, r *http.Request, actor, convID, targetUID string) {
+	if !checkPOST(w, r) {
+		return
+	}
+	rs, ok := h.users.(convRoleStore)
+	if !ok {
+		writeErr(w, newErr(ErrInternal, "群角色管理面未装配"))
+		return
+	}
+	var req struct {
+		Role string `json:"role"`
+	}
+	if e := decode(r, &req); e != nil {
+		writeErr(w, e)
+		return
+	}
+	status, err := rs.SetMemberRole(r.Context(), convID, actor, targetUID, req.Role)
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "变更群成员角色: %v", err))
+		return
+	}
+	switch status {
+	case "ok":
+		h.auditOpDetail(actor, audit.ActionConvRoleChange, "conv:"+convID,
+			map[string]any{"target": targetUID, "role": req.Role}, true)
+		writeJSON(w, http.StatusOK, map[string]any{"conv_id": convID, "user_id": targetUID, "role": req.Role})
+	case "not_found":
+		writeErr(w, newErr(ErrNotFound, "会话不存在或你不是成员"))
+	case "frozen":
+		writeErr(w, newErr(ErrConvFrozen, "会话已被管理员冻结,暂不能调整角色"))
+	case "not_grp":
+		writeErr(w, newErr(CodeBadRequest, "p2p 会话不支持群角色管理"))
+	case "not_owner":
+		writeErr(w, newErr(ErrScopeDenied, "仅群主可调整群管理员"))
+	case "bad_role":
+		writeErr(w, newErr(CodeBadRequest, "role 必须为 admin|member"))
+	case "self":
+		writeErr(w, newErr(CodeBadRequest, "不能修改群主自身角色(请使用转让群主)"))
+	case "target_missing":
+		writeErr(w, newErr(ErrNotFound, "目标用户不是该群成员"))
+	default:
+		writeErr(w, newErr(ErrInternal, "未知状态: %s", status))
+	}
+}
+
+// transferConv POST /v1/convs/{id}/transfer —— 群主转让群主。
+func (h *Handler) transferConv(w http.ResponseWriter, r *http.Request, actor, convID string) {
+	if !checkPOST(w, r) {
+		return
+	}
+	rs, ok := h.users.(convRoleStore)
+	if !ok {
+		writeErr(w, newErr(ErrInternal, "群转让面未装配"))
+		return
+	}
+	var req struct {
+		ToUserID string `json:"to_user_id"`
+	}
+	if e := decode(r, &req); e != nil {
+		writeErr(w, e)
+		return
+	}
+	if !validID(req.ToUserID) {
+		writeErr(w, newErr(CodeBadRequest, "to_user_id 非法"))
+		return
+	}
+	status, err := rs.TransferOwnership(r.Context(), convID, actor, req.ToUserID)
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "转让群主: %v", err))
+		return
+	}
+	switch status {
+	case "ok":
+		h.auditOpDetail(actor, audit.ActionConvTransfer, "conv:"+convID,
+			map[string]any{"from": actor, "to": req.ToUserID}, true)
+		writeJSON(w, http.StatusOK, map[string]any{"conv_id": convID, "owner": req.ToUserID})
+	case "not_found":
+		writeErr(w, newErr(ErrNotFound, "会话不存在或你不是成员"))
+	case "frozen":
+		writeErr(w, newErr(ErrConvFrozen, "会话已被管理员冻结,暂不能转让"))
+	case "not_grp":
+		writeErr(w, newErr(CodeBadRequest, "p2p 会话不支持转让"))
+	case "not_owner":
+		writeErr(w, newErr(ErrScopeDenied, "仅群主可转让群主"))
+	case "self":
+		writeErr(w, newErr(CodeBadRequest, "你已经是群主"))
+	case "target_missing":
+		writeErr(w, newErr(ErrNotFound, "目标用户不是该群成员"))
+	default:
+		writeErr(w, newErr(ErrInternal, "未知状态: %s", status))
+	}
 }

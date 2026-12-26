@@ -32,20 +32,23 @@ type fileRow struct {
 	LinkedAt    sql.NullInt64
 	HoldUntil   sql.NullInt64
 	RefCount    int64
+	Pinned      bool
 }
 
 // getFile 按 id 取文件行;不存在 → sql.ErrNoRows(调用方映射 ERR_FILE_NOT_FOUND)。
 func getFile(ctx context.Context, db *store.DB, id string) (fileRow, error) {
 	var r fileRow
+	var pinned int
 	err := db.QueryRow(ctx,
 		`SELECT id, owner_id, conv_id, name, sha256, path, mime, status, size, chunk_size,
-		        initiated_at, completed_at, linked_at, hold_until, ref_count
+		        initiated_at, completed_at, linked_at, hold_until, ref_count, pinned
 		   FROM files WHERE id=?`, id).
 		Scan(&r.ID, &r.OwnerID, &r.ConvID, &r.Name, &r.SHA256, &r.Path, &r.MIME, &r.Status,
-			&r.Size, &r.ChunkSize, &r.InitiatedAt, &r.CompletedAt, &r.LinkedAt, &r.HoldUntil, &r.RefCount)
+			&r.Size, &r.ChunkSize, &r.InitiatedAt, &r.CompletedAt, &r.LinkedAt, &r.HoldUntil, &r.RefCount, &pinned)
 	if err != nil {
 		return fileRow{}, err
 	}
+	r.Pinned = pinned != 0
 	return r, nil
 }
 

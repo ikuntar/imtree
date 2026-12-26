@@ -56,6 +56,10 @@ func (d *DB) PruneExpired(ctx context.Context, now int64) (tokensDeleted, l1Dele
 			`DELETE FROM mail_send_log WHERE created_at < ?`, now-mailSendLogGCRetention); e != nil {
 			return fmt.Errorf("删过期邮件发送日志: %w", e)
 		}
+		if _, e := tx.ExecContext(ctx,
+			`DELETE FROM qr_login_requests WHERE expires_at < ?`, now-l1GCRetention); e != nil {
+			return fmt.Errorf("删过期扫码登录请求: %w", e)
+		}
 		return nil
 	})
 	if err != nil {

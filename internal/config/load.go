@@ -126,6 +126,13 @@ func Default() *Config {
 		MXCheck:            boolPtr(true), // 发信前 DNS MX 预检(仅 smtp 生效)
 		LoginCodeEnabled:   boolPtr(true), // 是否允许邮箱验证码登录
 	}
+	c.Push = Push{
+		Enabled:         false,
+		Subject:         "mailto:admin@imtree.local",
+		CoalesceSeconds: 5,
+		MaxFails:        10,
+		TimeoutSeconds:  8,
+	}
 	return c
 }
 
@@ -195,6 +202,25 @@ func Load(path string) (*Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("IMTREE_PROXY_LISTEN_ADDR")); v != "" {
 		cfg.ProxyListenAddr = v
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_WEB_DIR")); v != "" {
+		cfg.WebDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_ALLOWED_ORIGINS")); v != "" {
+		parts := strings.Split(v, ",")
+		origins := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if p = strings.TrimSpace(p); p != "" {
+				origins = append(origins, p)
+			}
+		}
+		cfg.AllowedOrigins = origins
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_PUSH_ENABLED")); v != "" {
+		cfg.Push.Enabled = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+	}
+	if v := strings.TrimSpace(os.Getenv("IMTREE_PUSH_SUBJECT")); v != "" {
+		cfg.Push.Subject = v
 	}
 
 	// 浏览器 HTTPS 口的外部证书(前端第三批 #10)。Certbot 续期脚本可直接用
@@ -456,6 +482,22 @@ func (c *Config) Validate() error {
 		if strings.ContainsAny(c.ProxyListenAddr, " \t\r\n\x00") {
 			return fmt.Errorf("config: proxy_listen_addr 含非法空白或控制字符")
 		}
+	}
+	if c.Push.CoalesceSeconds < 0 {
+		return fmt.Errorf("config: push.coalesce_seconds=%d 非法(须 ≥0)", c.Push.CoalesceSeconds)
+	}
+	if c.Push.MaxFails < 0 {
+		return fmt.Errorf("config: push.max_fails=%d 非法(须 ≥0)", c.Push.MaxFails)
+	}
+	if c.Push.TimeoutSeconds < 0 {
+		return fmt.Errorf("config: push.timeout_seconds=%d 非法(须 ≥0)", c.Push.TimeoutSeconds)
+	}
+	if c.Push.Subject != "" {
+		s := strings.TrimSpace(c.Push.Subject)
+		if !strings.HasPrefix(s, "mailto:") && !strings.HasPrefix(s, "https://") {
+			return fmt.Errorf("config: push.subject 须以 mailto: 或 https:// 开头")
+		}
+		c.Push.Subject = s
 	}
 	if err := validateEmbeddedNode(&c.Node); err != nil {
 		return err

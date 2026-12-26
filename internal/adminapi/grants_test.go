@@ -274,3 +274,83 @@ func TestConvGrantSharingEndpoints(t *testing.T) {
 		t.Fatalf("user svc kind=acl 应 400,实际 %d %+v", code, out)
 	}
 }
+
+func TestShareGrantVisibilityAndSvcForward(t *testing.T) {
+	env := newEmailTestEnv(t, false)
+	h, db := env.h, env.db
+	h.grants = db
+	h.shares = db
+	h.ownerOf = func(string) (string, bool) { return "u-alice", true }
+
+	tokAlice := env.seedUserAndToken(t, "u-alice", "alice", "", "pass-alice-1", "member", "dev-a")
+	tokBob := env.seedUserAndToken(t, "u-bob", "bob", "", "pass-bob-1", "member", "dev-b")
+	tokCarol := env.seedUserAndToken(t, "u-carol", "carol", "", "pass-carol-1", "member", "dev-c")
+
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecRaw(context.Background(), q, args...); err != nil {
+			t.Fatalf("exec %q: %v", q, err)
+		}
+	}
+	exec(`INSERT INTO nodes(id,name,type,tunnel_status,pubkey,created_at) VALUES('n1','n1','lan','up','pk',1)`)
+	exec(`INSERT INTO shares(id,node_id,name,path,mode,public,owner_id,created_at) VALUES('share:n1:docs','n1','docs','/tmp','dir',0,'u-alice',1)`)
+	exec(`INSERT INTO conversations(id,type,seq,created_at) VALUES('c-team','grp',0,1)`)
+	exec(`INSERT INTO conversation_members(conv_id,user_id,role,last_read_seq,joined_at) VALUES('c-team','u-alice','owner',0,1)`)
+	exec(`INSERT INTO conversation_members(conv_id,user_id,role,last_read_seq,joined_at) VALUES('c-team','u-carol','member',0,1)`)
+
+	rec := env.do(http.MethodPost, "/v1/grants", map[string]any{
+		"resource": "share:n1:docs", "principal": "user:u-bob", "perm": "dav:mount", "kind": "acl",
+	}, tokAlice)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("share grant user 应 200: %d %s", rec.Code, rec.Body.String())
+	}
+	var gUser struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &gUser)
+
+	rec = env.do(http.MethodPost, "/v1/grants", map[string]any{
+		"resource": "share:n1:docs", "principal": "conv:c-team", "perm": "dav:mount", "kind": "acl",
+	}, tokAlice)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("share grant conv 应 200: %d %s", rec.Code, rec.Body.String())
+	}
+
+	for name, tok := range map[string]string{"bob": tokBob, "carol": tokCarol} {
+		rec = env.do(http.MethodGet, "/v1/shares", nil, tok)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s GET /v1/shares: %d %s", name, rec.Code, rec.Body.String())
+		}
+		var resp sharesResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Shares) != 1 || resp.Shares[0].VisibleReason != "grant" {
+			t.Fatalf("%s 应看见 1 个 grant 目录, 实际 %+v", name, resp.Shares)
+		}
+	}
+
+	rec = env.do(http.MethodDelete, "/v1/grants/"+gUser.ID, nil, tokAlice)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("revoke user share grant: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = env.do(http.MethodGet, "/v1/shares", nil, tokBob)
+	var bobResp sharesResp
+	_ = json.Unmarshal(rec.Body.Bytes(), &bobResp)
+	if len(bobResp.Shares) != 0 {
+		t.Fatalf("撤销后 bob 不应看见目录: %+v", bobResp.Shares)
+	}
+	rec = env.do(http.MethodGet, "/v1/shares", nil, tokCarol)
+	var carolResp sharesResp
+	_ = json.Unmarshal(rec.Body.Bytes(), &carolResp)
+	if len(carolResp.Shares) != 1 {
+		t.Fatalf("carol 仍应看见目录: %+v", carolResp.Shares)
+	}
+
+	rec = env.do(http.MethodPost, "/v1/grants", map[string]any{
+		"resource": "svc:n1:web", "principal": "user:u-bob", "perm": "svc:forward", "exp_seconds": 600,
+	}, tokAlice)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("svc:forward grant 应 200: %d %s", rec.Code, rec.Body.String())
+	}
+}

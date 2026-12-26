@@ -60,6 +60,7 @@ type Config struct {
 	ProxyListenAddr string `json:"proxy_listen_addr,omitempty"`
 	DataDir         string `json:"data_dir"`   // 数据根目录:imtree.db、blobs/、pki/、thumbs/ 均在其下
 	SchemaDir      string   `json:"schema_dir"` // DDL 目录(db/schema.sql+schema_fts5.sql)
+	WebDir         string   `json:"web_dir,omitempty"`
 	Disk           Disk     `json:"disk"`       // PARAMS Q14 水位
 	Files          Files    `json:"files"`      // PARAMS Q4/Q13/DESIGN §4
 	Tokens         Tokens   `json:"tokens"`     // PARAMS「凭证与 PKI 节」/PROTOCOL §3
@@ -70,6 +71,7 @@ type Config struct {
 	Backup         Backup   `json:"backup"`     // PARAMS 运维节:定时冷备周期/保留份数
 	TLS            TLS      `json:"tls"`        // 浏览器 HTTPS 口的外部证书(前端第三批 #10)
 	Mail           Mail     `json:"mail"`       // 验证码/通知邮件发送(Task 2A)
+	Push           Push     `json:"push"`       // 零成本 wake-only 离线推送
 	Shutdown       Duration `json:"shutdown_timeout"`
 
 	// Node 内置资源节点(同机模式;config.json "node" 节):imtreed 进程内起
@@ -282,6 +284,17 @@ func (m Mail) AllowLoginCode() bool {
 		return true
 	}
 	return *m.LoginCodeEnabled
+}
+
+// Push —— 零成本 wake-only 离线唤醒推送配置(Web Push / UnifiedPush / Webhook)。
+type Push struct {
+	Enabled                  bool     `json:"enabled"`
+	Subject                  string   `json:"subject,omitempty"`
+	AllowedHosts             []string `json:"allowed_hosts,omitempty"`
+	AllowPrivateWebhookHosts bool     `json:"allow_private_webhook_hosts,omitempty"`
+	CoalesceSeconds          int      `json:"coalesce_seconds,omitempty"`
+	MaxFails                 int      `json:"max_fails,omitempty"`
+	TimeoutSeconds           int      `json:"timeout_seconds,omitempty"`
 }
 
 // DB —— PARAMS Q8 PRAGMA 与应用侧运维参数。

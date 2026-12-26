@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"runtime"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -132,6 +133,40 @@ func (srv *Server) handleMsg(sess *Session, f *frame.Frame) {
 		Head: p.Head, Seq: &seq, SenderID: sender, MsgTs: &nowMs,
 	})
 	srv.deliver(conv, msg, sess)
+	if srv.pushNotifier != nil {
+		srv.notifyOfflineMembers(conv, sender, p.Head)
+	}
+}
+
+func (srv *Server) notifyOfflineMembers(conv, sender string, head map[string]any) {
+	members, err := srv.store.Members(conv)
+	if err != nil {
+		return
+	}
+	mentioned := map[string]bool{}
+	if head != nil {
+		if arr, ok := head["mentions"].([]any); ok {
+			for _, it := range arr {
+				if s, ok := it.(string); ok {
+					bare := strings.TrimPrefix(s, "user:")
+					if bare != "" {
+						mentioned[bare] = true
+					}
+				}
+			}
+		}
+	}
+	senderBare := strings.TrimPrefix(sender, "user:")
+	for _, m := range members {
+		bare := strings.TrimPrefix(m, "user:")
+		if bare == "" || bare == senderBare {
+			continue
+		}
+		if srv.registry.HasUserOnline(bare) {
+			continue
+		}
+		srv.pushNotifier.NotifyWake(bare, conv, 1, mentioned[bare])
+	}
 }
 
 // handleRevoke 撤回:MSG(kind=revoke, head.reply=原 seq)→ 原行改写墓碑、
@@ -431,9 +466,16 @@ func (srv *Server) handleGrpKick(sess *Session, f *frame.Frame) {
 		return
 	}
 	// 群主自踢会让群变「无主」(与 handleGrpLeave 的 W6 同一约束):明确回
-	// ERR_SCOPE_DENIED 并指出出路(解散群),而不是静默把自己从成员表删掉。
+	// ERR_SCOPE_DENIED 并指出出路(解散群或转让群主)。
 	if principal.Same(*p.UserID, uid) {
-		sess.Enqueue(errFromCode(ErrScopeDenied, "群主不能踢出自己:请解散该群", f.RID))
+		sess.Enqueue(errFromCode(ErrScopeDenied, "不能踢出自己:请退群或转让群主后退群", f.RID))
+		return
+	}
+	// 权限层级校验:owner 可踢 admin/member;admin 仅可踢 member。
+	actorRole, _ := srv.store.MemberRole(conv, uid)
+	targetRole, _ := srv.store.MemberRole(conv, *p.UserID)
+	if actorRole == "admin" && targetRole != "member" {
+		sess.Enqueue(errFromCode(ErrScopeDenied, "群管理员仅可移除普通成员", f.RID))
 		return
 	}
 	if err := srv.store.RemoveMember(conv, *p.UserID); err != nil {
@@ -527,8 +569,8 @@ func (srv *Server) grpPrecheck(sess *Session, f *frame.Frame, conv, uid string, 
 		sess.Enqueue(errFromCode(ErrNotMember, "非会话成员(§7)", f.RID))
 		return false
 	}
-	if needOwner && role != "owner" {
-		sess.Enqueue(errFromCode(ErrScopeDenied, "仅群主可加人/踢人(§7)", f.RID))
+	if needOwner && role != "owner" && role != "admin" {
+		sess.Enqueue(errFromCode(ErrScopeDenied, "仅群主或群管理员可加人/踢人(§7)", f.RID))
 		return false
 	}
 	return true

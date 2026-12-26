@@ -54,8 +54,9 @@ type AdminUserDetail struct {
 	DisabledAt int64
 	Devices    []AdminDeviceRow
 	ConvCount  int
-	UsedBytes  int64
-	QuotaBytes int64 // 0=未单独配置(前端回落到 /v1/me 的全局值)
+	UsedBytes     int64
+	QuotaBytes    int64 // 0=未单独配置或显式 0(结合 QuotaIsCustom 判断)
+	QuotaIsCustom bool
 }
 
 // ListAdminUsers 用户列表(q=名字或邮箱前缀,role/status 过滤)。返回下一页游标与
@@ -183,10 +184,13 @@ func (d *DB) AdminUserDetail(ctx context.Context, id string) (AdminUserDetail, b
 	}
 	out.Disabled = dis == 1
 	out.DisabledAt = disAt.Int64
-	// quota_bytes 在 SQLite 动态类型下可能是空串(历史库);按文本解析,空=未配置。
-	if v := strings.TrimSpace(quota.String); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
-			out.QuotaBytes = n
+	// quota_bytes 在 SQLite 动态类型下可能是空串(历史库);按文本解析,空/NULL=未配置。
+	if quota.Valid {
+		if v := strings.TrimSpace(quota.String); v != "" {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+				out.QuotaBytes = n
+				out.QuotaIsCustom = true
+			}
 		}
 	}
 
@@ -218,6 +222,33 @@ func (d *DB) AdminUserDetail(ctx context.Context, id string) (AdminUserDetail, b
 		return AdminUserDetail{}, false, fmt.Errorf("store: 统计已用空间: %w", e)
 	}
 	return out, true, nil
+}
+
+// SetUserQuota 设置用户独立云盘配额(quotaBytes==nil 恢复为 NULL=系统默认)。
+func (d *DB) SetUserQuota(ctx context.Context, userID string, quotaBytes *int64) (bool, error) {
+	var found bool
+	err := d.InTx(ctx, func(tx *sql.Tx) error {
+		var res sql.Result
+		var e error
+		if quotaBytes == nil {
+			res, e = tx.ExecContext(ctx, `UPDATE users SET quota_bytes=NULL WHERE id=?`, userID)
+		} else {
+			res, e = tx.ExecContext(ctx, `UPDATE users SET quota_bytes=? WHERE id=?`, *quotaBytes, userID)
+		}
+		if e != nil {
+			return e
+		}
+		n, e := res.RowsAffected()
+		if e != nil {
+			return e
+		}
+		found = n > 0
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("store: 设置用户配额: %w", err)
+	}
+	return found, nil
 }
 
 // AdminInviteRow 邀请列表项(status 的 expired 是**读时判定**,不靠后台回写)。

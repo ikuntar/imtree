@@ -59,6 +59,7 @@ type InitiateRequest struct {
 	ChunkSize     int64  `json:"chunk_size,omitempty"` // 默认 8MiB,客户端可请求更小片
 	MIME          string `json:"mime,omitempty"`
 	ExpectMessage bool   `json:"expect_message,omitempty"` // true→自动 hold 30 天(Q13)
+	Pinned        bool   `json:"pinned,omitempty"`         // true→云盘常驻(豁免 48h GC)
 }
 
 // CompleteRequest POST /files/{id}/complete(§5.1:提交整体 sha256;
@@ -305,6 +306,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.hold(w, r, segs[0])
 	case len(segs) == 2 && segs[1] == "release" && r.Method == http.MethodPost:
 		h.release(w, r, segs[0])
+	case len(segs) == 2 && segs[1] == "pin" && r.Method == http.MethodPost:
+		h.pin(w, r, segs[0])
+	case len(segs) == 2 && segs[1] == "copy" && r.Method == http.MethodPost:
+		h.copyFile(w, r, segs[0])
 	case len(segs) == 2 && segs[1] == "thumb" && r.Method == http.MethodGet:
 		h.thumb(w, r, segs[0]) // Q12:GET /files/{id}/thumb?size=256|1024
 	case len(segs) == 1 && r.Method == http.MethodGet:
@@ -416,9 +421,9 @@ func (h *Handler) initiate(w http.ResponseWriter, r *http.Request) {
 	if mime == "" {
 		mime = "application/octet-stream"
 	}
-	err = h.db.InitiateFileWithQuota(r.Context(), fileID, uid, req.Name,
+	err = h.db.InitiateFileWithQuotaPinned(r.Context(), fileID, uid, req.Name,
 		strings.ToLower(req.SHA256), "blobs/"+fileID, mime,
-		req.Size, req.ChunkSize, now.Unix(), req.ExpectMessage, holdUntil, h.cfg.Files.UserQuotaBytes)
+		req.Size, req.ChunkSize, now.Unix(), req.ExpectMessage, req.Pinned, holdUntil, h.cfg.Files.UserQuotaBytes)
 	if errors.Is(err, store.ErrQuotaExceeded) {
 		writeErr(w, newErr(ErrQuotaExceeded, "用户云盘配额不足"))
 		return
@@ -986,6 +991,7 @@ type fileListItem struct {
 	ConvID      string `json:"conv_id"`    // 空串=未挂接会话(私有区)
 	CreatedAt   int64  `json:"created_at"` // unix **毫秒**(库里是秒,出口统一毫秒,与消息面一致)
 	HoldUntil   any    `json:"hold_until"` // null=无 hold;否则 unix 毫秒
+	Pinned      bool   `json:"pinned"`     // true=个人云盘常驻(豁免 48h GC)
 	ThumbStatus string `json:"thumb_status"`
 }
 
@@ -1051,8 +1057,136 @@ func (h *Handler) listItem(r store.FileRow) fileListItem {
 		ConvID:      r.ConvID,
 		CreatedAt:   r.CreatedAt * 1000,
 		HoldUntil:   hold,
+		Pinned:      r.Pinned,
 		ThumbStatus: h.listThumbStatus(r),
 	}
+}
+
+// pin POST /files/{id}/pin:设置/取消云盘常驻标记({"pinned":true|false},缺省 true)。
+func (h *Handler) pin(w http.ResponseWriter, r *http.Request, id string) {
+	uid, e := h.user(r)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	if !h.gate(w, uid, h.allowIn) {
+		return
+	}
+	if !validFileID(id) {
+		writeErr(w, newErr(ErrFileNotFound, "file_id 非法"))
+		return
+	}
+	var req struct {
+		Pinned *bool `json:"pinned"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, bodyLimitJSON)).Decode(&req)
+	}
+	want := true
+	if req.Pinned != nil {
+		want = *req.Pinned
+	}
+	found, isOwner, status, err := h.db.SetFilePinned(r.Context(), id, uid, want)
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "pin: "+err.Error()))
+		return
+	}
+	if !found || !isOwner {
+		writeErr(w, newErr(ErrFileNotFound, "file_id 不存在或无权限(§7)"))
+		return
+	}
+	if status == "deleted" {
+		row, re := h.loadOwnedFile(r.Context(), id, uid)
+		if re != nil {
+			writeErr(w, re)
+			return
+		}
+		writeErr(w, errFileDeleted(row.Name, row.Size))
+		return
+	}
+	h.auditOp(uid, audit.ActionAdminOp, "file:"+id+":pin", false)
+	writeJSON(w, http.StatusOK, map[string]any{"file_id": id, "pinned": want})
+}
+
+// copyFile POST /files/{id}/copy:把本人已有 ready/linked 文件复制出一条独立 ready 副本
+// (优先同盘硬链接,零上传转发到另一会话)。
+func (h *Handler) copyFile(w http.ResponseWriter, r *http.Request, srcID string) {
+	uid, e := h.user(r)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	if !h.gate(w, uid, h.allowIn) {
+		return
+	}
+	if !validFileID(srcID) {
+		writeErr(w, newErr(ErrFileNotFound, "file_id 非法"))
+		return
+	}
+	srcRow, e := h.loadOwnedFile(r.Context(), srcID, uid)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	if srcRow.Status != "ready" && srcRow.Status != "linked" {
+		writeErr(w, newErr(ErrFileNotReady, "文件未就绪,无法复制"))
+		return
+	}
+	if e := h.storageCheck(srcRow.Size); e != nil {
+		writeErr(w, e)
+		return
+	}
+	newID, err := newFileID()
+	if err != nil {
+		writeErr(w, newErr(ErrInternal, "生成 file_id: "+err.Error()))
+		return
+	}
+	if err := h.blobs.cloneMain(srcID, newID); err != nil {
+		writeErr(w, newErr(ErrInternal, "复制主对象: "+err.Error()))
+		return
+	}
+	// 缩略图硬链接/拷贝(best-effort)
+	if thumbableMIME(srcRow.MIME.String) && h.thumbsReady(srcID) {
+		for _, sz := range []int{thumbSizeSmall, thumbSizeLarge} {
+			s := thumbPath(h.cfg.DataDir, srcID, sz)
+			d := thumbPath(h.cfg.DataDir, newID, sz)
+			if err := os.Link(s, d); err != nil {
+				if in, oe := os.Open(s); oe == nil {
+					if data, re := io.ReadAll(in); re == nil {
+						_ = os.WriteFile(d, data, 0o600)
+					}
+					in.Close()
+				}
+			}
+		}
+	}
+	now := h.clock()
+	holdUntil := now.Add(h.cfg.Files.GCHoldDuration.Duration).Unix()
+	_, name, mime, sum, size, err := h.db.CopyFileReadyWithQuota(
+		r.Context(), srcID, newID, uid, "blobs/"+newID, now.Unix(), holdUntil, h.cfg.Files.UserQuotaBytes)
+	if err != nil {
+		_ = h.blobs.dropMain(newID)
+		removeAllThumbs(h.cfg.DataDir, newID)
+		if errors.Is(err, store.ErrQuotaExceeded) {
+			writeErr(w, newErr(ErrQuotaExceeded, "用户云盘配额不足"))
+			return
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, newErr(ErrFileNotFound, "file_id 不存在或无权限(§7)"))
+			return
+		}
+		writeErr(w, newErr(ErrInternal, "复制文件落库: "+err.Error()))
+		return
+	}
+	h.auditOp(uid, ActionFileUpload, "file:"+newID+":copy", true)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"file_id": newID,
+		"name":    name,
+		"size":    size,
+		"mime":    mime,
+		"sha256":  sum,
+		"status":  "ready",
+	})
 }
 
 // listThumbStatus 列表页 thumb_status:墓碑不再有缩略图语义 → 空串;其余与

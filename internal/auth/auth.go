@@ -22,16 +22,46 @@ type Store interface {
 	Query(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
+// PushCleaner 吊销设备/用户时清理对应推送订阅的可选钩子(*store.DB 天然满足)。
+// devices 为软吊销(revoked=1),外键级联不会触发,故在 auth 吊销路径显式调用。
+type PushCleaner interface {
+	DeletePushSubscriptionsByDevice(ctx context.Context, userID, deviceID string) error
+	DeletePushSubscriptionsByUser(ctx context.Context, userID string) error
+	DeletePushSubscriptionsByUserExcept(ctx context.Context, userID, keepDeviceID string) error
+}
+
 // Service 凭证服务(L1/L2/邀请/设备四条路径共用一个实例)。
 type Service struct {
-	store   Store
-	cfg     *config.Config
-	Sign    func(payload []byte) (kid string, sig []byte, err error) // 密钥环当前签发密钥(pki.KeyRing.Sign 适配)
-	Now     func() time.Time                                         // 时钟注入位(测试拨时钟;生产=time.Now)
-	verify  verifyFn                                                 // 验签抽象(kid→Ed25519 公钥)
-	ukicker interface {
+	store       Store
+	cfg         *config.Config
+	Sign        func(payload []byte) (kid string, sig []byte, err error) // 密钥环当前签发密钥(pki.KeyRing.Sign 适配)
+	Now         func() time.Time                                         // 时钟注入位(测试拨时钟;生产=time.Now)
+	verify      verifyFn                                                 // 验签抽象(kid→Ed25519 公钥)
+	ukicker     interface {
 		KickUser(userID, code, message string) int
 	} // 可选:重用/超期吊销时即时踢线
+	pushCleaner PushCleaner
+}
+
+// SetPushCleaner 注入推送订阅清理器(nil=跳过,兼容独立 auth 单测)。
+func (s *Service) SetPushCleaner(c PushCleaner) { s.pushCleaner = c }
+
+func (s *Service) cleanPushDevice(ctx context.Context, userID, deviceID string) {
+	if s.pushCleaner != nil {
+		_ = s.pushCleaner.DeletePushSubscriptionsByDevice(ctx, userID, deviceID)
+	}
+}
+
+func (s *Service) cleanPushUser(ctx context.Context, userID string) {
+	if s.pushCleaner != nil {
+		_ = s.pushCleaner.DeletePushSubscriptionsByUser(ctx, userID)
+	}
+}
+
+func (s *Service) cleanPushUserExcept(ctx context.Context, userID, keepDeviceID string) {
+	if s.pushCleaner != nil {
+		_ = s.pushCleaner.DeletePushSubscriptionsByUserExcept(ctx, userID, keepDeviceID)
+	}
 }
 
 // SetUserKicker 注入按用户踢线面(可选;生产=api.Registry)。
@@ -115,9 +145,10 @@ func (s *Service) Init(ctx context.Context) error {
 				               CHECK (status IN ('active','rotated','superseded','revoked')),
 				family_jti     TEXT,             -- 链条根 refresh 的 jti(access 指向所属链)
 				session_since  INTEGER NOT NULL,  -- 链条起点时刻(30d 强制重登锚,§3.1)
-				issued_at      INTEGER NOT NULL,
-				expires_at     INTEGER NOT NULL,
-				last_used_at   INTEGER
+				issued_at       INTEGER NOT NULL,
+				expires_at      INTEGER NOT NULL,
+				last_used_at    INTEGER,
+				session_max_exp INTEGER
 			)`,
 			`CREATE INDEX IF NOT EXISTS idx_issued_ud ON issued_tokens(user_id, device_id, status)`,
 			`CREATE INDEX IF NOT EXISTS idx_issued_hash ON issued_tokens(token_hash, status)`,
@@ -126,7 +157,7 @@ func (s *Service) Init(ctx context.Context) error {
   email        TEXT NOT NULL,
   user_id      TEXT,
   purpose      TEXT NOT NULL
-               CHECK (purpose IN ('login','register','change_password','change_email_old','change_email_new','bind_email')),
+               CHECK (purpose IN ('login','register','change_password','change_email_old','change_email_new','bind_email','reset_password')),
   code_hash    TEXT NOT NULL,
   salt         TEXT NOT NULL,
   attempts     INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
@@ -146,6 +177,9 @@ func (s *Service) Init(ctx context.Context) error {
 		// 幂等补列:若 devices 表已存在但缺少 cnf_pubkey 列,补齐以持久化设备公钥指纹(§6 cnf)。
 		if err := ensureColumnIfTableExists(ctx, tx, "devices", "cnf_pubkey", "TEXT"); err != nil {
 			return fmt.Errorf("auth: 迁移 devices.cnf_pubkey: %w", err)
+		}
+		if err := ensureColumnIfTableExists(ctx, tx, "issued_tokens", "session_max_exp", "INTEGER"); err != nil {
+			return fmt.Errorf("auth: 迁移 issued_tokens.session_max_exp: %w", err)
 		}
 		return nil
 	})

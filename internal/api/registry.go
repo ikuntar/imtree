@@ -67,6 +67,41 @@ func (r *Registry) Remove(s *Session) {
 	}
 }
 
+// OnlineStats 按主体前缀分桶统计当前在线连接主体数(user:/agent:/node:)。
+func (r *Registry) OnlineStats() (users, agents, nodes int) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for k, set := range r.users {
+		if len(set) == 0 {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(k, "user:"):
+			users++
+		case strings.HasPrefix(k, "agent:"):
+			agents++
+		case strings.HasPrefix(k, "node:"):
+			nodes++
+		}
+	}
+	return users, agents, nodes
+}
+
+// HasUserOnline 判断指定用户(裸 ID 或 user:<id>)当前是否有活跃连接。
+func (r *Registry) HasUserOnline(userID string) bool {
+	if userID == "" {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, k := range userKeys(userID) {
+		if len(r.users[k]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // SessionsOf 某用户的在线连接集(快照副本,调用方遍历无锁竞争)。
 func (r *Registry) SessionsOf(userID string) []*Session {
 	r.mu.RLock()

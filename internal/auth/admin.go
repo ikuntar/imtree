@@ -74,6 +74,7 @@ func (s *Service) RevokeAllForUser(ctx context.Context, userID string) (devices 
 	if err != nil {
 		return 0, 0, err
 	}
+	s.cleanPushUser(ctx, userID)
 	return devices, tokens, nil
 }
 
@@ -113,6 +114,7 @@ func (s *Service) SetPassword(ctx context.Context, userID, password string) erro
 	if err != nil {
 		return err
 	}
+	s.cleanPushUser(ctx, userID)
 	return nil
 }
 

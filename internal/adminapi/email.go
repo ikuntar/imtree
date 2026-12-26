@@ -30,7 +30,7 @@ const (
 	emailCodeSendTimeout       = 10 * time.Second
 	emailCodeDefaultTTL        = 10 * time.Minute
 	emailCodeDefaultCooldown   = 60
-	emailCodeRegisterLoginCode = "purpose 必须为 login|register"
+	emailCodeRegisterLoginCode = "purpose 必须为 login|register|reset_password"
 )
 
 // emailCodeTTL 从 expiresAt 反推邮件展示时长(服务端真实 TTL);异常时回落默认 10m。
@@ -487,9 +487,118 @@ func (h *Handler) authEmailCode(w http.ResponseWriter, r *http.Request) {
 			"cooldown_secs": cooldownSecs,
 		})
 
+	case auth.EmailPurposeResetPassword:
+		cooldownSecs := h.emailCodeCooldownSecs()
+		// 忘记密码不受 login_code_enabled 与 80% 软降级影响,仅受全局日硬顶约束。
+		// 硬顶检查必须在查 users 之前,防止配额差异泄露邮箱存在性。
+		if h.mailMgr != nil && h.mailLog != nil {
+			pol := h.mailMgr.QuotaPolicy()
+			sentToday, _, qerr := h.mailLog.MailDailyCounts(r.Context(), h.mailDayUTC(), h.now().Unix())
+			if qerr != nil {
+				writeErr(w, newErr(ErrInternal, "查今日邮件用量: %v", qerr))
+				return
+			}
+			if pol.DailyLimit > 0 && sentToday >= int64(pol.DailyLimit) {
+				h.recordQuotaBlocked(store.QuotaDailyHard)
+				writeErr(w, newErr(ErrMailUnavailable, "今日邮件发送已达上限，请明日再试或联系管理员"))
+				return
+			}
+		}
+		var uid string
+		var disabled int
+		qerr := h.users.QueryRow(r.Context(),
+			`SELECT id, disabled FROM users WHERE email=?`, normEmail).Scan(&uid, &disabled)
+		if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			writeErr(w, newErr(ErrInternal, "查用户: %v", qerr))
+			return
+		}
+		if qerr == nil && disabled == 0 {
+			logID, reason, rerr := h.reserveMailQuota(r.Context(), normEmail,
+				auth.EmailPurposeResetPassword, "", false)
+			if rerr != nil {
+				writeErr(w, rerr)
+				return
+			}
+			if reason == "" {
+				codeID, code, expiresAt, _, cerr := h.createEmailCodeWithID(
+					r.Context(), normEmail, uid, auth.EmailPurposeResetPassword)
+				if cerr != nil {
+					h.cancelMailLog(r.Context(), logID)
+					if auth.CodeOf(cerr) != auth.ErrCodeRateLimited {
+						writeErr(w, mapAuthErr(cerr))
+						return
+					}
+				} else {
+					h.sendEmailCodeAsync(sender, normEmail, auth.EmailPurposeResetPassword, code,
+						emailCodeTTL(expiresAt, h.now()), codeID, logID)
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":        "sent",
+			"cooldown_secs": cooldownSecs,
+		})
+
 	default:
 		writeErr(w, newErr(CodeBadRequest, emailCodeRegisterLoginCode))
 	}
+}
+
+// authPasswordReset POST /v1/auth/password-reset(无需登录):凭邮箱验证码重设口令,
+// 成功后全端吊销凭证并踢线,记录 user_password_reset_self 安全审计。
+func (h *Handler) authPasswordReset(w http.ResponseWriter, r *http.Request) {
+	if !checkPOST(w, r) {
+		return
+	}
+	var req struct {
+		Email       string `json:"email"`
+		Code        string `json:"code"`
+		NewPassword string `json:"new_password"`
+	}
+	if e := decode(r, &req); e != nil {
+		writeErr(w, e)
+		return
+	}
+	normEmail, err := auth.NormalizeEmail(req.Email)
+	if err != nil {
+		writeErr(w, mapAuthErr(err))
+		return
+	}
+	if strings.TrimSpace(req.Code) == "" || req.NewPassword == "" {
+		writeErr(w, newErr(CodeBadRequest, "email/code/new_password 必填"))
+		return
+	}
+	if err := auth.ValidatePassword(req.NewPassword); err != nil {
+		writeErr(w, mapAuthErr(err))
+		return
+	}
+	if h.limiter != nil {
+		ok, afterMs := h.limiter.Allow(ratelimit.KindLogin, "pr:"+normEmail)
+		if ok {
+			ok, afterMs = h.limiter.Allow(ratelimit.KindLogin, "prip:"+h.clientIP(r))
+		}
+		if !ok {
+			writeErr(w, newErr(ErrRateLimited, "too many requests, retry after %dms", afterMs))
+			return
+		}
+	}
+	rs, ok := h.cred.(interface {
+		ResetPasswordByEmailCode(ctx context.Context, email, code, newPassword string) (string, error)
+	})
+	if !ok {
+		writeErr(w, newErr(ErrInternal, "密码重置服务未装配"))
+		return
+	}
+	uid, err := rs.ResetPasswordByEmailCode(r.Context(), normEmail, req.Code, req.NewPassword)
+	if err != nil {
+		writeErr(w, mapAuthErr(err))
+		return
+	}
+	if h.ukicker != nil {
+		h.ukicker.KickUser(uid, ErrTokenRevoked, "密码已重置,请重新登录")
+	}
+	h.auditOp(uid, audit.ActionPasswordResetSelf, "user:"+uid, true)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "reset"})
 }
 
 // accountEmailCode POST /v1/account/email-code(需 L2 Bearer):给当前用户

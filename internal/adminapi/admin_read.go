@@ -137,8 +137,11 @@ type adminReadDeviceJSON struct {
 // adminReadStorageJSON A2 云盘口径。quota_bytes=0 表示未单独配置,
 // 前端回落到 /v1/me 下发的全局默认值。
 type adminReadStorageJSON struct {
-	UsedBytes  int64 `json:"used_bytes"`
-	QuotaBytes int64 `json:"quota_bytes"`
+	UsedBytes           int64 `json:"used_bytes"`
+	QuotaBytes          int64 `json:"quota_bytes"`
+	QuotaIsCustom       bool  `json:"quota_is_custom"`
+	DefaultQuotaBytes   int64 `json:"default_quota_bytes"`
+	EffectiveQuotaBytes int64 `json:"effective_quota_bytes"`
 }
 
 type adminReadUserDetailResp struct {
@@ -182,6 +185,7 @@ func (h *Handler) adminUserDetail(w http.ResponseWriter, r *http.Request, id str
 			Revoked:  dv.Revoked,
 		})
 	}
+	defQuota, effQuota := h.effectiveQuota(d.QuotaIsCustom, d.QuotaBytes)
 	writeJSON(w, http.StatusOK, adminReadUserDetailResp{
 		ID:         d.ID,
 		Name:       d.Name,
@@ -192,7 +196,13 @@ func (h *Handler) adminUserDetail(w http.ResponseWriter, r *http.Request, id str
 		CreatedAt:  adminReadMillis(d.CreatedAt),
 		Devices:    devices,
 		ConvCount:  d.ConvCount,
-		Storage:    adminReadStorageJSON{UsedBytes: d.UsedBytes, QuotaBytes: d.QuotaBytes},
+		Storage: adminReadStorageJSON{
+			UsedBytes:           d.UsedBytes,
+			QuotaBytes:          d.QuotaBytes,
+			QuotaIsCustom:       d.QuotaIsCustom,
+			DefaultQuotaBytes:   defQuota,
+			EffectiveQuotaBytes: effQuota,
+		},
 	})
 }
 

@@ -42,14 +42,25 @@ func (d *DB) InitiateFile(ctx context.Context, id, ownerID, name, sha256, path, 
 }
 
 // InitiateFileWithQuota 在单写事务内完成配额校验与 uploading 行写入(H-8 原子配额):
-// 优先读 users.quota_bytes(NULL/空/非法/负值回落 defaultQuota);quota>=0 时按
-// 非 deleted 文件 size 求和校验,防并发 POST /files 突破配额。
+// 保持向后兼容(pinned=false);云盘常驻上传请用 InitiateFileWithQuotaPinned。
 func (d *DB) InitiateFileWithQuota(ctx context.Context, id, ownerID, name, sha256, path, mime string,
 	size, chunkSize, now int64, expectMessage bool, holdUntil, defaultQuota int64) error {
+	return d.InitiateFileWithQuotaPinned(ctx, id, ownerID, name, sha256, path, mime,
+		size, chunkSize, now, expectMessage, false, holdUntil, defaultQuota)
+}
+
+// InitiateFileWithQuotaPinned 同 InitiateFileWithQuota,支持设置 pinned=true(个人云盘常驻,
+// 豁免 ready∧ref_count=0 的 48h GC;uploading 残片仍受 24h GC 清理)。
+func (d *DB) InitiateFileWithQuotaPinned(ctx context.Context, id, ownerID, name, sha256, path, mime string,
+	size, chunkSize, now int64, expectMessage, pinned bool, holdUntil, defaultQuota int64) error {
 
 	reason := sql.NullString{}
 	if expectMessage {
 		reason = sql.NullString{String: "expect_message", Valid: true}
+	}
+	pinVal := 0
+	if pinned {
+		pinVal = 1
 	}
 	return d.InTx(ctx, func(tx *sql.Tx) error {
 		quota := defaultQuota
@@ -79,10 +90,10 @@ func (d *DB) InitiateFileWithQuota(ctx context.Context, id, ownerID, name, sha25
 		}
 
 		_, err = tx.Exec(
-			`INSERT INTO files(id,owner_id,name,size,sha256,path,mime,chunk_size,status,initiated_at,hold_until,hold_reason,created_at)
-			 VALUES(?,?,?,?,?,?,?,?, 'uploading', ?,?,?,?)`,
+			`INSERT INTO files(id,owner_id,name,size,sha256,path,mime,chunk_size,status,initiated_at,hold_until,hold_reason,pinned,created_at)
+			 VALUES(?,?,?,?,?,?,?,?, 'uploading', ?,?,?,?,?)`,
 			id, ownerID, name, size, sha256, path, mime, chunkSize, now,
-			nullInt64(holdUntil), reason, now)
+			nullInt64(holdUntil), reason, pinVal, now)
 		if err != nil {
 			return fmt.Errorf("store: initiate 文件: %w", err)
 		}
@@ -129,14 +140,14 @@ func (d *DB) HoldFile(ctx context.Context, id string, until int64, reason string
 	})
 }
 
-// ListGCCandidates 返回应回收的文件 id——GC 判据(Q13):
-// (ready ∧ 引用 0 ∧ completed_at 超 48h) ∨ (uploading ∧ initiated_at 超 24h);
+// ListGCCandidates 返回应回收的文件 id——GC 判据(Q13 + 云盘常驻豁免):
+// (ready ∧ pinned=0 ∧ 引用 0 ∧ completed_at 超 48h) ∨ (uploading ∧ initiated_at 超 24h);
 // hold_until 未到期者豁免(TV-09「GC 不误删 hold 文件」)。分片(session)先删属
-// 物理清理侧,本查询只出行集;idx_files_gc_* 两索引支撑(Q13)。
+// 物理清理侧,本查询只出行集;idx_files_gc_* 索引支撑(Q13)。
 func (d *DB) ListGCCandidates(ctx context.Context, now int64, readyGrace, uploadGrace int64) ([]string, error) {
 	rows, err := d.reader.QueryContext(ctx,
 		`SELECT id FROM files WHERE
-		   (status='ready' AND ref_count=0 AND completed_at IS NOT NULL
+		   (status='ready' AND pinned=0 AND ref_count=0 AND completed_at IS NOT NULL
 		      AND completed_at < ?
 		      AND (hold_until IS NULL OR hold_until < ?))
 		 OR (status='uploading' AND initiated_at < ?
@@ -158,13 +169,9 @@ func (d *DB) ListGCCandidates(ctx context.Context, now int64, readyGrace, upload
 }
 
 // ClaimGCFile GC 物理删除前的原子抢占(C3 竞态修复)。把仍满足 GC 判据的行——
-// (uploading ∧ initiated_at 超 24h) ∨ (ready ∧ ref_count=0 ∧ completed_at 超 48h),
+// (uploading ∧ initiated_at 超 24h) ∨ (ready ∧ pinned=0 ∧ ref_count=0 ∧ completed_at 超 48h),
 // 且 hold 未到期——条件置为 deleted。单写连接串行化保证该 UPDATE 与 complete 的
-// uploading→ready 迁移(CompleteFile)互斥:抢占成功(返回 true)才允许后续物理删除;
-// 返回 false 表示状态已被 complete/hold 等改变,调用方必须跳过、绝不删盘——否则
-// 会出现「主对象已从盘上删除、DB 行仍 ready」→ 下载 500、用户内容永久丢失。
-// 顺序裁决:采用「先翻 DB 状态、后物理删」;崩溃/失败最坏留下可回收的孤儿磁盘
-// 文件(安全方向),而不是 ready 行指向已删数据(数据丢失方向)。
+// uploading→ready 互斥。
 func (d *DB) ClaimGCFile(ctx context.Context, id string, now, readyGrace, uploadGrace int64) (bool, error) {
 	claimed := false
 	err := d.InTx(ctx, func(tx *sql.Tx) error {
@@ -173,7 +180,7 @@ func (d *DB) ClaimGCFile(ctx context.Context, id string, now, readyGrace, upload
 			   WHERE id=? AND (status='uploading' OR status='ready')
 			     AND (hold_until IS NULL OR hold_until < ?)
 			     AND ((status='uploading' AND initiated_at < ?)
-			       OR (status='ready' AND ref_count=0 AND completed_at IS NOT NULL AND completed_at < ?))`,
+			       OR (status='ready' AND pinned=0 AND ref_count=0 AND completed_at IS NOT NULL AND completed_at < ?))`,
 			now, id, now, now-uploadGrace, now-readyGrace)
 		if err != nil {
 			return err
@@ -210,6 +217,7 @@ type FileRow struct {
 	Size        int64
 	CreatedAt   int64 // = initiated_at(建行时刻)
 	HoldUntil   int64 // 0 = 无 hold
+	Pinned      bool  // true = 个人云盘常驻(豁免 48h GC)
 	ThumbStatus string
 }
 
@@ -262,7 +270,7 @@ func (d *DB) ListFilesByOwner(ctx context.Context, ownerID, status string, limit
 	}
 
 	// 多取一行探测「是否还有下一页」:避免最后一页多给一个空游标。
-	q := `SELECT id, name, mime, status, conv_id, size, initiated_at, hold_until FROM files
+	q := `SELECT id, name, mime, status, conv_id, size, initiated_at, hold_until, pinned FROM files
 	       WHERE ` + strings.Join(where, " AND ") + `
 	       ORDER BY initiated_at DESC, id DESC LIMIT ?`
 	args = append(args, limit+1)
@@ -277,14 +285,16 @@ func (d *DB) ListFilesByOwner(ctx context.Context, ownerID, status string, limit
 			mime   sql.NullString
 			convID sql.NullString
 			hold   sql.NullInt64
+			pinned int
 		)
 		if err := res.Scan(&r.ID, &r.Name, &mime, &r.Status, &convID,
-			&r.Size, &r.CreatedAt, &hold); err != nil {
+			&r.Size, &r.CreatedAt, &hold, &pinned); err != nil {
 			return nil, "", err
 		}
 		r.Mime = mime.String
 		r.ConvID = convID.String
 		r.HoldUntil = hold.Int64
+		r.Pinned = pinned != 0
 		rows = append(rows, r)
 	}
 	if err := errors.Join(res.Err()); err != nil {
@@ -351,6 +361,91 @@ func (d *DB) MarkFileDeleted(ctx context.Context, id, ownerID string, now int64)
 		return false, false, false, "", 0, err
 	}
 	return found, isOwner, alreadyDeleted, path, size, nil
+}
+
+// SetFilePinned 设置/取消云盘常驻标记(仅属主且非 deleted 行)。
+func (d *DB) SetFilePinned(ctx context.Context, id, ownerID string, pinned bool) (found, isOwner bool, status string, err error) {
+	pinVal := 0
+	if pinned {
+		pinVal = 1
+	}
+	err = d.InTx(ctx, func(tx *sql.Tx) error {
+		var owner string
+		e := tx.QueryRow(`SELECT owner_id, status FROM files WHERE id=?`, id).Scan(&owner, &status)
+		if errors.Is(e, sql.ErrNoRows) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		found = true
+		if owner != ownerID {
+			return nil
+		}
+		isOwner = true
+		if status == "deleted" {
+			return nil
+		}
+		_, e = tx.Exec(`UPDATE files SET pinned=? WHERE id=?`, pinVal, id)
+		return e
+	})
+	return found, isOwner, status, err
+}
+
+// CopyFileReadyWithQuota 将本人已有 ready/linked 文件复制出一条独立的 ready 副本行
+// (用于云盘文件零上传再次发到会话),单事务校验属主/状态与配额并落库。
+func (d *DB) CopyFileReadyWithQuota(ctx context.Context, srcID, newID, ownerID, newPath string,
+	now, holdUntil, defaultQuota int64) (srcPath, name, mime, sha256 string, size int64, err error) {
+	err = d.InTx(ctx, func(tx *sql.Tx) error {
+		var (
+			owner, st string
+			mimeNull  sql.NullString
+		)
+		e := tx.QueryRow(
+			`SELECT owner_id, status, path, name, mime, sha256, size FROM files WHERE id=?`, srcID).
+			Scan(&owner, &st, &srcPath, &name, &mimeNull, &sha256, &size)
+		if errors.Is(e, sql.ErrNoRows) || owner != ownerID {
+			return ErrNotFound
+		}
+		if e != nil {
+			return e
+		}
+		if st != "ready" && st != "linked" {
+			return ErrNotFound
+		}
+		mime = mimeNull.String
+		if mime == "" {
+			mime = "application/octet-stream"
+		}
+		quota := defaultQuota
+		var rawQuota sql.NullString
+		qerr := tx.QueryRow(`SELECT quota_bytes FROM users WHERE id=?`, ownerID).Scan(&rawQuota)
+		if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			return fmt.Errorf("store: 查询用户配额: %w", qerr)
+		}
+		if qerr == nil && rawQuota.Valid {
+			if s := strings.TrimSpace(rawQuota.String); s != "" {
+				if q, perr := strconv.ParseInt(s, 10, 64); perr == nil && q >= 0 {
+					quota = q
+				}
+			}
+		}
+		var used int64
+		if e := tx.QueryRow(
+			`SELECT COALESCE(SUM(size), 0) FROM files WHERE owner_id=? AND status != 'deleted'`,
+			ownerID).Scan(&used); e != nil {
+			return fmt.Errorf("store: 查询已用配额: %w", e)
+		}
+		if quota >= 0 && (used >= quota || size > quota-used) {
+			return ErrQuotaExceeded
+		}
+		_, e = tx.Exec(
+			`INSERT INTO files(id,owner_id,name,size,sha256,path,mime,chunk_size,status,initiated_at,completed_at,hold_until,hold_reason,pinned,created_at)
+			 VALUES(?,?,?,?,?,?,?,0,'ready',?,?,?,'expect_message',0,?)`,
+			newID, ownerID, name, size, sha256, newPath, mime, now, now, nullInt64(holdUntil), now)
+		return e
+	})
+	return srcPath, name, mime, sha256, size, err
 }
 
 // GetFileStatus 读文件的访问判据(状态/名/路径/大小),供读路径在碰磁盘之前

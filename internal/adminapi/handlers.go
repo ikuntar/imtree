@@ -22,6 +22,7 @@ import (
 	"imtree/internal/httpx"
 	"imtree/internal/mail"
 	"imtree/internal/pki"
+	"imtree/internal/push"
 	"imtree/internal/ratelimit"
 	"imtree/internal/store"
 )
@@ -127,6 +128,16 @@ type Handler struct {
 	nodes      NodeEnrollStore
 	nodeCA     *pki.CA
 	nodeKicker NodeKicker
+	// 离线唤醒推送(wake-only;见 push.go / WithPush)
+	pushDisp    PushDispatcher
+	pushDB      PushStore
+	pushEnabled bool
+	pushSSRF    push.SSRFOptions
+	// 管理台概览提供方(见 admin_overview.go / WithOverviewProviders)
+	onlineStatsFn func() (users, agents, nodes int)
+	diskStateFn   func() any
+	backupDir     string
+	startedAt     time.Time
 }
 
 // NewHandler 装配;cred 为 *auth.Service(或其方法子集实现),users 为 *store.DB;

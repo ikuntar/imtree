@@ -105,12 +105,13 @@ func dedupeStrings(in []string) []string {
 
 // convJSON 会话摘要的线格式(与 store.ConvSummary 解耦,字段名前缀短)。
 type convJSON struct {
-	ConvID      string           `json:"conv_id"`
-	Type        string           `json:"type"`
-	Name        string           `json:"name"` // G-4:群名,空串=未命名
-	Members     []string         `json:"members"`
-	MembersRead map[string]int64 `json:"members_read"` // G-6:对端已读水位
-	MaxSeq      int64            `json:"max_seq"`
+	ConvID       string            `json:"conv_id"`
+	Type         string            `json:"type"`
+	Name         string            `json:"name"` // G-4:群名,空串=未命名
+	Members      []string          `json:"members"`
+	MembersRead  map[string]int64  `json:"members_read"`  // G-6:对端已读水位
+	MembersRoles map[string]string `json:"members_roles"` // 成员角色:user_id → owner|admin|member
+	MaxSeq       int64             `json:"max_seq"`
 	LastReadSeq int64            `json:"last_read_seq"`
 	UpdatedTs   int64            `json:"updated_ts"`
 	Rev         int64            `json:"rev"`     // 会话变更计数(第三批 #2)
@@ -165,8 +166,12 @@ func (h *Handler) listConvs(w http.ResponseWriter, r *http.Request, uid string) 
 		if reads == nil {
 			reads = map[string]int64{}
 		}
+		roles := c.MembersRoles
+		if roles == nil {
+			roles = map[string]string{}
+		}
 		out = append(out, convJSON{
-			ConvID: c.ConvID, Type: c.Type, Name: c.Name, Members: m, MembersRead: reads,
+			ConvID: c.ConvID, Type: c.Type, Name: c.Name, Members: m, MembersRead: reads, MembersRoles: roles,
 			MaxSeq: c.MaxSeq, LastReadSeq: c.LastReadSeq, UpdatedTs: c.UpdatedTs,
 			Rev: c.Rev, MyRole: c.MyRole, Frozen: c.Frozen,
 		})

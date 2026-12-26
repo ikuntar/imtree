@@ -17,7 +17,7 @@ import (
 	"imtree/internal/config"
 )
 
-const wantMigrationCount = 18
+const wantMigrationCount = 21
 
 // newMigrationTestConfig 临时数据目录 + 仓库 db/ 作为 DDL 源。
 func newMigrationTestConfig(t *testing.T) *config.Config {

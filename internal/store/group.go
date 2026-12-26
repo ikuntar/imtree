@@ -151,6 +151,140 @@ func (d *DB) deleteMember(ctx context.Context, convID, userID, action string) er
 	})
 }
 
+// SetMemberRole 群主设置/取消群管理员(admin|member),单事务校验并 bump rev。
+// 返回 status: "ok" | "not_found" | "frozen" | "not_grp" | "not_owner" | "bad_role" | "self" | "target_missing"。
+func (d *DB) SetMemberRole(ctx context.Context, convID, actorID, targetID, newRole string) (string, error) {
+	if newRole != "admin" && newRole != "member" {
+		return "bad_role", nil
+	}
+	if actorID == targetID {
+		return "self", nil
+	}
+	status := "ok"
+	err := d.InTx(ctx, func(tx *sql.Tx) error {
+		var (
+			typ         string
+			frozen      int
+			dissolvedAt sql.NullInt64
+		)
+		e := tx.QueryRow(`SELECT type, frozen, dissolved_at FROM conversations WHERE id=?`, convID).
+			Scan(&typ, &frozen, &dissolvedAt)
+		if errors.Is(e, sql.ErrNoRows) || (e == nil && dissolvedAt.Valid) {
+			status = "not_found"
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		var actorRole string
+		e = tx.QueryRow(`SELECT role FROM conversation_members WHERE conv_id=? AND user_id=?`, convID, actorID).
+			Scan(&actorRole)
+		if errors.Is(e, sql.ErrNoRows) {
+			status = "not_found"
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if typ != "grp" {
+			status = "not_grp"
+			return nil
+		}
+		if frozen == 1 {
+			status = "frozen"
+			return nil
+		}
+		if actorRole != "owner" {
+			status = "not_owner"
+			return nil
+		}
+		res, e := tx.Exec(`UPDATE conversation_members SET role=? WHERE conv_id=? AND user_id=? AND role<>'owner'`,
+			newRole, convID, targetID)
+		if e != nil {
+			return e
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			status = "target_missing"
+			return nil
+		}
+		if _, e := tx.Exec(`UPDATE conversations SET rev=rev+1 WHERE id=?`, convID); e != nil {
+			return e
+		}
+		return nil
+	})
+	return status, err
+}
+
+// TransferOwnership 群主转让群主给另一位群成员,单事务原群主降为 member、目标升为 owner 并 bump rev。
+// 返回 status: "ok" | "not_found" | "frozen" | "not_grp" | "not_owner" | "self" | "target_missing"。
+func (d *DB) TransferOwnership(ctx context.Context, convID, currentOwnerID, targetID string) (string, error) {
+	if currentOwnerID == targetID {
+		return "self", nil
+	}
+	status := "ok"
+	err := d.InTx(ctx, func(tx *sql.Tx) error {
+		var (
+			typ         string
+			frozen      int
+			dissolvedAt sql.NullInt64
+		)
+		e := tx.QueryRow(`SELECT type, frozen, dissolved_at FROM conversations WHERE id=?`, convID).
+			Scan(&typ, &frozen, &dissolvedAt)
+		if errors.Is(e, sql.ErrNoRows) || (e == nil && dissolvedAt.Valid) {
+			status = "not_found"
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		var actorRole string
+		e = tx.QueryRow(`SELECT role FROM conversation_members WHERE conv_id=? AND user_id=?`, convID, currentOwnerID).
+			Scan(&actorRole)
+		if errors.Is(e, sql.ErrNoRows) {
+			status = "not_found"
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if typ != "grp" {
+			status = "not_grp"
+			return nil
+		}
+		if frozen == 1 {
+			status = "frozen"
+			return nil
+		}
+		if actorRole != "owner" {
+			status = "not_owner"
+			return nil
+		}
+		var targetRole string
+		e = tx.QueryRow(`SELECT role FROM conversation_members WHERE conv_id=? AND user_id=?`, convID, targetID).
+			Scan(&targetRole)
+		if errors.Is(e, sql.ErrNoRows) {
+			status = "target_missing"
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if _, e := tx.Exec(`UPDATE conversation_members SET role='member' WHERE conv_id=? AND user_id=?`,
+			convID, currentOwnerID); e != nil {
+			return e
+		}
+		if _, e := tx.Exec(`UPDATE conversation_members SET role='owner' WHERE conv_id=? AND user_id=?`,
+			convID, targetID); e != nil {
+			return e
+		}
+		if _, e := tx.Exec(`UPDATE conversations SET rev=rev+1 WHERE id=?`, convID); e != nil {
+			return e
+		}
+		return nil
+	})
+	return status, err
+}
+
 // MemberIDs 会话全部成员裸 user_id 数组(PULL_RESP.members;与适配器层加
 // "user:" 前缀的广播集区分——此处返回库内裸 id)。
 func (d *DB) MemberIDs(ctx context.Context, convID string) ([]string, error) {

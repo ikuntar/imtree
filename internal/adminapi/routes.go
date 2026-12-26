@@ -70,6 +70,29 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.authEmailCode(w, r)
 		return
 	}
+	if rest == "auth/password-reset" {
+		h.authPasswordReset(w, r)
+		return
+	}
+
+	// ①b3 扫码临时登录公开入口(无需登录,poll_secret 隔离)。
+	if rest == "qr/login/start" {
+		h.qrLoginStart(w, r)
+		return
+	}
+	if strings.HasPrefix(rest, "qr/login/") {
+		sub := strings.TrimPrefix(rest, "qr/login/")
+		if id, act, has := strings.Cut(sub, "/"); has && validID(id) {
+			if act == "status" {
+				h.qrLoginStatus(w, r, id)
+				return
+			}
+			if act == "redeem" {
+				h.qrLoginRedeem(w, r, id)
+				return
+			}
+		}
+	}
 
 	// ①c 临时转发访客入口：ticket 即一次性凭证，无需登录（严格按来源 IP 限速）。
 	if rest == "temp-shares/inspect" {
@@ -99,7 +122,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rest == "temp-shares" || strings.HasPrefix(rest, "temp-shares/") ||
 		rest == "me" || rest == "users" || rest == "logout" || rest == "auth/l1" ||
 		rest == "nodes" || strings.HasPrefix(rest, "nodes/") ||
-		rest == "services" {
+		rest == "push" || strings.HasPrefix(rest, "push/") ||
+		rest == "services" || strings.HasPrefix(rest, "qr/login/") {
 		uid, deviceID, e := h.requireUser(r)
 		if e != nil {
 			writeErr(w, e)
@@ -156,10 +180,29 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			h.handleShareBind(w, r, uid, id)
 		case strings.HasPrefix(rest, "convs/"):
-			// POST /v1/convs/{id}/name(G-4:群名)
+			// POST /v1/convs/{id}/name|dissolve|transfer, GET changes|resources|files,
+			// POST /v1/convs/{id}/members/{uid}/role
 			path := strings.TrimPrefix(rest, "convs/")
 			id, action, ok := strings.Cut(path, "/")
-			if !ok || !validID(id) || (action != "name" && action != "changes" && action != "dissolve" && action != "resources" && action != "files") {
+			if !ok || !validID(id) {
+				writeJSON(w, http.StatusNotFound,
+					errEnvelope{Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})
+				return
+			}
+			if strings.HasPrefix(action, "members/") && strings.HasSuffix(action, "/role") {
+				targetUID := strings.TrimSuffix(strings.TrimPrefix(action, "members/"), "/role")
+				if !validID(targetUID) || strings.Contains(targetUID, "/") {
+					writeErr(w, newErr(CodeBadRequest, "user id 非法"))
+					return
+				}
+				h.setConvMemberRole(w, r, uid, id, targetUID)
+				return
+			}
+			if action == "transfer" {
+				h.transferConv(w, r, uid, id)
+				return
+			}
+			if action != "name" && action != "changes" && action != "dissolve" && action != "resources" && action != "files" {
 				writeJSON(w, http.StatusNotFound,
 					errEnvelope{Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})
 				return
@@ -181,6 +224,27 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			h.renameConv(w, r, uid, id)
+		case strings.HasPrefix(rest, "qr/login/"):
+			sub := strings.TrimPrefix(rest, "qr/login/")
+			id, act, has := strings.Cut(sub, "/")
+			if !validID(id) {
+				writeErr(w, newErr(CodeBadRequest, "qr request id 非法"))
+				return
+			}
+			if !has {
+				h.qrLoginInspect(w, r, id)
+				return
+			}
+			if act == "approve" {
+				h.qrLoginApprove(w, r, uid, deviceID, id)
+				return
+			}
+			if act == "reject" {
+				h.qrLoginReject(w, r, uid, id)
+				return
+			}
+			writeJSON(w, http.StatusNotFound,
+				errEnvelope{Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})
 		case rest == "convs":
 			// 同一资源两种方法:GET=列举,POST=自建;其它方法一律 405。
 			switch r.Method {
@@ -207,6 +271,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case rest == "nodes" || strings.HasPrefix(rest, "nodes/"):
 			// 应用自助节点:GET 列表 / POST enroll / POST renew / DELETE 吊销。
 			h.handleNodes(w, r, uid, rest)
+		case rest == "push" || strings.HasPrefix(rest, "push/"):
+			h.handlePush(w, r, uid, deviceID, strings.Trim(strings.TrimPrefix(rest, "push"), "/"))
 		case rest == "account/email-code":
 			h.accountEmailCode(w, r, uid)
 		case rest == "email":
@@ -252,6 +318,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case rest == "admin/overview":
+		h.adminOverview(w, r)
 	case rest == "admin/users":
 		// 同一资源两种方法:GET=列表(只读),POST=建号。
 		switch r.Method {
@@ -290,6 +358,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.setUserRole(w, r, uid, id)
 		case "kick":
 			h.kickUser(w, r, uid, id)
+		case "quota":
+			h.setAdminUserQuota(w, r, uid, id)
 		default:
 			writeJSON(w, http.StatusNotFound, errEnvelope{
 				Error: newErr(CodeBadRequest, "unknown route %q", r.URL.Path)})

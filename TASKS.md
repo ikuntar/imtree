@@ -226,3 +226,13 @@
 - [x] `docs/PROTOCOL.md` §3.1/§3.5 与实现及 `docs/API.md` 对齐（capabilities 两字段、email-code purpose 必填、绑定/换绑踢线口径、username 约束）
 - [x] 验证：`go build ./...`、`go vet ./...`、`go test ./... -count=1`、目标包 `-race` 全绿；`alerts.yml` YAML 校验通过
 - [ ] 残余风险待评估（本轮未改）：登录发码对真实活跃账号同步执行 SQLite 写事务造成理论时序差；PUT `/v1/admin/mail` 留空密码会把当前生效口令（含 env/config 来源）加密落库导致之后 env 口令轮换不再生效；`KindEmailCode` 每邮箱桶可被未登录请求（purpose=login）耗尽造成受害者登录验证码短时 DoS
+
+## 产品级升级 Phase 1–3（2026-12-25）
+- [x] 云盘常驻与零上传副本：`POST /files/{id}/pin`（`files.pinned`，迁移 v19，部分索引 `idx_files_gc_ready_pin`，`ready∧pinned=1` 豁免 48h GC）、`POST /files/{id}/copy`（hardlink 优先回退流式复制，计入个人配额）
+- [x] 自助找回密码：`email-code` 新增 `reset_password` 用途（绕过 `login_code_enabled` 与软降级，保留日硬上限与防枚举 200）、`POST /v1/auth/password-reset` 核验后改密并全端吊销
+- [x] 群治理（owner/admin/member）：`POST /v1/convs/{id}/members/{uid}/role`、`POST /v1/convs/{id}/transfer`；`GRP_ADD` 放宽至 `owner|admin`，`GRP_KICK` 按层级校验
+- [x] 扫码临时登录（迁移 v20）：`/v1/qr/login/{start,status,redeem,approve,reject}` + `GET /qr` 落地页，独立临时设备会话（`issued_tokens.session_max_exp`）
+- [x] 零成本 wake-only 离线推送（迁移 v21）：`internal/push`（WebPush VAPID / UnifiedPush / webhook、SSRF 校验、强制 HTTPS、按 `(user_id, conv_id)` 合并、连续失败禁用、404/410 删除）、`/v1/push/*`、`pki/vapid.key`
+- [x] 管理台系统概览与用户配额：`GET /v1/admin/overview`、`PUT /v1/admin/users/{id}/quota`，`GET /v1/admin/users/{id}` 的 `storage` 补齐 `quota_is_custom`/`default_quota_bytes`/`effective_quota_bytes`
+- [x] 运维：`imtreed doctor` 只读自检、`web_dir` 静态托管（仅主 mux）、`IMTREE_ALLOWED_ORIGINS`、`deploy/docker`（Dockerfile/compose/Caddyfile/README）
+- [x] 文档更新（API/PARAMS/RUNBOOK）；验证：`make test` 全绿、`go build ./...` 通过

@@ -25,9 +25,10 @@ type ConvSummary struct {
 	ConvID      string
 	Type        string
 	Name        string // 群名(G-4);空=未命名
-	Members     []string
-	MembersRead map[string]int64 // 对端已读水位(G-6):user_id → last_read_seq
-	MaxSeq      int64
+	Members      []string
+	MembersRead  map[string]int64  // 对端已读水位(G-6):user_id → last_read_seq
+	MembersRoles map[string]string // 成员角色(owner|admin|member):user_id → role
+	MaxSeq       int64
 	Rev         int64 // 会话级变更计数(第三批 #2 方案 A):客户端据此判「本地游标落后多少」
 	LastReadSeq int64
 	UpdatedTs   int64 // 毫秒
@@ -117,20 +118,24 @@ SELECT c.id, c.type, COALESCE(c.name,''), c.seq, c.rev, c.frozen, m.last_read_se
 		ms := members[out[i].ConvID]
 		ids := make([]string, 0, len(ms))
 		reads := make(map[string]int64, len(ms))
+		roles := make(map[string]string, len(ms))
 		for _, m := range ms {
 			ids = append(ids, m.UserID)
 			reads[m.UserID] = m.LastReadSeq
+			roles[m.UserID] = m.Role
 		}
 		out[i].Members = ids
 		out[i].MembersRead = reads
+		out[i].MembersRoles = roles
 	}
 	return out, hasMore, nil
 }
 
-// convMember 成员展示序 + 已读水位(G-6)。
+// convMember 成员展示序 + 已读水位(G-6) + 角色。
 type convMember struct {
 	UserID      string
 	LastReadSeq int64
+	Role        string
 }
 
 // membersByConv 批量取成员(按展示序)与各自已读水位,返回 conv_id → 成员列表。
@@ -143,7 +148,7 @@ func membersByConv(ctx context.Context, qr rowQueryer, convIDs []string) (map[st
 	for i, id := range convIDs {
 		args[i] = id
 	}
-	q := `SELECT conv_id, user_id, last_read_seq FROM conversation_members WHERE conv_id IN (` + ph + `)
+	q := `SELECT conv_id, user_id, last_read_seq, role FROM conversation_members WHERE conv_id IN (` + ph + `)
 	      ORDER BY conv_id ASC, ` + memberOrderExpr
 	rows, err := qr.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -154,7 +159,7 @@ func membersByConv(ctx context.Context, qr rowQueryer, convIDs []string) (map[st
 	for rows.Next() {
 		var convID string
 		var mem convMember
-		if err := rows.Scan(&convID, &mem.UserID, &mem.LastReadSeq); err != nil {
+		if err := rows.Scan(&convID, &mem.UserID, &mem.LastReadSeq, &mem.Role); err != nil {
 			return nil, fmt.Errorf("store: 读会话成员: %w", err)
 		}
 		m[convID] = append(m[convID], mem)

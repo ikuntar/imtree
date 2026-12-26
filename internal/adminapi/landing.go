@@ -22,6 +22,20 @@ func (h *Handler) LandingPage(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(landingHTML))
 }
 
+// QRLoginLandingPage 扫码临时登录落地页 GET /qr（#request_id 仅在 fragment）。
+func (h *Handler) QRLoginLandingPage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy",
+		"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'")
+	_, _ = w.Write([]byte(qrLandingHTML))
+}
+
 // ProxyLandingPage 隔离代理域落地页 GET /s/proxy（从 #ticket 同源核销后跳转 /proxy/<service_id>/）。
 func (h *Handler) ProxyLandingPage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -119,6 +133,44 @@ const landingHTML = `<!doctype html>
       hint.textContent = '当前分享没有可用入口。';
     }
   }).catch(function (e) { fail(e.message); });
+})();
+</script>
+</body>
+</html>
+`
+
+const qrLandingHTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>imtree 扫码登录</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; }
+  body { margin: 0; padding: 24px; max-width: 520px; margin-inline: auto; line-height: 1.6; }
+  .card { border: 1px solid #8884; border-radius: 12px; padding: 16px; margin: 16px 0; }
+  button { display: block; width: 100%; padding: 12px; margin: 10px 0; border-radius: 10px;
+           border: 1px solid #2563eb; background: #2563eb; color: #fff; font-size: 16px; cursor: pointer; }
+  .muted { opacity: .72; font-size: 14px; }
+</style>
+</head>
+<body>
+<h1>imtree 扫码登录</h1>
+<div class="card">
+  <p id="msg">请用已登录的 imtree 手机客户端扫描此二维码，或点下方按钮打开 App 确认登录。</p>
+  <button id="openApp" hidden>在 imtree App 中确认登录</button>
+</div>
+<div class="muted">二维码只包含一次性请求 ID，不包含账号或登录凭证。</div>
+<script>
+(function () {
+  var id = decodeURIComponent(location.hash.slice(1) || '');
+  var btn = document.getElementById('openApp');
+  var msg = document.getElementById('msg');
+  if (!id) { msg.textContent = '二维码链接缺少请求 ID。'; return; }
+  btn.hidden = false;
+  btn.onclick = function () {
+    location.href = 'imtree://qr?server=' + encodeURIComponent(location.origin) + '&id=' + encodeURIComponent(id);
+  };
 })();
 </script>
 </body>

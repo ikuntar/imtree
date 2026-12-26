@@ -27,14 +27,21 @@ type TokenPair struct {
 
 // issueOneTx 单事务内签发一张 JWT 并登记 issued_tokens(禁嵌套 InTx:
 // 单写队列下嵌套会死锁,Q8;外层事务统一提交)。
+// sessionMaxExp > 0 时将 exp 夹取到 <= sessionMaxExp 并落库,refresh 轮换时继承该硬上限。
 func (s *Service) issueOneTx(ctx context.Context, tx *sql.Tx, userID, deviceID,
-	aud, familyJti string, sessionSince int64, ttl time.Duration) (token, jti string, exp int64, err error) {
+	aud, familyJti string, sessionSince, sessionMaxExp int64, ttl time.Duration) (token, jti string, exp int64, err error) {
 	jti, err = newID()
 	if err != nil {
 		return "", "", 0, err
 	}
 	now := s.Now().Unix()
 	exp = now + int64(ttl/time.Second)
+	if sessionMaxExp > 0 && exp > sessionMaxExp {
+		exp = sessionMaxExp
+	}
+	if exp <= now {
+		return "", "", 0, newErr(ErrCodeTokenExpired, "临时会话已达到最长有效期")
+	}
 	claims := &Claims{
 		Sub: serviceID(userID), Aud: aud, Exp: exp, Iat: now, Nbf: now,
 		Jti: jti, DeviceID: deviceID,
@@ -46,10 +53,14 @@ func (s *Service) issueOneTx(ctx context.Context, tx *sql.Tx, userID, deviceID,
 	if err != nil {
 		return "", "", 0, err
 	}
+	var maxExpArg any
+	if sessionMaxExp > 0 {
+		maxExpArg = sessionMaxExp
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO issued_tokens
-		(jti,user_id,device_id,aud,token_hash,status,family_jti,session_since,issued_at,expires_at)
-		VALUES (?,?,?,?,?,'active',?,?,?,?)`,
-		jti, userID, deviceID, aud, hashToken(token), familyJti, sessionSince, now, exp); err != nil {
+		(jti,user_id,device_id,aud,token_hash,status,family_jti,session_since,issued_at,expires_at,session_max_exp)
+		VALUES (?,?,?,?,?,'active',?,?,?,?,?)`,
+		jti, userID, deviceID, aud, hashToken(token), familyJti, sessionSince, now, exp, maxExpArg); err != nil {
 		return "", "", 0, newErr(ErrCodeInternal, "登记凭证: %v", err)
 	}
 	return token, jti, exp, nil
@@ -57,14 +68,24 @@ func (s *Service) issueOneTx(ctx context.Context, tx *sql.Tx, userID, deviceID,
 
 // IssuePair 登录成功签发 access+refresh(family=refresh 链根 jti,§3.1)。
 func (s *Service) IssuePair(ctx context.Context, userID, deviceID string) (*TokenPair, error) {
+	return s.IssuePairWithSessionTTL(ctx, userID, deviceID, 0)
+}
+
+// IssuePairWithSessionTTL 签发带绝对寿命硬上限的会话凭证(maxAge<=0 表示走默认 30 天策略)。
+// 用于扫码临时登录等短时会话:后续 /v1/token/refresh 与重连均不可突破 session_max_exp。
+func (s *Service) IssuePairWithSessionTTL(ctx context.Context, userID, deviceID string, maxAge time.Duration) (*TokenPair, error) {
 	now := s.Now().Unix()
+	var sessionMaxExp int64
+	if maxAge > 0 {
+		sessionMaxExp = now + int64(maxAge/time.Second)
+	}
 	var pair *TokenPair
 	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
-		refresh, rjti, _, err := s.issueOneTx(ctx, tx, userID, deviceID, "refresh", "", now, s.refreshTTL())
+		refresh, rjti, _, err := s.issueOneTx(ctx, tx, userID, deviceID, "refresh", "", now, sessionMaxExp, s.refreshTTL())
 		if err != nil {
 			return err
 		}
-		access, _, aexp, err := s.issueOneTx(ctx, tx, userID, deviceID, "access", rjti, now, s.accessTTL())
+		access, _, aexp, err := s.issueOneTx(ctx, tx, userID, deviceID, "access", rjti, now, sessionMaxExp, s.accessTTL())
 		if err != nil {
 			return err
 		}
@@ -112,8 +133,9 @@ func (s *Service) RotateForDevice(ctx context.Context, refreshToken, expectedDev
 	err = s.store.InTx(ctx, func(tx *sql.Tx) error {
 		var status, family string
 		var sessionSince int64
-		err := tx.QueryRowContext(ctx, `SELECT status, COALESCE(family_jti,''), session_since
-			FROM issued_tokens WHERE jti=?`, claims.Jti).Scan(&status, &family, &sessionSince)
+		var sessionMaxExp sql.NullInt64
+		err := tx.QueryRowContext(ctx, `SELECT status, COALESCE(family_jti,''), session_since, session_max_exp
+			FROM issued_tokens WHERE jti=?`, claims.Jti).Scan(&status, &family, &sessionSince, &sessionMaxExp)
 		if err == sql.ErrNoRows {
 			// 未知 jti 按吊销处理(黑名单语义,§3.1)
 			return newErr(ErrCodeTokenRevoked, "凭证不存在或已吊销")
@@ -134,8 +156,22 @@ func (s *Service) RotateForDevice(ctx context.Context, refreshToken, expectedDev
 		case "revoked", "superseded":
 			return newErr(ErrCodeTokenRevoked, "凭证已吊销")
 		}
+		nowUnix := s.Now().Unix()
+		// 临时会话硬上限(如扫码登录 2h):仅吊销当前临时设备,绝不连带登出用户的其他设备
+		if sessionMaxExp.Valid && sessionMaxExp.Int64 > 0 && nowUnix >= sessionMaxExp.Int64 {
+			if _, err := tx.ExecContext(ctx, `UPDATE issued_tokens SET status='revoked'
+				WHERE user_id=? AND device_id=? AND status IN ('active','rotated')`, uid, claims.DeviceID); err != nil {
+				return newErr(ErrCodeInternal, "吊销到期临时会话: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE devices SET token_hash='', revoked=1 WHERE user_id=? AND id=?`, uid, claims.DeviceID); err != nil {
+				return newErr(ErrCodeInternal, "清到期临时设备凭证: %v", err)
+			}
+			authErr = newErr(ErrCodeTokenExpired, "临时会话已到期,请重新登录")
+			return nil
+		}
 		// active:累计 30 天强制重登(§3.1;吊销同样随事务提交)
-		if s.Now().Unix()-sessionSince > int64(s.sessionMaxAge()/time.Second) {
+		if nowUnix-sessionSince > int64(s.sessionMaxAge()/time.Second) {
 			if err := s.revokeAllTx(ctx, tx, uid); err != nil {
 				return err
 			}
@@ -144,20 +180,24 @@ func (s *Service) RotateForDevice(ctx context.Context, refreshToken, expectedDev
 			authErr = newErr(ErrCodeTokenExpired, "会话累计超 30 天,强制重新登录(§3.1)")
 			return nil
 		}
-		// 轮换:旧置 rotated,签新对(继承 family 与 session_since)
+		// 轮换:旧置 rotated,签新对(继承 family、session_since 与 session_max_exp)
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE issued_tokens SET status='rotated', last_used_at=? WHERE jti=?`,
-			s.Now().Unix(), claims.Jti); err != nil {
+			nowUnix, claims.Jti); err != nil {
 			return newErr(ErrCodeInternal, "置 rotated: %v", err)
 		}
 		if family == "" {
 			family = claims.Jti // 链根自指(容旧数据)
 		}
-		refresh, _, _, err := s.issueOneTx(ctx, tx, uid, claims.DeviceID, "refresh", family, sessionSince, s.refreshTTL())
+		var carryMaxExp int64
+		if sessionMaxExp.Valid {
+			carryMaxExp = sessionMaxExp.Int64
+		}
+		refresh, _, _, err := s.issueOneTx(ctx, tx, uid, claims.DeviceID, "refresh", family, sessionSince, carryMaxExp, s.refreshTTL())
 		if err != nil {
 			return err
 		}
-		access, _, aexp, err := s.issueOneTx(ctx, tx, uid, claims.DeviceID, "access", family, sessionSince, s.accessTTL())
+		access, _, aexp, err := s.issueOneTx(ctx, tx, uid, claims.DeviceID, "access", family, sessionSince, carryMaxExp, s.accessTTL())
 		if err != nil {
 			return err
 		}
@@ -168,8 +208,13 @@ func (s *Service) RotateForDevice(ctx context.Context, refreshToken, expectedDev
 		return nil, err
 	}
 	if authErr != nil {
-		if kickCode != "" && s.ukicker != nil {
-			s.ukicker.KickUser(uid, kickCode, kickMsg)
+		if kickCode != "" {
+			s.cleanPushUser(ctx, uid)
+			if s.ukicker != nil {
+				s.ukicker.KickUser(uid, kickCode, kickMsg)
+			}
+		} else if claims != nil && claims.DeviceID != "" {
+			s.cleanPushDevice(ctx, uid, claims.DeviceID)
 		}
 		return nil, authErr // 吊销已随事务提交(TV-07/30 天路径)
 	}
@@ -191,12 +236,16 @@ func (s *Service) revokeAllTx(ctx context.Context, tx *sql.Tx, userID string) er
 
 // RevokeAll 吊销该用户全部会话(改密/管理员吊销,§3.1)。
 func (s *Service) RevokeAll(ctx context.Context, userID string) error {
-	return s.store.InTx(ctx, func(tx *sql.Tx) error { return s.revokeAllTx(ctx, tx, userID) })
+	if err := s.store.InTx(ctx, func(tx *sql.Tx) error { return s.revokeAllTx(ctx, tx, userID) }); err != nil {
+		return err
+	}
+	s.cleanPushUser(ctx, userID)
+	return nil
 }
 
 // Logout 单设备登出:吊销该设备全部凭证并清其 token_hash(§3.1)。
 func (s *Service) Logout(ctx context.Context, userID, deviceID string) error {
-	return s.store.InTx(ctx, func(tx *sql.Tx) error {
+	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE issued_tokens SET status='revoked'
 			WHERE user_id=? AND device_id=? AND status IN ('active','rotated')`, userID, deviceID); err != nil {
 			return newErr(ErrCodeInternal, "吊销设备会话: %v", err)
@@ -207,6 +256,10 @@ func (s *Service) Logout(ctx context.Context, userID, deviceID string) error {
 		}
 		return nil
 	})
+	if err == nil {
+		s.cleanPushDevice(ctx, userID, deviceID)
+	}
+	return err
 }
 
 // VerifyAccess access 校验(供 api/HTTP 数据面):验签+exp+jti 状态(§3.1)。

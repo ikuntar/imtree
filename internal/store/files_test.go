@@ -59,3 +59,49 @@ func TestListGCCandidatesHoldImmuneAndWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestPinnedFilesExemptFromReadyGC(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := int64(1_700_000_000)
+	const readyGrace = int64(48 * 3600)
+	const uploadGrace = int64(24 * 3600)
+
+	if err := db.InitiateFileWithQuotaPinned(ctx, "f-pin-ready", "u1", "doc.pdf", "aaa", "blobs/f-pin-ready",
+		"application/pdf", 10, 0, now-readyGrace-10, false, true, 0, 1<<20); err != nil {
+		t.Fatalf("init pin ready: %v", err)
+	}
+	if err := db.CompleteFile(ctx, "f-pin-ready", "aaa", now-readyGrace-1); err != nil {
+		t.Fatalf("complete pin ready: %v", err)
+	}
+	if err := db.InitiateFileWithQuotaPinned(ctx, "f-pin-up", "u1", "half.bin", "bbb", "blobs/f-pin-up",
+		"application/octet-stream", 10, 0, now-uploadGrace-1, false, true, 0, 1<<20); err != nil {
+		t.Fatalf("init pin uploading: %v", err)
+	}
+
+	got, err := db.ListGCCandidates(ctx, now, readyGrace, uploadGrace)
+	if err != nil {
+		t.Fatalf("ListGCCandidates: %v", err)
+	}
+	if len(got) != 1 || got[0] != "f-pin-up" {
+		t.Fatalf("pinned ready 应豁免 48h GC, pinned uploading 仍应回收; got=%v", got)
+	}
+	claimed, err := db.ClaimGCFile(ctx, "f-pin-ready", now, readyGrace, uploadGrace)
+	if err != nil || claimed {
+		t.Fatalf("ClaimGCFile 不应抢占 pinned ready: claimed=%v err=%v", claimed, err)
+	}
+
+	// 取消 pin 后应进入 GC 候选
+	found, isOwner, status, err := db.SetFilePinned(ctx, "f-pin-ready", "u1", false)
+	if err != nil || !found || !isOwner || status != "ready" {
+		t.Fatalf("unpin: found=%v isOwner=%v status=%s err=%v", found, isOwner, status, err)
+	}
+	got, err = db.ListGCCandidates(ctx, now, readyGrace, uploadGrace)
+	if err != nil {
+		t.Fatalf("ListGCCandidates after unpin: %v", err)
+	}
+	sort.Strings(got)
+	if len(got) != 2 || got[0] != "f-pin-ready" || got[1] != "f-pin-up" {
+		t.Fatalf("unpin 后应回到 GC 候选: got=%v", got)
+	}
+}

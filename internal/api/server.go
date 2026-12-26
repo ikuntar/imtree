@@ -68,7 +68,17 @@ type Server struct {
 	// requireNodeMTLS 生产安全红线三:开启后 SVC_REG 必须经带客户端证书的 mTLS
 	// 节点口接入,且证书 CN 必须等于 node_id。默认 false 保持单测桩兼容。
 	requireNodeMTLS bool
+	// pushNotifier 可选离线唤醒推送器(零成本 wake-only,永不含消息正文)。
+	pushNotifier PushNotifier
 }
+
+// PushNotifier 离线唤醒推送抽象(*push.Dispatcher 天然满足)。
+type PushNotifier interface {
+	NotifyWake(userID, convID string, unread int, mention bool)
+}
+
+// SetPushNotifier 注入离线唤醒推送器(nil=禁用)。
+func (s *Server) SetPushNotifier(n PushNotifier) { s.pushNotifier = n }
 
 // SetRequireNodeMTLS 开启/关闭 SVC_REG 的 mTLS 强制校验(仅启动装配期调用)。
 func (s *Server) SetRequireNodeMTLS(v bool) { s.requireNodeMTLS = v }

@@ -74,6 +74,10 @@ var migrations = []migration{
 	{Version: 16, Name: "migrateMailAdminAndQuotas", Up: migrateMailAdminAndQuotas},
 	{Version: 17, Name: "migrateNodeOwner", Up: migrateNodeOwner},
 	{Version: 18, Name: "migrateNodeEnroll", Up: migrateNodeEnroll},
+	{Version: 19, Name: "migrateCloudPinAndResetPurpose", Up: migrateCloudPinAndResetPurpose,
+		Verify: phase1MigrationApplied, DisableForeignKeys: true},
+	{Version: 20, Name: "migrateQRLogin", Up: migrateQRLogin},
+	{Version: 21, Name: "migratePushSubscriptions", Up: migratePushSubscriptions},
 }
 
 // applyMigrations 建簿记表并按序补齐未记录版本(详见文件头)。

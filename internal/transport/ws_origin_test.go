@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -85,5 +86,30 @@ func TestWSUpgraderCheckOriginWired(t *testing.T) {
 	w.SetOrigins([]string{"https://app.example.com"})
 	if !w.upgrader.CheckOrigin(wsOriginReq("https://app.example.com")) {
 		t.Fatal("配置命中后 Upgrader 应放行")
+	}
+}
+
+func TestWSOriginSameOriginAndPublicURL(t *testing.T) {
+	w := &WSServer{}
+	req := httptest.NewRequest(http.MethodGet, "https://self.example.com/ws", nil)
+	req.Host = "self.example.com"
+	req.TLS = &tls.ConnectionState{}
+	req.Header.Set("Origin", "https://self.example.com")
+	if !w.originAllowed(req) {
+		t.Fatal("严格同源(https)应放行")
+	}
+	reqCross := httptest.NewRequest(http.MethodGet, "https://self.example.com/ws", nil)
+	reqCross.Host = "self.example.com"
+	reqCross.TLS = &tls.ConnectionState{}
+	reqCross.Header.Set("Origin", "https://evil.example.com")
+	if w.originAllowed(reqCross) {
+		t.Fatal("跨站 Origin 应拒绝")
+	}
+	w.SetPublicURL("https://pub.example.com/sub")
+	reqPub := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8443/ws", nil)
+	reqPub.Host = "127.0.0.1:8443"
+	reqPub.Header.Set("Origin", "https://pub.example.com")
+	if !w.originAllowed(reqPub) {
+		t.Fatal("匹配 public_url Origin 应放行")
 	}
 }

@@ -1,0 +1,15 @@
+# 将域名替换为实际解析到本机的公网域名
+imtree.example.com {
+	request_body {
+		max_size 110MB
+	}
+
+	reverse_proxy https://imtreed:8443 {
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-For {remote_host}
+		transport http {
+			# 容器内网回源 imtreed 自签叶证书
+			tls_insecure_skip_verify
+		}
+	}
+}

@@ -8,6 +8,8 @@ package transport
 import (
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 
 	"github.com/gorilla/websocket"
@@ -31,8 +33,10 @@ type WSServer struct {
 	// csl 并发连接上限(MaxConns/PerIPConns;nil=不限)。
 	csl *connLimiter
 
-	// origins 浏览器 Origin 白名单(空=拒绝带 Origin 的升级);装配期 SetOrigins 注入。
+	// origins 浏览器 Origin 白名单(空=仅放行严格同源或 publicOrigin);装配期 SetOrigins 注入。
 	origins []string
+	// publicOrigin 可选主站公网 Origin(scheme://host),用于反代场景下同源校验。
+	publicOrigin string
 	// trustedProxies 可信反代白名单(空=不信任转发头);装配期 SetTrustedProxies 注入。
 	trustedProxies *httpx.TrustedProxies
 
@@ -57,10 +61,19 @@ func (w *WSServer) SetOrigins(allowed []string) { w.origins = allowed }
 // SetTrustedProxies 注入可信反向代理白名单(仅启动装配期调用)。
 func (w *WSServer) SetTrustedProxies(tp *httpx.TrustedProxies) { w.trustedProxies = tp }
 
+// SetPublicURL 注入公网基地址(提取 scheme://host 作同源校验兜底)。
+func (w *WSServer) SetPublicURL(raw string) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		w.publicOrigin = ""
+		return
+	}
+	w.publicOrigin = strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+}
+
 // originAllowed 是当前升级的 Origin 判定(Upgrader.CheckOrigin):
-//  1. Origin 为空 → 放行:非浏览器客户端(clid/节点/脚本)不带该头,
-//     且 HTTP 客户端本来就不受同源策略保护,拒绝只会打断全部非浏览器接入;
-//  2. 白名单为空 → 拒绝:安全默认,未配置即不信任浏览器跨站升级;
+//  1. Origin 为空 → 放行(非浏览器客户端不带该头);
+//  2. 白名单为空 → 仅放行严格同源(Origin == effectiveScheme://r.Host 或 == publicOrigin),拒绝跨站升级;
 //  3. 白名单含 "*" → 放行;
 //  4. 否则要求逐字精确相等(Origin 是浏览器规范序列化,不做宽松匹配)。
 func (w *WSServer) originAllowed(r *http.Request) bool {
@@ -69,7 +82,18 @@ func (w *WSServer) originAllowed(r *http.Request) bool {
 		return true
 	}
 	if len(w.origins) == 0 {
-		return false
+		u, err := url.Parse(origin)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return false
+		}
+		if w.publicOrigin != "" && strings.EqualFold(origin, w.publicOrigin) {
+			return true
+		}
+		reqScheme := "http"
+		if r.TLS != nil || (w.trustedProxies != nil && w.trustedProxies.TrustedScheme(r) == "https") {
+			reqScheme = "https"
+		}
+		return strings.EqualFold(u.Scheme, reqScheme) && strings.EqualFold(u.Host, r.Host)
 	}
 	for _, a := range w.origins {
 		if a == "*" {

@@ -172,6 +172,38 @@ func (b *blobStore) openMain(fileID string) (*os.File, error) {
 	return os.Open(b.mainPath(fileID))
 }
 
+// cloneMain 复制主对象到新 fileID(优先同盘硬链接,不支持时回落 tmp+rename 拷贝)。
+func (b *blobStore) cloneMain(srcID, dstID string) error {
+	src := b.mainPath(srcID)
+	dst := b.mainPath(dstID)
+	dir := filepath.Join(b.baseDir, dstID)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	if err := os.Link(src, dst); err == nil {
+		return nil
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(dir, ".tmp_copy_*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, dst)
+}
+
 // uploadState complete 失败时缓存的每片实测哈希(bad_chunks 定位用);
 // 落 sidecar JSON 于分片目录,重启不丢,随分片目录一并回收。
 func (b *blobStore) writeState(fileID string, perChunkHashes []string) error {

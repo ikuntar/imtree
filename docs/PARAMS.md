@@ -118,3 +118,14 @@
 - 环境变量(2026-12-21 新增):`IMTREE_MAIL_DAILY_LIMIT`、`IMTREE_MAIL_DAILY_SOFT_RATIO_PCT`、`IMTREE_MAIL_PER_EMAIL_DAILY_LIMIT`、`IMTREE_MAIL_PER_INVITE_SEND_LIMIT`、`IMTREE_MAIL_MX_CHECK`、`IMTREE_MAIL_LOGIN_CODE_ENABLED`。
 - 配置优先级(2026-12-21):DB 动态配置(`system_settings` 表 `key='mail'`,经 `<DataDir>/pki/settings.key` AES-256-GCM 加密 SMTP 密码)> 环境变量 > `config.json` > 默认值。
 - 保留与 GC:`mail_send_log` 由 `PruneExpired` 保留 **30 天**后物理清理。
+
+## 离线唤醒推送与静态托管（2026-12-25）
+- `web_dir`（环境变量 `IMTREE_WEB_DIR`）：可选 SPA 静态前端产物目录，仅挂载主 `mux`（绝不挂载 `proxyMux`），带严格安全头与缓存策略。
+- `IMTREE_ALLOWED_ORIGINS`：逗号分隔的浏览器跨域白名单；留空时 `/ws` 允许严格同源（或匹配 `public_url` 的 Origin），继续拒绝跨站升级。
+- `push` 配置节（零成本 wake-only，绝不发送消息正文）：
+  - `push.enabled`（环境变量 `IMTREE_PUSH_ENABLED`，默认 `false`）
+  - `push.subject`（环境变量 `IMTREE_PUSH_SUBJECT`，须为 `mailto:` 或 `https://`）
+  - `push.coalesce_seconds`（默认 `5` 秒，按 `(user_id, conv_id)` 合并）
+  - `push.max_fails`（默认 `10` 次连续失败自动禁用；404/410 立即删除）
+  - `push.timeout_seconds`（默认 `8` 秒）
+  - `push.allowed_hosts` / `push.allow_private_webhook_hosts`（默认拦截内网/回环/链路本地/云元数据地址）。

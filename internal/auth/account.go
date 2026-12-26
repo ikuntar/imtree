@@ -47,7 +47,7 @@ func (s *Service) ListDevices(ctx context.Context, userID string) ([]DeviceInfo,
 // 先校验设备归属 user_id(防越权:传入他人 device_id 不得生效,不泄露差异)。
 // 「踢活跃会话」由调用方在成功后经 SessionKicker 尽力执行(auth 包不持有连接面)。
 func (s *Service) RevokeDevice(ctx context.Context, userID, deviceID string) error {
-	return s.store.InTx(ctx, func(tx *sql.Tx) error {
+	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
 		var exists int
 		err := tx.QueryRowContext(ctx,
 			`SELECT 1 FROM devices WHERE user_id=? AND id=?`, userID, deviceID).Scan(&exists)
@@ -71,6 +71,10 @@ func (s *Service) RevokeDevice(ctx context.Context, userID, deviceID string) err
 		}
 		return nil
 	})
+	if err == nil {
+		s.cleanPushDevice(ctx, userID, deviceID)
+	}
+	return err
 }
 
 // ChangePassword 改密(§3.1):验旧口令(argon2id,常量时间)→ 写新哈希 → 吊销
@@ -98,7 +102,7 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentDeviceID, o
 	if err != nil {
 		return newErr(ErrCodeInternal, "口令哈希: %v", err)
 	}
-	return s.store.InTx(ctx, func(tx *sql.Tx) error {
+	err = s.store.InTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE users SET pass_hash=? WHERE id=?`, encoded, userID); err != nil {
 			return newErr(ErrCodeInternal, "更新口令: %v", err)
@@ -121,4 +125,8 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentDeviceID, o
 		}
 		return nil
 	})
+	if err == nil {
+		s.cleanPushUserExcept(ctx, userID, currentDeviceID)
+	}
+	return err
 }

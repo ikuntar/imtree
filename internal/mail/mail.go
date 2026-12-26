@@ -77,6 +77,7 @@ var codeTemplates = map[string]codeTemplate{
 	"change_email_old": {"【imtree】验证当前邮箱", "您正在更换 imtree 账号邮箱，请验证当前邮箱"},
 	"change_email_new": {"【imtree】验证新邮箱地址", "您正在更换 imtree 账号邮箱，请验证新邮箱地址"},
 	"bind_email":       {"【imtree】绑定邮箱验证码", "您正在绑定 imtree 账号邮箱"},
+	"reset_password":   {"【imtree】重置密码验证码", "您正在重置 imtree 账号密码"},
 }
 
 // BuildTestMessage 生成管理员发起的邮件服务连通性测试邮件。

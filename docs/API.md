@@ -1307,3 +1307,38 @@ Query 参数:
 - `stage` 取值 `connect|tls|auth|mail_from|rcpt_to|data|quit|config|unknown`;`error` 脱敏不含密码。
 
 错误:400;401;403;405;429;503 `ERR_MAIL_UNAVAILABLE`;500。
+
+---
+
+## 产品级升级新增端点（Phase 1–3，2026-12-25）
+
+### 云盘常驻与零上传副本
+- `POST /files/{id}/pin` — `{ "pinned": true|false }` 设置/取消云盘常驻（`status='ready' AND pinned=1` 豁免 48h GC）。
+- `POST /files/{id}/copy` — 复制本人已有文件为独立 `ready` 副本（hardlink 优先，回退流式复制，计入个人配额）。
+
+### 自助找回密码
+- `POST /v1/auth/email-code` 新增 `purpose: "reset_password"`（绕过 `login_code_enabled` 与 80% 软降级，保留日硬上限与防枚举 200）。
+- `POST /v1/auth/password-reset` — `{ "email", "code", "new_password" }` 核验验证码后改密并全端吊销。
+
+### 群治理（owner / admin / member）
+- `POST /v1/convs/{id}/members/{uid}/role` — `{ "role": "admin"|"member" }`（仅群主）。
+- `POST /v1/convs/{id}/transfer` — `{ "to_user_id": "..." }`（仅群主转让群主）。
+- `GRP_ADD` 放宽至 `owner|admin`；`GRP_KICK` 按层级校验（`owner` 可移除 `admin|member`，`admin` 仅可移除 `member`）。
+
+### 扫码临时登录
+- `POST /v1/qr/login/start`（免登录，返回 `request_id`、`poll_secret`、`qr_url`、`expires_at`）
+- `GET /v1/qr/login/{id}/status`（`X-QR-Poll-Secret`）
+- `POST /v1/qr/login/{id}/redeem`（`X-QR-Poll-Secret`，签发带 `session_max_exp` 的独立临时设备会话）
+- `GET /v1/qr/login/{id}` / `POST /v1/qr/login/{id}/approve` / `POST /v1/qr/login/{id}/reject`（已登录手机端确认）
+- `GET /qr` 落地页。
+
+### 零成本 wake-only 离线推送
+- `GET /v1/push/vapid-key` — 返回 `{ enabled, public_key }`
+- `GET /v1/push/subscriptions` — 列出当前用户订阅（脱敏 `auth_secret`/`secret_token`）
+- `POST /v1/push/subscriptions` — 注册/更新 `webpush` / `unifiedpush` / `webhook` 订阅（SSRF 校验、强制 HTTPS、单用户上限 20）
+- `DELETE /v1/push/subscriptions/{id}` — 删除本人订阅
+- `POST /v1/push/test` — 发送一次无正文唤醒测试通知。
+
+### 管理台系统概览与用户配额
+- `GET /v1/admin/overview` — 返回统计计数、按前缀分桶在线数（`users`/`agents`/`nodes`）、磁盘水位、备份状态、邮件当日用量、离线推送状态、运行时长与 schema 版本。
+- `PUT /v1/admin/users/{id}/quota` — `{ "quota_bytes": number | null }` 设置独立配额或恢复系统默认；`GET /v1/admin/users/{id}` 的 `storage` 补齐 `quota_is_custom`、`default_quota_bytes`、`effective_quota_bytes`。

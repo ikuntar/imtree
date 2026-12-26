@@ -238,6 +238,7 @@ CREATE TABLE files (
   hold_reason    TEXT
                  CHECK (hold_reason IS NULL OR hold_reason IN ('expect_message','manual')),
   ref_count      INTEGER NOT NULL DEFAULT 0 CHECK (ref_count >= 0),  -- GC"引用 0"判据
+  pinned         INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0,1)), -- 1=个人云盘常驻(豁免 ready∧ref_count=0 的 48h GC)
   deleted_at     INTEGER,                        -- tombstone 起点(30 天后物理删,Q13)
   thumb_status   TEXT
                  CHECK (thumb_status IS NULL OR thumb_status IN ('pending','done','failed','skipped')),
@@ -250,6 +251,7 @@ CREATE TABLE files (
 CREATE INDEX idx_files_owner ON files(owner_id, status);      -- 配额结算(求和非 deleted 大小)
 CREATE INDEX idx_files_conv  ON files(conv_id, status) WHERE conv_id IS NOT NULL;
 CREATE INDEX idx_files_gc_ready ON files(status, completed_at, ref_count);   -- GC 判据 A
+CREATE INDEX idx_files_gc_ready_pin ON files(status, pinned, completed_at, ref_count); -- GC 判据 A(含云盘常驻)
 CREATE INDEX idx_files_gc_uploading ON files(status, initiated_at);          -- GC 判据 B
 CREATE INDEX idx_files_tombstone ON files(status, deleted_at);               -- tombstone 到期物理删扫描
 
@@ -604,9 +606,10 @@ CREATE TABLE IF NOT EXISTS issued_tokens (
                  CHECK (status IN ('active','rotated','superseded','revoked')),
   family_jti     TEXT,
   session_since  INTEGER NOT NULL,
-  issued_at      INTEGER NOT NULL,
-  expires_at     INTEGER NOT NULL,
-  last_used_at   INTEGER
+  issued_at       INTEGER NOT NULL,
+  expires_at      INTEGER NOT NULL,
+  last_used_at    INTEGER,
+  session_max_exp INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_issued_ud ON issued_tokens(user_id, device_id, status);
 CREATE INDEX IF NOT EXISTS idx_issued_hash ON issued_tokens(token_hash, status);
@@ -634,7 +637,7 @@ CREATE TABLE IF NOT EXISTS email_codes (
   email        TEXT NOT NULL,
   user_id      TEXT,
   purpose      TEXT NOT NULL
-               CHECK (purpose IN ('login','register','change_password','change_email_old','change_email_new','bind_email')),
+               CHECK (purpose IN ('login','register','change_password','change_email_old','change_email_new','bind_email','reset_password')),
   code_hash    TEXT NOT NULL,
   salt         TEXT NOT NULL,
   attempts     INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
@@ -661,7 +664,7 @@ CREATE TABLE IF NOT EXISTS mail_send_log (
   day_utc     TEXT NOT NULL,
   email       TEXT NOT NULL,
   purpose     TEXT NOT NULL
-              CHECK (purpose IN ('login','register','change_password','change_email_old','change_email_new','bind_email','admin_test')),
+              CHECK (purpose IN ('login','register','change_password','change_email_old','change_email_new','bind_email','reset_password','admin_test')),
   invite_hash TEXT,
   status      TEXT NOT NULL DEFAULT 'pending'
               CHECK (status IN ('pending','sent','failed')),
@@ -671,6 +674,46 @@ CREATE INDEX IF NOT EXISTS ix_mail_send_day_status ON mail_send_log(day_utc, sta
 CREATE INDEX IF NOT EXISTS ix_mail_send_day_email  ON mail_send_log(day_utc, email, status);
 CREATE INDEX IF NOT EXISTS ix_mail_send_invite     ON mail_send_log(invite_hash, status) WHERE invite_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_mail_send_created    ON mail_send_log(created_at);
+
+-- ------------------------------------------------------------------ 扫码临时登录
+CREATE TABLE IF NOT EXISTS qr_login_requests (
+  id               TEXT PRIMARY KEY,
+  poll_secret_hash TEXT NOT NULL,
+  device_id        TEXT NOT NULL,
+  device_name      TEXT NOT NULL DEFAULT '',
+  ua               TEXT NOT NULL DEFAULT '',
+  ip               TEXT NOT NULL DEFAULT '',
+  status           TEXT NOT NULL DEFAULT 'pending'
+                   CHECK (status IN ('pending','approved','rejected','consumed','expired')),
+  approved_by      TEXT,
+  approved_device  TEXT,
+  session_ttl_secs INTEGER NOT NULL DEFAULT 7200 CHECK (session_ttl_secs >= 60),
+  created_at       INTEGER NOT NULL,
+  expires_at       INTEGER NOT NULL,
+  approved_at      INTEGER,
+  consumed_at      INTEGER
+);
+CREATE INDEX IF NOT EXISTS ix_qr_login_expires ON qr_login_requests(expires_at);
+CREATE INDEX IF NOT EXISTS ix_qr_login_status ON qr_login_requests(status, expires_at);
+
+-- ------------------------------------------------------------------ 离线唤醒推送订阅
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id           TEXT PRIMARY KEY,
+  user_id      TEXT NOT NULL,
+  device_id    TEXT NOT NULL,
+  kind         TEXT NOT NULL CHECK (kind IN ('webpush','unifiedpush','webhook')),
+  endpoint     TEXT NOT NULL,
+  p256dh       TEXT NOT NULL DEFAULT '',
+  auth_secret  TEXT NOT NULL DEFAULT '',
+  secret_token TEXT NOT NULL DEFAULT '',
+  fail_count   INTEGER NOT NULL DEFAULT 0,
+  disabled     INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0,1)),
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL,
+  last_ok_at   INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (user_id, device_id, endpoint)
+);
+CREATE INDEX IF NOT EXISTS idx_push_sub_user ON push_subscriptions(user_id, disabled);
 
 -- ------------------------------------------------------------------ 迁移簿
 -- store.Open 的显式版本迁移表(internal/store/migrations.go):每应用一条迁移记录
