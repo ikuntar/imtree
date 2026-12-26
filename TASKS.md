@@ -228,7 +228,7 @@
 - [ ] 残余风险待评估（本轮未改）：登录发码对真实活跃账号同步执行 SQLite 写事务造成理论时序差；PUT `/v1/admin/mail` 留空密码会把当前生效口令（含 env/config 来源）加密落库导致之后 env 口令轮换不再生效；`KindEmailCode` 每邮箱桶可被未登录请求（purpose=login）耗尽造成受害者登录验证码短时 DoS
 
 ## 产品级升级 Phase 1–3（2026-12-25）
-- [x] 云盘常驻与零上传副本：`POST /files/{id}/pin`（`files.pinned`，迁移 v19，部分索引 `idx_files_gc_ready_pin`，`ready∧pinned=1` 豁免 48h GC）、`POST /files/{id}/copy`（hardlink 优先回退流式复制，计入个人配额）
+- [x] 云盘常驻与零上传副本：`POST /files/{id}/pin`（`files.pinned`，迁移 v19，索引 `idx_files_gc_ready_pin`，`ready∧pinned=1` 豁免 48h GC）、`POST /files/{id}/copy`（hardlink 优先回退流式复制，计入个人配额）
 - [x] 自助找回密码：`email-code` 新增 `reset_password` 用途（绕过 `login_code_enabled` 与软降级，保留日硬上限与防枚举 200）、`POST /v1/auth/password-reset` 核验后改密并全端吊销
 - [x] 群治理（owner/admin/member）：`POST /v1/convs/{id}/members/{uid}/role`、`POST /v1/convs/{id}/transfer`；`GRP_ADD` 放宽至 `owner|admin`，`GRP_KICK` 按层级校验
 - [x] 扫码临时登录（迁移 v20）：`/v1/qr/login/{start,status,redeem,approve,reject}` + `GET /qr` 落地页，独立临时设备会话（`issued_tokens.session_max_exp`）
@@ -236,3 +236,30 @@
 - [x] 管理台系统概览与用户配额：`GET /v1/admin/overview`、`PUT /v1/admin/users/{id}/quota`，`GET /v1/admin/users/{id}` 的 `storage` 补齐 `quota_is_custom`/`default_quota_bytes`/`effective_quota_bytes`
 - [x] 运维：`imtreed doctor` 只读自检、`web_dir` 静态托管（仅主 mux）、`IMTREE_ALLOWED_ORIGINS`、`deploy/docker`（Dockerfile/compose/Caddyfile/README）
 - [x] 文档更新（API/PARAMS/RUNBOOK）；验证：`make test` 全绿、`go build ./...` 通过
+
+## 近期提交审计（2026-12-26，commit 170067f「产品级升级 Phase 1–3」）
+- [x] 6 单元独立审计 + 主会话回源抽查；报告归档 `docs/audit-20261226/AUDIT-20261226.md`（H=2 / M=21 / L=35 / 待拍板 5；make test 全绿、go build 通过）
+- [ ] H-1 扫码临时会话经 `POST /v1/auth/l1` + WS `AUTH(l1_token)` → `IssuePair(maxAge=0)` 升为无上限会话（session_max_exp 不变量失效，30 天滑动）
+- [ ] H-2 `ResetPasswordByEmailCode`/`ChangePassword`/`SetPassword`/管理员吊销不清理未消费 `l1_codes`（预签 L1 可在口令重置后复活会话）
+- [ ] M-1 QR 审批无定向绑定（双向 QR 钓鱼/登录混淆；契约补桌面确认 `user_id`、手机确认设备信息）【待拍板】
+- [ ] M-2 `qrPublicBase` TLS 终结反代下 scheme 判成 http，二维码/深链明文降级
+- [ ] M-3 未配 `public_url` 时 `qr_url` 原样使用未校验 `r.Host`（Host 注入/钓鱼）
+- [ ] M-4 匿名 `GET /v1/qr/login/{id}/status` 无限速；start/redeem 共用 `KindInvite` 10/min/IP 且无全局在途上限
+- [ ] M-5 匿名 start 接受任意 `device_id`，redeem `UpsertDevice` 可对审批者同 id 设备顶号/清 token_hash
+- [ ] M-6 `reset_password` 绕过软降级却计入 login 软阈值全站计数（可把登录验证码推过 80% 暂停线）
+- [ ] M-7 push dispatcher `Close`×`flushKey` 竞态向已关闭 channel 发送 → 关停 panic
+- [ ] M-8 push `Close` 排空最多 512 条队列 ×15s → 关停挂起数十分钟
+- [ ] M-9 push 单事件共享 15s ctx 串行投递 20 订阅 → 慢端点连坐禁用健康订阅（取消也计 fail）
+- [ ] M-10 push 单用户 20 订阅上限检查与写入非原子（可并发绕过）
+- [ ] M-11 push SSRF 黑名单缺 NAT64/6to4/Teredo 与 192.0.0.0/24、198.18.0.0/15（启用网络下升 H）
+- [ ] M-12 消息热路径同步 `notifyOfflineMembers`（成员查询+无订阅也建定时器+unread 恒 1）
+- [ ] M-13 copy 时源缩略图未就绪 → 副本永不生成缩略图（永久 generating / 10min 后误报 failed）
+- [ ] M-14 帧面 GRP_ADD/GRP_KICK 授权与写入非同一事务（TOCTOU 可致无主群）+ `MemberRole` 错误被弃/`==admin` fail-open
+- [ ] M-15 PROTOCOL/API 契约漂移（GRP_ADD/KICK 仍写仅 owner、缺 role/transfer/members_roles、API.md `my_role` 自相矛盾）
+- [ ] M-16 `GET /v1/admin/overview` 的 `disk` 恒 `{}`（`DiskState` 未导出字段且无 MarshalJSON）
+- [ ] M-17 overview 8 条串行查询（messages `kind<>'revoke'` 全表）+ 后 4 条错误被静默吞
+- [ ] M-18 `PUT /v1/admin/users/{id}/quota` 对 `{}`/`null` 静默重置自定义配额且无上限校验
+- [ ] M-19 WS `allowed_origins` 空语义 API.md/PARAMS/ws.go 三口径矛盾（配置键 `http.allowed_origins` 也错）
+- [ ] M-20 QR 契约失配：API.md redeem 写头实现读 body、API.md 缺响应/参数/错误码、ERRORS.md 缺 `ERR_QR_INVALID`、CORS 缺 `X-QR-Poll-Secret`
+- [ ] M-21 迁移 v19（`files.pinned` + email_codes/mail_send_log purpose CHECK 重建 + Verify 自愈）无测试执行
+- [ ] L 级 35 项：QR/推送/云盘/群治理/运维/文档（详报告 §低）；含 DESIGN/PROTOCOL/ERRORS/ADMIN-DESIGN/TRACEABILITY 同步
