@@ -1,11 +1,37 @@
-# imtree — 隐私优先的会话式信息交互系统
+# imtree — 用即时通讯的用户模型转发资源的自建后端
 
-自建、邀请制的 IM + 云盘 + 服务转发后端:用 IM 的会话关系组织"人",用同一套权限模型组织"文件资源"与"局域网服务"。服务转发走"云网关鉴权 + 哑管道透传",文件按"云盘落盘 / 共享目录挂载"双模式,**权限随会话走,不靠分享链接泄露传权**。
+imtree 是一个自建、邀请制的「会话式资源转发」系统后端：用即时通讯的账号与私聊/群关系做身份和授权层，把局域网主机上的服务（SSH、数据库、Jellyfin、Ollama、游戏服、WebDAV 目录等）以出站隧道接入，再按需转发给某个人、某个群或一次性二维码接收者。服务始终跑在资源所在的机器上，不需要公网 IP，也不需要在路由器上开端口。
 
-当前阶段:后端可运行(消息/云盘/服务转发三条链路均有 e2e);Web/桌面/Android 客户端见 [ikuntar/imtree-frontend](https://github.com/ikuntar/imtree-frontend),本仓库提供协议与 HTTP 契约。
+- 客户端与在线演示：[ikuntar/imtree-frontend](https://github.com/ikuntar/imtree-frontend)（离线演示：<https://ikuntar.github.io/imtree-frontend/>）
+- 当前阶段：后端可运行，消息 / 云盘 / 服务转发三条链路均有端到端测试；Web、Windows 桌面壳与 Android 壳可用。
+- 协议与 HTTP 契约见 `docs/`（`PROTOCOL.md` / `API.md` / `ERRORS.md` 等）。
+
+## 适用场景
+
+- **家庭实验室 / 自托管服务**：把 NAS 或小主机上的 Home Assistant、Jellyfin、Ollama、Immich 等按需映射给手机 / 电脑，不必为每个服务配置路由器端口映射或 DDNS。
+- **小团队共享内网工具**：把公司 / 工作室的 Git、Grafana、内部后台、测试环境按群授权给同事；入群生效、退群立即失效。
+- **开发与调试**：把本地数据库、Jupyter、Webhook / 回调、游戏服临时分享给同事或朋友，对方客户端本地端口就是入口。
+- **临时支援与运维**：用一次性二维码临时分享 SSH / RDP 给协助者，到期自动失效，不需要新建账号或改防火墙。
+- **没有公网 IP 的受限网络**：节点只主动出站连接，适合家庭宽带、校园网、公司内网。
+
+## 核心模型
+
+- **资源节点**：`imtree-node`（或 imtreed 内置节点）在局域网主机上运行，主动出站连接云端 `node_addr`（mTLS + yamux 隧道），注册本机服务与共享目录；节点身份=证书，资源属主是真实账号。
+- **授权对象**：属主把 `svc:...` / `share:...` 授权给个人（`user:`，默认 2 小时）、群 / 会话（`conv:`，长期有效；入群生效、退群立即失效）、agent，或签一次性临时分享；撤销、退群、解散会话都会级联失效并写审计。
+- **转发数据面**：云网关只做鉴权 + 限速 + 管道透传（不解析内层协议）；客户端用 `STREAM_OPEN` 或 `/proxy/<service_id>/...` 访问；桌面 / Android 引擎按需把服务映射到本机 `127.0.0.1:<port>`，服务协议支持 HTTP / TCP / UDP；共享目录走 WebDAV 直读节点，不落云盘。
+- **临时分享 / 仅转发**：`temp_shares` + 一次性 ticket（二维码 / 链接）；接收方 App 只兑换该服务的短时 token 并做单服务转发，不登录聊天账号、不写 grants。
+- **局部性**：同局域网优先走 LAN 节点转发（`node.lan_relay`，云端鉴权、数据不过云），失败自动回落云端 relay；跨网走云端流式转发。
+
+## 在线体验
+
+- 纯前端离线演示：<https://ikuntar.github.io/imtree-frontend/>（示例数据，不连接后端；服务页点「连接 / 打开」可看 `127.0.0.1:<端口>` 映射模型）
+- 前端仓库：[ikuntar/imtree-frontend](https://github.com/ikuntar/imtree-frontend)
 
 ## 目录
 
+- [适用场景](#适用场景)
+- [核心模型](#核心模型)
+- [在线体验](#在线体验)
 - [功能清单](#功能清单)
 - [1. 构建](#1-构建)
 - [2. 配置(config.json)](#2-配置configjson)
@@ -17,14 +43,17 @@
 
 ## 功能清单
 
-- **邀请制账号**:首管理员离线自举 → 管理员签发邀请码 → 成员核销建号;无公开注册。
-- **消息**:WS/裸 TCP 同一帧协议;会话内 `seq` 单调、`client_msg_id` 30 天幂等、断线补拉、已读游标(含对端已读)、群名;**消息不可编辑**(发送后仅可撤回);撤回=作者 120 秒内或管理员(墓碑原地改写)。
-- **云盘**:initiate → 分片 PUT → complete(整体 sha256)→ ready/linked;断点续传、hold 续命、GC、两档缩略图(256/1024 JPEG)。
-- **服务转发**:局域网节点出站 yamux 隧道接入;`STREAM_OPEN` 或 `GET /proxy/<service_id>/...` 七层代理;授权 = 属主 / 显式 grant / **服务绑群(`bind_conv`)** / 会话分享(`conv:` principal)/ 共享目录会话 ACL。同机部署可在 `config.json` 的 `node` 节启用**内置资源节点**(imtreed 进程内跑节点,自动签发节点证书、资源属主落真实账号,免单独 `imtree-node`/`node.json`);远程局域网主机仍用独立 `imtree-node`。
-- **控制面 HTTP**:会话列表(未读/对端已读/群名)、用户查找、自助建私聊(幂等)/建群、自助签发 L1、登出、CORS 白名单;独立域名前端直连即可。
-- **引擎公共包**:`pkg/imtreeclient`(桌面壳/安卓/Linux 复用):L1 登录、运行期端口映射、直传短路、WebDAV 挂载、状态持久化(重启免新 L1)、结构化事件、`imtree-cli daemon` 守护模式(unix socket / Windows 命名管道)。
-- **账号安全**:L2 access 2h + refresh 7d 滑动轮换;改密全端下线;设备列表/单设备吊销;argon2id 口令;TLS 1.3(客户端 pin 根 CA SPKI)。
-- **运维**:分项令牌桶限速、磁盘水位四档(90% 云盘写保护 / 96% 只读)、审计哈希链、每日 `VACUUM INTO` 冷备 + manifest、WAL checkpoint / integrity_check。
+- **服务转发（核心）**：局域网节点出站 yamux 隧道接入；`STREAM_OPEN` 或 `GET /proxy/<service_id>/...` 七层代理；授权 = 属主 / 显式 grant / **服务绑群（`bind_conv`）** / 会话分享（`conv:` principal）/ 共享目录会话 ACL。同机部署可在 `config.json` 的 `node` 节启用**内置资源节点**（imtreed 进程内跑节点，自动签发节点证书、资源属主落真实账号，免单独 `imtree-node`/`node.json`）；远程局域网主机仍用独立 `imtree-node`。
+- **临时分享与仅转发**：`temp_shares` / `temp_sessions` 单服务短时授权 + 一次性 ticket（二维码 / 链接）；接收方 App 只转发该服务，不登录聊天账号、不写 grants；撤销 / 到期 / 停用用户 / 解散群级联失效。
+- **资源生命周期**：资源（服务、共享目录）归属主，授权是带 `exp` / `revoked` 的策略行（`principal=user|agent|conv`），会话里的卡片只是引用；删会话只删引用；群授权按成员资格动态判定，解散会话显式撤销并进审计。
+- **共享目录**：WebDAV 挂载（DAV Class 1 + Range + ETag，不实现锁）；节点目录直读不落云盘，大文件（>100MiB）走共享目录。
+- **消息**：WS/裸 TCP 同一帧协议；会话内 `seq` 单调、`client_msg_id` 30 天幂等、断线补拉、已读游标（含对端已读）、群名；**消息不可编辑**（发送后仅可撤回）；撤回=作者 120 秒内或管理员（墓碑原地改写）。
+- **云盘**：initiate → 分片 PUT → complete（整体 sha256）→ ready/linked；断点续传、hold 续命、GC、两档缩略图（256/1024 JPEG）。
+- **邀请制账号**：首管理员离线自举 → 管理员签发邀请码 → 成员核销建号；无公开注册。
+- **控制面 HTTP**：会话列表（未读 / 对端已读 / 群名）、用户查找、自助建私聊（幂等）/ 建群、自助签发 L1、登出、CORS 白名单；独立域名前端直连即可。
+- **引擎公共包**：`pkg/imtreeclient`（桌面壳 / 安卓 / Linux 复用）——L1 登录、运行期端口映射、直传短路、WebDAV 挂载、状态持久化（重启免新 L1）、结构化事件、`imtree-cli daemon` 守护模式（unix socket / Windows 命名管道）。
+- **账号安全**：L2 access 2h + refresh 7d 滑动轮换；改密全端下线；设备列表 / 单设备吊销；argon2id 口令；TLS 1.3（客户端 pin 根 CA SPKI）。
+- **运维**：分项令牌桶限速、磁盘水位四档（90% 云盘写保护 / 96% 只读）、审计哈希链、每日 `VACUUM INTO` 冷备 + manifest、WAL checkpoint / integrity_check。
 
 ## 1. 构建
 
